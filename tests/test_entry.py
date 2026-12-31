@@ -533,6 +533,8 @@ def _lifecycle(provider, session):
                    "subagent-start", "subagent-stop", "after-agent", "session-end"],
         "opencode": ["session-start", "user-prompt", "pre-tool", "post-tool", "post-tool-failure",
                      "subagent-start", "subagent-stop", "stop", "session-end"],
+        "amp": ["session-start", "user-prompt", "pre-tool", "post-tool", "post-tool-failure",
+                "subagent-start", "subagent-stop", "stop", "session-end"],
     }[provider]
     steps = [
         (names[0], {**base, "source": "startup", "model": "m-1"}),

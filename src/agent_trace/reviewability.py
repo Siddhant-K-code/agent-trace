@@ -22,7 +22,7 @@ import sys
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Sequence, TextIO
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence, TextIO
 
 from .approval import list_requests
 from .ci_crosscheck import (
@@ -100,9 +100,19 @@ from .external_evidence import (
     read_commits,
     signal_lines,
 )
+from .delegated_review import session_reviews
+from .dependency_changes import MAX_LISTED, dependency_changes
 from .health import CaptureMatrix, assess_session, detect_provider, load_capture_matrix
 from .inert import inert
-from .installed_packages import UNKNOWN_HOST, InstallTarget, first_named, install_targets, shell_scripts
+from .forge_actions import ForgeAction, has_repeater, mcp_action, run_scripts, shell_actions
+from .installed_packages import (
+    UNKNOWN_HOST,
+    InstallTarget,
+    first_named,
+    install_targets,
+    package_key,
+    shell_scripts,
+)
 from .models import (
     EventType,
     SessionMeta,
@@ -113,6 +123,7 @@ from .models import (
 )
 from .capture_config import capture_config_changes
 from .masked_exit import call_command
+from .opencode_shell import ShellEvidence, shell_evidence
 from .own_scripts import own_script_runs
 from .read_context import format_read_summary
 from .pr_comment import (
@@ -178,6 +189,7 @@ from .tickets import (
     merge_tickets,
     recorded_tickets,
 )
+from .working_tree import session_working_tree
 
 SCHEMA_VERSION = 1
 
@@ -514,6 +526,9 @@ class ReviewReport:
         default_factory=dict, repr=False, compare=False,
     )
 
+    # Informational child recommendations, outside the findings and gate.
+    delegated_reviews: tuple[dict[str, Any], ...] = ()
+
     @property
     def failing(self) -> tuple[Finding, ...]:
         return tuple(finding for finding in self.findings if self.threshold.fails(finding))
@@ -578,6 +593,8 @@ class ReviewReport:
             payload["artifacts"] = self.artifacts.to_dict()
         if self.note is not None:
             payload["note"] = self.note.to_dict()
+        if self.delegated_reviews:
+            payload["delegated_reviews"] = [dict(row) for row in self.delegated_reviews]
         if self.checkpoint_signatures:
             payload["checkpoint_signatures"] = [
                 signature.to_dict() for signature in self.checkpoint_signatures
@@ -949,7 +966,8 @@ _MASKED_REASONS = frozenset({
 
 
 def _call_outcomes(
-    events: Sequence[TraceEvent],
+    events: Sequence[TraceEvent], *, background: dict[int, ShellEvidence] | None = None,
+    before: float | None = None,
 ) -> tuple[dict[int, tuple[str, int | None, str]], dict[int, int]]:
     """Map each tool call index to its single correlated terminal outcome.
 
@@ -971,6 +989,17 @@ def _call_outcomes(
             outcomes[call_index] = (
                 "unknown", None, _CORRELATION_REASONS.get(state, "no single valid result"),
             )
+    # A background acknowledgement remains a normal tool result in replay.
+    # Only its uniquely linked terminal notice can supply the process outcome.
+    jobs = shell_evidence(events, correlation=correlation, before=before)
+    for index, job in jobs.items():
+        outcomes[index] = job.outcome
+        if job.completion_index is None:
+            results.pop(index, None)
+        else:
+            results[index] = job.completion_index
+    if background is not None:
+        background.update(jobs)
     return outcomes, results
 
 
@@ -1076,14 +1105,15 @@ def assess_rationale(sessions: Sequence[_Session]) -> Finding:
     return Finding("rationale", "missing", "high", source, detail, facts)
 
 
-def _install_result(command: str, outcome: tuple[str, int | None, str]) -> str:
-    """Return the result of the installs in a shell call with *outcome*.
+def _part_result(scripts: Iterable[str], outcome: tuple[str, int | None, str]) -> str:
+    """Return the result of the commands in a shell call with *outcome*.
 
-    As in Validation, the exit status is theirs only when the call is one
-    command or an ``&&`` chain that passed. That also holds for the script of
-    a ``bash -c``. ``!`` turns the exit status around, after ``time`` too.
+    *scripts* are the call and the scripts of each ``bash -c`` in it. As in
+    Validation, the exit status is theirs only when each is one command or an
+    ``&&`` chain that passed. ``!`` turns the exit status around, after
+    ``time`` too.
     """
-    for script in shell_scripts(command):
+    for script in scripts:
         shape = _shell_shape(script)
         if any(segment[0] == "!" or segment[0] == "time" and "!" in segment for segment in shape.segments):
             return "unknown"
@@ -1091,9 +1121,19 @@ def _install_result(command: str, outcome: tuple[str, int | None, str]) -> str:
     return outcome[0]
 
 
+def _person_prompts(sessions: Sequence[_Session]) -> Iterator[tuple[float, str]]:
+    """Yield the time and text of each prompt a person wrote.
+
+    A subagent's prompts are written by its parent, not by a person.
+    """
+    for session in sessions:
+        for event in () if session.is_subagent else session.events:
+            if event.event_type == EventType.USER_PROMPT and not _app_generated(event):
+                yield event.timestamp, _prompt_text(event)
+
+
 def _installed_packages(sessions: Sequence[_Session]) -> list[dict[str, Any]]:
     """Return each package an install command named, with the prompt turn and result."""
-    # A subagent's prompts are written by its parent, not by a person.
     roots = {session.session_id for session in sessions if not session.is_subagent}
     calls: list[tuple[str, TraceEvent, int | None, str, list[InstallTarget]]] = []
     for session in sessions:
@@ -1110,18 +1150,11 @@ def _installed_packages(sessions: Sequence[_Session]) -> list[dict[str, Any]]:
                 continue
             if outcomes is None:
                 outcomes = _call_outcomes(session.events)[0]
-            result = _install_result(command, outcomes.get(index, ("unknown", None, "")))
+            result = _part_result(shell_scripts(command), outcomes.get(index, ("unknown", None, "")))
             calls.append((
                 session.session_id, event, turn if session.session_id in roots and turn else None, result, targets,
             ))
-    named = first_named(
-        {target for *_, targets in calls for target in targets},
-        (
-            (event.timestamp, _prompt_text(event)) for session in sessions
-            if session.session_id in roots for event in session.events
-            if event.event_type == EventType.USER_PROMPT and not _app_generated(event)
-        ),
-    )
+    named = first_named({target for *_, targets in calls for target in targets}, _person_prompts(sessions))
     return [
         {
             "name": target.name,
@@ -1138,6 +1171,57 @@ def _installed_packages(sessions: Sequence[_Session]) -> list[dict[str, Any]]:
         }
         for session_id, event, turn, result, targets in calls for target in targets
     ]
+
+
+def _install_of(target: InstallTarget, installed: Iterable[Mapping[str, Any]]) -> Mapping[str, Any] | None:
+    """Return the first install of *target* that did not fail."""
+    wanted = package_key(target.name, target.ecosystem)
+    for item in installed:
+        if item["ecosystem"] != target.ecosystem or item["result"] == "failed":
+            continue
+        name = package_key(item["name"], target.ecosystem)
+        # ``go get`` takes a package in the module that go.mod names.
+        if name == wanted or target.ecosystem == "go" and name.startswith(f"{wanted}/"):
+            return item
+    return None
+
+
+def _with_dependencies(
+    finding: Finding, sessions: Sequence[_Session], changed_files: Sequence[str] | None,
+) -> Finding:
+    """List what the PR changes in manifests and lockfiles, as the fact ``dependencies``.
+
+    Each package says whether a prompt names it, and which command installed
+    it. Without a linked session nobody knows, so ``named_in_prompt`` is None.
+    The status of the finding stays as it is.
+    """
+    spec = getattr(changed_files, "spec", "")
+    changes = dependency_changes(spec, ".") if spec else None
+    if changes is None:
+        return finding
+    installed = finding.facts.get("installed_packages") or []
+    named = first_named({change.target for change in changes.packages}, _person_prompts(sessions))
+    packages = []
+    for change in changes.packages:
+        install = _install_of(change.target, installed) if change.new else None
+        packages.append({
+            **change.facts(),
+            "manifest": _display_path(change.manifest),
+            "named_in_prompt": change.target in named if sessions else None,
+            "installed": {key: install[key] for key in ("turn", "session_id", "event_id")} if install else None,
+        })
+    facts = {
+        "packages": packages,
+        "packages_count": changes.packages_count,
+        **{
+            name: [{**item, "path": _display_path(item["path"])} for item in items[:MAX_LISTED]]
+            for name, items in (
+                ("lockfiles", changes.lockfiles), ("sources", changes.sources), ("unread", changes.unread),
+            )
+        },
+        "unread_count": len(changes.unread),
+    }
+    return replace(finding, facts={**finding.facts, "dependencies": facts})
 
 
 def _commit_subject(message: str) -> str:
@@ -1333,6 +1417,7 @@ def _is_write(event: TraceEvent) -> bool:
 def assess_validation(
     sessions: Sequence[_Session], ci: CIResult | None = None, *,
     changed_files: Sequence[str] | None = None, external: ExternalEvidence | None = None,
+    root: str = "",
 ) -> Finding:
     """Grade the test and check runs in the sessions.
 
@@ -1341,7 +1426,7 @@ def assess_validation(
     :func:`agent_trace.ci_crosscheck.apply_crosscheck`.
     """
     index = _SuffixIndex(changed_files or ())
-    independence = Independence(index.ending_with)
+    independence = Independence(index.ending_with, root)
     finding, runs, claim, tool_calls = _validation(sessions, independence=independence)
     finding = apply_crosscheck(
         finding, runs, claim, tool_calls=tool_calls, ci=ci,
@@ -1405,10 +1490,17 @@ def _validation(
     claim: Claim | None = None
     transitions = []
     shell_calls = 0
+    background_shells: list[dict[str, Any]] = []
     tool_calls = 0
     for rank, session in enumerate(_ordered(sessions)):
         cwd = _session_cwd(session.events)
-        outcomes, results = _call_outcomes(session.events)
+        background: dict[int, ShellEvidence] = {}
+        outcomes, results = _call_outcomes(session.events, background=background)
+        # Keep the process evidence visible even if the command was omitted
+        # or the target is project-specific. Only classified checks enter runs.
+        background_shells.extend(
+            {"session_id": session.session_id, **job.facts} for job in background.values()
+        )
         first_run = len(runs)
         retries = retry_evidence(session.events, results)
         unapplied = _unapplied_patches(session.events)
@@ -1431,6 +1523,8 @@ def _validation(
             # batches, so an edit can start after a test run yet finish first.
             done = results.get(index, index)
             key = (float(session.events[done].timestamp), rank, done)
+            if index in background and background[index].completion_index is not None:
+                key = (background[index].facts["completed_at"], rank, done)
             if event.event_type == EventType.SESSION_START:
                 selections.start(event)
             if event.event_type == EventType.TOOL_CALL:
@@ -1513,6 +1607,7 @@ def _validation(
                     "exit_code": run_code,
                     "outcome_source": outcome_source,
                     "reason": run_reason,
+                    **({"background_shell": background[index].facts} if index in background else {}),
                     **({"skipped_tests": summary.skipped} if isinstance(summary, NoPass) else {}),
                     **retries.get(index, {}),
                     "session_id": session.session_id,
@@ -1597,6 +1692,8 @@ def _validation(
 
     if not runs:
         facts = {"runs": [], "shell_commands": shell_calls, "writes_after_last_run": 0}
+        if background_shells:
+            facts["background_shells"] = background_shells
         if suppressions:
             facts["suppressions"] = [fact for _, _, fact in suppressions]
         if tool_calls:
@@ -1623,7 +1720,7 @@ def _validation(
             {key: run[key] for key in (
                 *(("skipped_tests",) if "skipped_tests" in run else ()),
                 "label", "kind", "outcome", "exit_code", "outcome_source", "session_id",
-                "summary_from_log", "retry_test_counts", "assertion_change",
+                "summary_from_log", "retry_test_counts", "assertion_change", "background_shell",
             ) if key in run}
             for run in runs
         ],
@@ -1631,13 +1728,15 @@ def _validation(
             {key: run[key] for key in (
                 *(("skipped_tests",) if "skipped_tests" in run else ()),
                 "label", "kind", "outcome", "exit_code", "outcome_source", "changed_after",
-                "summary_from_log", "retry_test_counts", "assertion_change",
+                "summary_from_log", "retry_test_counts", "assertion_change", "background_shell",
             ) if key in run}
             for run in final
         ],
         "shell_commands": shell_calls,
         "writes_after_last_run": sum(1 for key, _ in writes if key > last_key),
     }
+    if background_shells:
+        facts["background_shells"] = background_shells
     if transitions:
         facts["transitions"] = transitions
     unresolved = uncovered_failures(runs)
@@ -1706,6 +1805,76 @@ def _validation(
     return finding, runs, claim, tool_calls
 
 
+def _event_actions(event: TraceEvent) -> tuple[str, list[ForgeAction]]:
+    """Read only the executable input of a recorded tool call."""
+    if event.event_type != EventType.TOOL_CALL:
+        return "", []
+    command = ""
+    arguments = event.data.get("arguments")
+    if not isinstance(arguments, dict):
+        arguments = event.data.get("tool_input")
+    action = mcp_action(str(event.data.get("tool_name") or ""), arguments)
+    actions: list[ForgeAction] = [action] if action else []
+    if not actions and _is_shell_call(event) and not _is_apply_patch(event):
+        command = call_command(event)
+        actions = shell_actions(command)
+    return command, actions
+
+
+def _action_result(command: str, outcome: tuple[str, int | None, str]) -> str:
+    result = outcome[0]
+    if command:
+        scripts = [script for script, _ in run_scripts(command)]
+        result = "unknown" if any(map(has_repeater, scripts)) else _part_result(scripts, outcome)
+    return result
+
+
+def _forge_actions(sessions: Sequence[_Session]) -> list[dict[str, Any]]:
+    """Return each approval and merge of a pull request that a tool call submitted."""
+    # A subagent's prompts are written by its parent, not by a person.
+    roots = {session.session_id for session in sessions if not session.is_subagent}
+    found: list[dict[str, Any]] = []
+    for session in sessions:
+        outcomes: dict[int, tuple[str, int | None, str]] | None = None
+        results: dict[int, int] = {}
+        background: dict[int, ShellEvidence] = {}
+        turn = 0
+        for index, event in enumerate(session.events):
+            if event.event_type == EventType.USER_PROMPT and not _app_generated(event):
+                turn += 1
+            if event.event_type != EventType.TOOL_CALL:
+                continue
+            command, actions = _event_actions(event)
+            if not actions:
+                continue
+            if outcomes is None:
+                outcomes, results = _call_outcomes(session.events, background=background)
+            outcome = outcomes.get(index, ("unknown", None, ""))
+            result = _action_result(command, outcome)
+            returned = session.events[results[index]].timestamp if index in results else None
+            if index in background:
+                # A resumed plugin may record the notice later than the job ended.
+                returned = background[index].facts["completed_at"]
+            found.extend(
+                {
+                    "action": action.action,
+                    "forge": action.forge,
+                    "repository": action.repository,
+                    "number": action.number,
+                    "auto": action.auto,
+                    "admin": action.admin,
+                    "timestamp": event.timestamp,
+                    "result_timestamp": returned,
+                    "turn": turn if session.session_id in roots and turn else None,
+                    "result": result,
+                    "session_id": session.session_id,
+                    "event_id": event.event_id,
+                }
+                for action in actions
+            )
+    return found
+
+
 def assess_stewardship(sessions: Sequence[_Session], store: TraceStore) -> Finding:
     if not sessions:
         return _inconclusive("stewardship", "No session is linked, so no human turns were found.")
@@ -1749,6 +1918,9 @@ def assess_stewardship(sessions: Sequence[_Session], store: TraceStore) -> Findi
         "permission_modes": sorted(modes),
     }
     source = "user_prompt events, approval requests, recorded permission modes"
+    if submitted := _forge_actions(sessions):
+        facts["forge_actions"] = submitted
+        source += ", shell and MCP tool calls"
     detail = (
         f"{_plural(turns, 'human turn')}, {interventions} after the first tool call, "
         f"{approved + denied} approval {'decision' if approved + denied == 1 else 'decisions'}"
@@ -1968,14 +2140,18 @@ class PRFiles(tuple):
     epoch: when a session's write can be part of the PR. It runs from 24
     hours before the earliest author or committer time of the PR's commits
     to an hour after the latest committer time, and is None when git
-    cannot read those times.
+    cannot read those times. ``spec`` is the ``base...head`` they come from.
     """
 
     window: tuple[float, float] | None
+    spec: str
 
-    def __new__(cls, paths: Iterable[str], window: tuple[float, float] | None = None) -> PRFiles:
+    def __new__(
+        cls, paths: Iterable[str], window: tuple[float, float] | None = None, spec: str = "",
+    ) -> PRFiles:
         files = super().__new__(cls, paths)
         files.window = window
+        files.spec = spec
         files._checkouts = {}
         return files
 
@@ -2030,7 +2206,7 @@ def pr_changed_files(commits: str = "", *, cwd: str | Path = ".") -> PRFiles | N
     paths = sorted({path for path in (out or "").split("\0") if path})
     if len(paths) > _MAX_PR_FILES or not paths:
         return None
-    return PRFiles(paths, _pr_window(spec, cwd))
+    return PRFiles(paths, _pr_window(spec, cwd), spec)
 
 
 class _TrackedDirectories:
@@ -2525,6 +2701,18 @@ class _LinkContext:
         first = bisect.bisect_left(data.times, self.window[0])
         return first < len(data.times) and data.times[first] <= self.window[1]
 
+    def files_at(
+        self, path: str, when: float | None, data: _SessionData,
+    ) -> tuple[Sequence[str], str]:
+        """The changed files a path the session wrote at *when* names, and the
+        key of the working tree it is in. No files means it names none."""
+        located = self.trees.locate(path, when, data.place)
+        if located is None:
+            return [], ""
+        if located.suffix:
+            return self.index.ending_with(located.path), located.tree
+        return [located.path] if located.path in self.changed else [], located.tree
+
     def pr_writes(self, data: _SessionData) -> _PRWrites:
         on_branch: set[str] = set()
         other: set[str] = set()
@@ -2533,16 +2721,10 @@ class _LinkContext:
             for when, path in data.writes:
                 if not self.in_window(when, data):
                     continue
-                located = self.trees.locate(path, when, data.place)
-                if located is None:
-                    continue
-                if located.suffix:
-                    files = self.index.ending_with(located.path)
-                else:
-                    files = [located.path] if located.path in self.changed else []
+                files, tree = self.files_at(path, when, data)
                 if not files:
                     continue
-                written, recorded = self.trees.branch_at(located.tree, when, data.place)
+                written, recorded = self.trees.branch_at(tree, when, data.place)
                 if not self.known_branch or not written:
                     unknown.update(files)
                 elif written == self.known_branch:
@@ -2654,6 +2836,31 @@ def _with_pr_files(
     return replace(finding, facts=facts)
 
 
+def _with_unrecorded(
+    finding: Finding, sessions: Sequence[_Session], store: TraceStore, changed_files: Sequence[str] | None,
+) -> Finding:
+    """List the files git says a session changed that no linked session has a write for.
+
+    A shell redirect target is left out: Scope already counts it as written.
+    With the PR's *changed_files*, only those are listed, so a comment on the
+    PR does not name a file that is not in it. They leave out deleted files,
+    so a deleted one is always listed: git tracked it, so it is no scratch file.
+    """
+    listed = None if changed_files is None else set(changed_files)
+    unrecorded = []
+    for session in sessions:
+        others = [other.events for other in sessions if other is not session]
+        report = session_working_tree(store, session.session_id, session.events, others)
+        unrecorded.extend(
+            {"path": _display_path(change.path), "session_id": session.session_id}
+            for change in (report.unrecorded if report else ())
+            if not change.shell_target and (listed is None or change.path in listed or change.deleted)
+        )
+    if not unrecorded:
+        return finding
+    return replace(finding, facts={**finding.facts, "unrecorded_change": unrecorded})
+
+
 def _capped(findings: Sequence[Finding]) -> tuple[Finding, ...]:
     """Lower every confidence to low, for a weak link, with the cross-check's."""
     capped = []
@@ -2682,15 +2889,22 @@ def build_report(
     """Grade the linked sessions. *ci* is the head commit's CI from --ci-checks."""
     matrix = matrix or load_capture_matrix()
     sessions = _load_sessions(store, linked, matrix)
-    scope = _with_external_scope(assess_scope(sessions), sessions, external)
+    scope = _with_unrecorded(assess_scope(sessions), sessions, store, changed_files)
+    scope = _with_external_scope(scope, sessions, external)
     findings = (
         _with_tickets(
             assess_rationale(sessions), [session.meta.tickets for session in sessions], external,
         ),
         _with_numeric(
-            _with_pr_files(scope, sessions, changed_files, linked, branch), sessions, threshold.numeric_paths,
+            _with_dependencies(
+                _with_pr_files(scope, sessions, changed_files, linked, branch), sessions, changed_files,
+            ),
+            sessions, threshold.numeric_paths,
         ),
-        assess_validation(sessions, ci, changed_files=changed_files, external=external),
+        assess_validation(
+            sessions, ci, changed_files=changed_files, external=external,
+            root=_checkout_for(changed_files, ".").root if changed_files else "",
+        ),
         assess_stewardship(sessions, store),
         assess_evidence(sessions, store, matrix, external),
     )
@@ -2701,6 +2915,10 @@ def build_report(
     report = ReviewReport(
         branch, tuple(linked), findings, threshold, artifacts, external, result,
         assessed={s.session_id: (s.meta, s.events) for s in sessions},
+        delegated_reviews=tuple(
+            row for session in sessions
+            for row in session_reviews(store, session.meta, session.events)
+        ),
     )
     if report.evidence == "weak":
         report = replace(report, findings=_capped(findings))
@@ -2755,6 +2973,14 @@ def _own_scripts(finding: Finding) -> list[str]:
     return list(dict.fromkeys(str(run["path"]) for run in runs))
 
 
+_UNRECORDED = "Changed during the session with no recorded write"
+
+
+def _unrecorded_paths(finding: Finding) -> list[str]:
+    changes = finding.facts.get("unrecorded_change") or []
+    return list(dict.fromkeys(str(change["path"]) for change in changes))
+
+
 _INSTALLED = "Packages the session installed"
 
 
@@ -2773,6 +2999,77 @@ def _installed(finding: Finding, code: Callable[[str], str]) -> list[str]:
         if all(item["result"] == "failed" for item in items):
             notes.append("failed")
         listed.append(code(name) + (f" ({', '.join(notes)})" if notes else ""))
+    return listed
+
+
+def _dependency_lines(finding: Finding, code: Callable[[str], str]) -> list[tuple[str, str, int]]:
+    """Return ``(label, first items, how many more)`` for each kind of dependency change.
+
+    *code* renders a name, version or path.
+    """
+    facts = finding.facts.get("dependencies")
+    if not isinstance(facts, Mapping):
+        return []
+    packages = []
+    for item in facts["packages"]:
+        old, new = item["old_version"], item["new_version"]
+        if item["change"] == "changed" and old and new and old != new:
+            text = f"{code(item['name'])} {code(old)} to {code(new)}"
+        else:
+            text = " ".join(filter(None, (code(item["name"]), code(new) if new else "", item["change"])))
+        notes = []
+        if item["change"] != "removed":
+            if item["host"]:
+                notes.append("from an unknown source" if item["host"] == UNKNOWN_HOST else f"from {code(item['host'])}")
+            if item["change"] == "added" and item["named_in_prompt"] is False:
+                notes.append("not named in a prompt")
+        if item["change"] == "changed" and item["old_section"] != item["new_section"]:
+            notes += [f"{was} {code(item[side])}" for was, side in (("in", "new_section"), ("was in", "old_section"))
+                      if item[side]]
+        packages.append(text + (f" ({', '.join(notes)})" if notes else ""))
+    locks = facts["lockfiles"]
+    # Items the facts count and do not hold.
+    cut = {name: facts[f"{name}_count"] - len(facts[name]) for name in ("packages", "unread")}
+    return [(label, ", ".join(items[:_PATH_PREVIEW]), max(len(items) - _PATH_PREVIEW, 0) + more) for label, items, more in (
+        ("Dependencies changed", list(dict.fromkeys(packages)), cut["packages"]),
+        ("Lockfiles changed without a manifest", [
+            code(item["path"]) for item in locks if item["change"] == "changed" and not item["manifest_changed"]
+        ], 0),
+        ("New kind of lockfile", [
+            f"{code(item['path'])} (the base has {', '.join(map(code, item['replaces']))})"
+            for item in locks if item["replaces"]
+        ], 0),
+        ("New package sources", [
+            f"{'unknown' if item['host'] == UNKNOWN_HOST else code(item['host'])} in {code(item['path'])}"
+            for item in facts["sources"]
+        ], 0),
+        ("Manifests not compared", [f"{code(item['path'])} ({item['reason']})" for item in facts["unread"]], cut["unread"]),
+    ) if items]
+
+
+_FORGE_ACTIONS = "Approvals and merges the session submitted"
+
+
+def _submitted(finding: Finding, code: Callable[[str], str]) -> list[str]:
+    """Return each approval and merge with its notes. *code* renders a pull request."""
+    actions: dict[tuple[Any, ...], list[Mapping[str, Any]]] = {}
+    for item in finding.facts.get("forge_actions") or []:
+        key = tuple(item[name] for name in ("action", "forge", "repository", "number", "auto", "admin"))
+        actions.setdefault(key, []).append(item)
+    listed = []
+    for (action, forge, repository, number, auto, admin), items in actions.items():
+        mark = "#" if forge == "github" else "!"
+        name = repository + (f"{mark}{number}" if number else "")
+        notes = []
+        if auto:
+            notes.append("auto-merge")
+        if admin:
+            notes.append("as an administrator")
+        if not number:
+            notes.append("number not in the call")
+        if all(item["result"] == "failed" for item in items):
+            notes.append("failed")
+        listed.append(action + (f" {code(name)}" if name else "") + (f" ({', '.join(notes)})" if notes else ""))
     return listed
 
 
@@ -3001,11 +3298,23 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
             shown = paths[:_PATH_PREVIEW]
             more = f" (+{len(paths) - len(shown)} more)" if len(paths) > len(shown) else ""
             w(f"  {_OWN_SCRIPTS}: {', '.join(inert(path) for path in shown)}{more}\n")
+        paths = _unrecorded_paths(finding)
+        if paths:
+            shown = paths[:_PATH_PREVIEW]
+            more = f" (+{len(paths) - len(shown)} more)" if len(paths) > len(shown) else ""
+            w(f"  {_UNRECORDED}: {', '.join(inert(path) for path in shown)}{more}\n")
         packages = _installed(finding, inert)
         if packages:
             shown = packages[:_PATH_PREVIEW]
             more = f" (+{len(packages) - len(shown)} more)" if len(packages) > len(shown) else ""
             w(f"  {_INSTALLED}: {', '.join(shown)}{more}\n")
+        for label, items, more in _dependency_lines(finding, inert):
+            w(f"  {label}: {items}{f' (+{more} more)' if more else ''}\n")
+        submitted = _submitted(finding, inert)
+        if submitted:
+            shown = submitted[:_PATH_PREVIEW]
+            more = f" (+{len(submitted) - len(shown)} more)" if len(submitted) > len(shown) else ""
+            w(f"  {_FORGE_ACTIONS}: {', '.join(shown)}{more}\n")
         paths = _config_changed(finding)
         if paths:
             shown = paths[:_PATH_PREVIEW]
@@ -3196,11 +3505,23 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
             shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
             more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
             detail += f" {_OWN_SCRIPTS}: {shown}{more}"
+        paths = _unrecorded_paths(finding)
+        if paths:
+            shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
+            more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
+            detail += f" {_UNRECORDED}: {shown}{more}"
         packages = _installed(finding, lambda text: f"`{_code_cell(text)}`")
         if packages:
             shown = ", ".join(packages[:_PATH_PREVIEW])
             more = f" +{len(packages) - _PATH_PREVIEW} more" if len(packages) > _PATH_PREVIEW else ""
             detail += f" {_INSTALLED}: {shown}{more}"
+        for label, items, more in _dependency_lines(finding, lambda text: f"`{_code_cell(text)}`"):
+            detail += f" {label}: {items}{f' +{more} more' if more else ''}"
+        submitted = _submitted(finding, lambda text: f"`{_code_cell(text)}`")
+        if submitted:
+            shown = ", ".join(submitted[:_PATH_PREVIEW])
+            more = f" +{len(submitted) - _PATH_PREVIEW} more" if len(submitted) > _PATH_PREVIEW else ""
+            detail += f" {_FORGE_ACTIONS}: {shown}{more}"
         paths = _config_changed(finding)
         if paths:
             shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])

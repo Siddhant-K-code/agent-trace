@@ -283,17 +283,42 @@ When the newest release fails, compare the kept repository's checkpoint with the
   - On pull requests, the run's `.claude/` settings come from the base branch.
   - Not yet checked in a live run: whether the job also leaves Claude Code's native transcript under `~/.claude/projects/`, and agent-strace hooks passed through the Action's `settings` input.
 
+## Amp thread export
+
+`amp threads export` prints a finished or running Amp thread as one JSON object. [`agent-strace import FILE`](commands.md#amp-threads) stores it as a session; nothing is installed. Coverage is **partial**, and every session imported this way is graded `partial` at best. The entry is **unverified**: the tests read one [real export](https://github.com/Siddhant-K-code/agent-trace/blob/main/tests/fixtures/amp_export/thread.json), trimmed and redacted, which is not a full [verification run](#verification-policy). The [plugin example](amp.md) is separate: it runs live.
+
+- Config: The file `amp threads export THREAD_ID` prints
+- Rollback: nothing to roll back: agent-strace reads the exported file and changes nothing in Amp. Delete the session's directory in the trace store to remove an import.
+- Privacy: the export holds full prompts and tool output. agent-strace runs its secret redaction on import, before any text is cut, unless the trace store turns redaction off.
+- Captured (`captured_signals`):
+  - Thread ID, working directory, model and Amp version
+  - Prompts a person sent
+  - Assistant text, and token usage with that of Task subagents
+  - Tool calls with tool name and arguments
+  - Tool results, exit codes, and why a call failed or was cancelled
+- Not captured (`not_captured_signals`):
+  - Reasoning and the text Amp injects
+  - Messages from other threads, schedules and events (counted)
+  - The steps of a Task subagent
+  - The results of calls made inside code_exec
+  - Which tools ran on Amp's servers
+- Known gaps:
+  - Read from Amp's export after the run, not captured by agent-strace hooks while it ran. The file is Amp's own record and carries no signature.
+  - A thread can still be running, so the session ends at its last exported message.
+  - A command that went on in the background, or timed out on a Mac satellite, has no exit code on its own call.
+  - The export does not say which code a command ran on.
+
 ## Evidence from other tools
 
 The matrix covers what agent-strace hooks capture, the Entire checkpoints
-that `review --entire` reads as sessions and the Claude Code Action runs that
-`import --claude-action` reads. Other evidence that tools recorded
+that `review --entire` reads as sessions, the Claude Code Action runs that
+`import --claude-action` reads and the Amp threads that `import` reads. Other evidence that tools recorded
 is read separately and reported as
 [external evidence](evidence-health.md#external-evidence), never as capture
 coverage: Entire checkpoint trailers and their push state, Copilot cloud agent
 commits (`Agent-Logs-Url` trailers, or the agent as author or co-author when
 no trailer is present, the format observed on 2026-11-16), Claude Code
-`Claude-Session` links, declared assistance (`Assisted-by`, `Generated-by`
+`Claude-Session` links, Amp `Amp-Thread-ID` links, declared assistance (`Assisted-by`, `Generated-by`
 and `Made-with` trailers, agent `Co-authored-by` lines, Google Jules commits
 and aider's ` (aider)` name suffix), and Claude Code
 OpenTelemetry `safety_event` records. Pass `--commits RANGE` or `--otel-logs FILE` to `health` or
@@ -314,8 +339,9 @@ published matrix.
 | opencode | captured | captured | captured | captured | captured | provider_defined | provider_defined | captured | captured | unverified |
 | entire | provider_defined | provider_defined | captured | captured | captured | provider_defined | provider_defined | provider_defined | unavailable | unverified |
 | claude-code-action | provider_defined | provider_defined | unavailable | captured | captured | provider_defined | provider_defined | provider_defined | unavailable | unverified |
+| amp-export | provider_defined | provider_defined | captured | captured | captured | provider_defined | provider_defined | provider_defined | unavailable | unverified |
 
-An entry with incomplete coverage may also set `coverage_status` to `partial` and list `captured_signals` and `not_captured_signals`: plain-language lists of what the template records and what it cannot. They are documentation for readers and are not read by `health` or `validate`. `copilot-cloud`, `opencode` and `claude-code-action` are partial.
+An entry with incomplete coverage may also set `coverage_status` to `partial` and list `captured_signals` and `not_captured_signals`: plain-language lists of what the template records and what it cannot. They are documentation for readers and are not read by `health` or `validate`. `copilot-cloud`, `opencode`, `claude-code-action` and `amp-export` are partial.
 
 An entry may also list `events_before_start`: event types the provider is known to send before its session start hook. `agent-strace health` reports events of those types before the first `session_start` as the provider limitation `declared_events_before_session_start`. Any other event before the start is still the observed `events_before_session_start`, which makes the session `invalid`.
 

@@ -44,6 +44,8 @@ from typing import BinaryIO, NamedTuple
 
 from .fileutil import fsync_directory as _fsync_directory
 from .fileutil import lock_descriptor as _lock_descriptor
+from .fileutil import open_regular_file as _open_regular_file
+from .fileutil import open_regular_file_for_append as _open_regular_file_for_append
 from .fileutil import split_lf_lines as _split_lf_lines
 from .fileutil import unlock_descriptor as _unlock_descriptor
 from .fileutil import write_atomic as _write_atomic
@@ -238,10 +240,13 @@ class AmbiguousSessionPrefixError(ValueError):
 def _read_meta_file(path: Path, session_id: str) -> SessionMeta:
     """Parse the meta.json at ``path``, or raise CorruptSessionMetaError.
 
-    A missing or unreadable file raises OSError, as before.
+    A missing or unreadable file raises OSError, as before. So does a path
+    that is not a regular file when it is opened: the open does not wait
+    for a writer.
     """
     try:
-        return SessionMeta.from_json(path.read_text())
+        with open(_open_regular_file(path)) as handle:
+            return SessionMeta.from_json(handle.read())
     except ValueError as exc:
         raise CorruptSessionMetaError(session_id, exc) from exc
 
@@ -1019,7 +1024,22 @@ class TraceStore:
 
     def _session_dir(self, session_id: str) -> Path:
         session_id = validate_session_argument(session_id)
-        candidate = self.base_dir / session_id
+        # The ID must still be the one name below the store once the joined
+        # path is normalized. The path is built from that checked name, so
+        # every session path this returns comes from a contained value, as
+        # CodeQL's path-injection query requires. Keep the startswith: it is
+        # the check CodeQL recognizes, even though the name check below
+        # refuses the same IDs.
+        base = os.path.abspath(self.base_dir)
+        prefix = os.path.join(base, "")
+        target = os.path.abspath(os.path.join(base, session_id))
+        if not target.startswith(prefix):
+            raise ValueError("session path escapes the trace store")
+        name = target[len(prefix):]
+        if name != session_id:
+            # Windows drops a trailing dot or space, so "run1." names "run1".
+            raise ValueError("session ID names another directory in the trace store")
+        candidate = self.base_dir / name
         if candidate.is_symlink():
             raise ValueError("refusing symlinked session directory")
         base_resolved = self.base_dir.resolve()
@@ -1195,7 +1215,11 @@ class TraceStore:
         if path.is_symlink():
             raise ValueError("refusing symlinked tenant audit")
         try:
-            for line in _split_lf_lines(path.read_text(encoding="utf-8")):
+            # The open does not wait for a writer, and a path that is not a
+            # regular file reads as no operation, as a missing one does.
+            with open(_open_regular_file(path), encoding="utf-8") as handle:
+                text = handle.read()
+            for line in _split_lf_lines(text):
                 try:
                     if json.loads(line).get("operation_id") == operation_id:
                         return True
@@ -1208,7 +1232,9 @@ class TraceStore:
     def _append_tenant_audit(self, record: dict) -> Path:
         path = self._store_file("tenant-audit.ndjson", "tenant audit")
         path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "a", encoding="utf-8", newline="\n") as audit_file:
+        # _store_file checked the path; the open checks the file it opens.
+        descriptor = _open_regular_file_for_append(path, follow_symlinks=False)
+        with open(descriptor, "a", encoding="utf-8", newline="\n") as audit_file:
             audit_file.write(json.dumps(record, separators=(",", ":")) + "\n")
             audit_file.flush()
             os.fsync(audit_file.fileno())
@@ -1446,12 +1472,13 @@ class TraceStore:
             for session_id in deleted_ids:
                 if require_unambiguous and has_surviving_session(session_id):
                     continue
-                run_start = root / f".run-start.{session_id.encode('utf-8').hex()}.json"
-                try:
-                    if not run_start.is_symlink():
-                        run_start.unlink(missing_ok=True)
-                except OSError:
-                    continue
+                for kind in ("run-start", "working-tree"):
+                    state = root / f".{kind}.{session_id.encode('utf-8').hex()}.json"
+                    try:
+                        if not state.is_symlink():
+                            state.unlink(missing_ok=True)
+                    except OSError:
+                        continue
 
         if self.base_dir != self.storage_root:
             cleanup(self.base_dir, require_unambiguous=False)
@@ -2160,7 +2187,11 @@ class TraceStore:
         events = []
         unreadable: list[tuple[int, str]] = []
         # A byte that is not UTF-8 makes its line unreadable, not the file.
-        text = f.read_text(encoding="utf-8", errors="surrogateescape")
+        # _session_file checked the path, but the open checks the file it
+        # opens, so a path that is no longer a regular file raises OSError
+        # instead of waiting for a writer.
+        with open(_open_regular_file(f), encoding="utf-8", errors="surrogateescape") as handle:
+            text = handle.read()
         for line_number, line in _event_lines(text):
             record, problem = _read_event_record(line)
             if problem:

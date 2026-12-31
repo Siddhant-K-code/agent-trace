@@ -2,6 +2,8 @@
 
 Three ways to capture agent sessions. Pick the one that matches your agent.
 
+For [Amp](amp.md), use the project plugin example to record threads and check one Python test run before a push, or connect the MCP server to read existing traces.
+
 ---
 
 ## Option 1: CLI hooks (recommended)
@@ -86,6 +88,43 @@ agent-strace list     # list sessions; Tools counts hook tool calls, LLM stays 0
 agent-strace replay   # replay the latest
 agent-strace explain  # plain-English summary
 ```
+
+### Upload sessions across repositories
+
+Hooks save recordings locally. Each repository can have its own
+`.agent-traces/` directory. Signing in from your home directory can show
+an empty list even when those repositories contain sessions.
+
+If you already signed in, check the saved collector with
+`agent-strace login --status`. Otherwise replace the example URL with your
+collector and run `agent-strace login --endpoint https://collector.example.com`.
+Signing in does not upload your recordings.
+
+**New sessions.** With [hooks installed](#global-setup), opt in at login or
+run `agent-strace push on --all` and confirm. Metadata uploads can start
+on the first hook in a new session, including in future projects. To keep a
+directory local, run `agent-strace push off` in that exact directory before
+starting a session. Use `agent-strace push on` there to allow it again.
+To stop automatic uploads everywhere, run `agent-strace push off --all`.
+Leave `AGENT_TRACE_DIR` and `AGENT_STRACE_WORKSPACE` unset for this
+workflow. Custom stores need a manual push.
+
+**Existing recordings.** Choose the directories that contain your
+repositories. Discovery only reviews local files. For example, from home,
+if your repositories are under `~/src`, run
+
+```bash
+agent-strace push --discover ~/src --dry-run
+agent-strace push --discover ~/src
+agent-strace push --all --dry-run --show
+```
+
+Enter project numbers to toggle them or press Enter to accept the list.
+New projects start on, and previous exclusions stay off unless you change
+them. The last command previews the metadata on your terminal. When ready,
+run `agent-strace push --all` to upload reviewed sessions of any age.
+See [push](commands.md#push) for multiple roots, project controls, retries
+and the exact fields sent.
 
 ### Global setup
 
@@ -192,6 +231,7 @@ When a shell call runs a test or check that `review` recognizes, such as `pytest
 - The hook after the call records the same object on its `tool_result` or `error`, so a file that changed during the run is visible. It leaves `files` out when `tree` is the same as before the call. It records nothing when the call has no `tree`.
 - The first state is from before the whole shell call. For `sed -i s/1/2/ price.py && pytest`, only the second one shows the edited file.
 - Git computes the IDs, so line endings and clean filters apply as they do in a commit. It uses a temporary copy of the index, with git hooks turned off. Your index, commits and files are not changed. A clean filter from your own config still runs, and can write its own files.
+- On Linux and macOS, git does not outlive the hook, and the temporary copies of the index and the config are removed with it. When the agent stops the hook, that is done before the hook exits; when the agent kills it with SIGKILL, about a second later.
 - Hooks run outside the agent's sandbox, and the agent can write the repository's `.git/config`. So a clean filter runs only when it is set in your global or system git config, which is where `git lfs install` puts it. When the repository's own config sets one, as `git lfs install --local`, git-crypt and `nbstripout --install` do, nothing is run and the state is `unsupported`. The config is read once, and git then runs on a temporary copy of it, so a change during the capture has no effect.
 - Changes in the trace directory and in other repositories inside this one are left out.
 
@@ -588,6 +628,22 @@ The plugin:
 - Records a subagent's child session on its own and links it to the parent session, so `tree` and `replay --expand-subagents` show it under the parent.
 - Adds the `/trace-review` command and an `agent_trace_review` tool, which run `agent-strace review` on the current branch before a pull request.
 - Records only sessions in a git repository, because `review` matches sessions to branches. Set `AGENT_STRACE_OPENCODE_SCOPE=all` in OpenCode's environment to record every session.
+
+**Background shells.** After upgrading, run `agent-strace setup --cli opencode`
+again and restart OpenCode. For clients that supply a shell ID on launch and
+terminal `session.synthetic` metadata, the plugin keeps the original
+`tool_result` and records a separate `shell_completion`. Only lifecycle fields
+and a session-scoped reference are added. No command output is copied from
+the notice. If a notice arrives after the run closes, the plugin holds it in
+memory until the next run of that session. Closing the plugin first can lose
+that notice. Missing or conflicting references leave the outcome unknown.
+Older traces cannot recover a missing completion.
+
+In `agent-strace review SESSION_ID --format json`, open the validation
+finding's `facts.background_shells`. Recognized checks also carry
+`runs[].background_shell`. Compare the completion time with the merge
+time and check the recorded state and exit code. A launch alone cannot
+prove a pass. A zero exit alone cannot identify the tested revision.
 
 The plugin runs `AGENT_STRACE_BIN` when set, else the `agent-strace` setup found on `PATH`, else `~/.local/bin/agent-strace`, else `agent-strace`. Re-run setup after upgrading agent-strace, or to change `--redact`/`--no-redact`. Setup replaces a plugin it wrote, and backs up a different `agent-trace.js` once as `agent-trace.js.agent-strace.bak`.
 

@@ -379,6 +379,31 @@ class TestResults(ReviewCase):
         self.git("merge", "-q", "--no-edit", "main")
         self.assertMatch("unknown")
 
+    def test_a_direnv_file_is_compared_as_a_dotenv_file_is(self):
+        self.write(".envrc", "export A=1\n")
+        self.write("scratch.txt", "x\n")
+        self.check()
+        self.commit(".envrc")
+        self.assertIn("a sensitive file changed", self.assertMatch("unknown")["detail"])
+
+    def test_a_direnv_file_recorded_with_its_blob_still_compares(self):
+        # A session recorded before .envrc counted as sensitive holds its blob.
+        self.write(".envrc", "export A=1\n")
+        self.write("scratch.txt", "x\n")
+        state = code_state.capture(self.repo, self.traces)
+        self.assertIn({"path": ".envrc", "omitted": "sensitive"}, state["files"])
+        blob = {"path": ".envrc", "mode": "100644", "blob": self.git("hash-object", ".envrc")}
+        recorded = {**state, "files": [blob if item["path"] == ".envrc" else item for item in state["files"]]}
+        self.check(before=recorded, after=recorded)
+        self.commit(".envrc")
+        self.assertMatch("surroundings_changed")
+        self.write(".envrc", "export A=2\n")
+        self.commit(".envrc")
+        # It still compares, but the report counts it and does not name it.
+        finding = self.assertMatch("changed")
+        self.assertIn("1 sensitive file in", finding["detail"])
+        self.assertNotIn(".envrc", json.dumps(finding["facts"]["code_state"]))
+
     def test_a_deleted_sensitive_file(self):
         self.write(".env.local", "A=1\n")
         self.commit()

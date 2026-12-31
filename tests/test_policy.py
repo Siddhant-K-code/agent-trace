@@ -3,9 +3,11 @@
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -24,8 +26,12 @@ from agent_trace.store import TraceStore
 
 try:
     import _escapes
+    from _no_telemetry import without_telemetry
 except ImportError:
     from tests import _escapes
+    from tests._no_telemetry import without_telemetry
+
+_SRC = Path(__file__).resolve().parents[1] / "src"
 
 
 def _make_store_with_session(events):
@@ -50,13 +56,108 @@ class TestCollapsePaths(unittest.TestCase):
     def test_collapses_three_files_same_dir(self):
         paths = ["src/a.py", "src/b.py", "src/c.py"]
         result = _collapse_paths(paths)
-        self.assertIn("src/**", result)
+        self.assertEqual(result, ["src/**"])
 
     def test_keeps_individual_files_different_dirs(self):
         paths = ["src/a.py", "tests/b.py"]
         result = _collapse_paths(paths)
         self.assertIn("src/a.py", result)
         self.assertIn("tests/b.py", result)
+
+    def _assert_kept(self, paths):
+        self.assertEqual(_collapse_paths(paths), sorted(paths))
+
+    def test_absolute_paths_are_kept_as_written(self):
+        # Path("/w/a.py").parts[0] is "/", which gave "//**".
+        self._assert_kept(["/workspace/project/src/a.py", "/workspace/project/src/b.py",
+                           "/workspace/project/README.md"])
+        self._assert_kept(["/a.py", "/b/c.py", "/d/e/f.py"])
+
+    def test_windows_drive_unc_and_rooted_paths_are_kept_as_written(self):
+        # Read the same way on every system, since a session can come from
+        # another machine.
+        for label, paths in (
+            ("drive, backslashes", [r"C:\Users\dev\a.py", r"C:\Users\dev\b.py", r"C:\Users\dev\c.py"]),
+            ("drive, forward slashes", ["C:/Users/dev/a.py", "C:/Users/dev/b.py", "C:/Users/dev/c.py"]),
+            ("drive, relative to its directory", ["c:dev/a.py", "c:dev/b.py", "c:dev/c.py"]),
+            ("UNC, backslashes", [r"\\server\share\a.py", r"\\server\share\b.py", r"\\server\share\c.py"]),
+            ("UNC, forward slashes", ["//server/share/a.py", "//server/share/b.py", "//server/share/c.py"]),
+            ("rooted, backslashes", [r"\Users\dev\a.py", r"\Users\dev\b.py", r"\Users\dev\c.py"]),
+            ("file URI", ["file:///w/a.py", "file:///w/b.py", "file:///w/c.py"]),
+        ):
+            with self.subTest(label):
+                self._assert_kept(paths)
+
+    def test_home_paths_are_kept_as_written(self):
+        self._assert_kept(["~/.ssh/config", "~/.ssh/known_hosts", "~/notes/a.md"])
+        self._assert_kept(["~dev/a.py", "~dev/b.py", "~dev/c.py"])
+        self._assert_kept(["./~/a.py", "./~/b.py", "./~/c.py"])
+
+    def test_paths_that_start_with_a_parent_directory_are_kept_as_written(self):
+        # "../**" would allow every file in the directory above the project.
+        self._assert_kept(["../a/x", "../b/y", "../c/z"])
+        self._assert_kept(["./../a/x", "./../b/y", "./../c/z"])
+
+    def test_absolute_and_relative_paths_together(self):
+        self.assertEqual(
+            _collapse_paths(["/w/a.py", "/w/b.py", "/w/c.py", "src/a.py", "src/b.py",
+                             "src/c.py", "~/x", "../y/z", "README.md"]),
+            ["../y/z", "/w/a.py", "/w/b.py", "/w/c.py", "README.md", "src/**", "~/x"],
+        )
+
+    def test_a_path_with_no_parts_beside_a_shared_directory(self):
+        # Grep records path ".", and Path(".").parts is empty.
+        self.assertEqual(_collapse_paths(["src/a.py", "src/b.py", "src/c.py", "."]), [".", "src/**"])
+
+    def test_paths_that_start_with_a_dot_directory_are_kept_as_written(self):
+        # Path drops the "./", so these gave "src/**", which audit does not
+        # match against "./src/a.py".
+        self._assert_kept(["./src/a.py", "./src/b.py", "./src/c.py"])
+        self._assert_kept(["./src/a.py", "./src/b.py", "./src/c.py", "./src/d/e.py"])
+        # src/** from other paths does not cover one, so it is kept too.
+        self.assertEqual(
+            _collapse_paths(["src/a.py", "src/b.py", "src/c.py", "./src/d.py"]), ["./src/d.py", "src/**"],
+        )
+        # Nor does one count toward a src/**.
+        self._assert_kept(["src/a.py", "src/b.py", "./src/c.py"])
+
+    def test_mixed_separators_are_read_as_text(self):
+        # On macOS and Linux, Path("..\\up/a").parts[0] is "..\\up", which
+        # audit reads as "../up".
+        for label, paths in (
+            ("parent", [r"..\up/a", r"..\up/b", r"..\up/c"]),
+            ("dot then parent", [r".\..\up/a", r".\..\up/b", r".\..\up/c"]),
+            ("dot then home", [r".\~\x/a", r".\~\x/b", r".\~\x/c"]),
+            ("rooted", [r"\Users/dev/a.py", r"\Users/dev/b.py", r"\Users/dev/c.py"]),
+        ):
+            with self.subTest(label):
+                self._assert_kept(paths)
+
+    def test_relative_paths_without_a_leading_dot_slash_collapse_as_before(self):
+        # A colon after the first part is not a drive.
+        self.assertEqual(_collapse_paths(["src/a:1.py", "src/b:2.py", "src/c.py"]), ["src/**"])
+        # Two files, or a directory and two files, stay as written.
+        self._assert_kept(["src/a.py", "src/b.py"])
+        self._assert_kept(["src", "src/a.py", "src/b.py"])
+        # A directory beside 3 of its files is covered by dir/**.
+        self.assertEqual(_collapse_paths(["src", "src/a.py", "src/b.py", "src/c.py"]), ["src/**"])
+
+    def test_windows_paths_with_the_windows_path_class(self):
+        # Path splits at a backslash on Windows only.
+        from pathlib import PureWindowsPath
+        from unittest import mock
+        with mock.patch("agent_trace.policy.Path", PureWindowsPath):
+            for paths in (
+                [r"C:\Users\dev\a.py", r"C:\Users\dev\b.py", r"C:\Users\dev\c.py"],
+                [r"\\server\share\a.py", r"\\server\share\b.py", r"\\server\share\c.py"],
+                [r"\Users\dev\a.py", r"\Users\dev\b.py", r"\Users\dev\c.py"],
+                [r"..\a\x", r"..\b\y", r"..\c\z"],
+                [r".\~\a.py", r".\~\b.py", r".\~\c.py"],
+                [r".\src\a.py", r".\src\b.py", r".\src\c.py"],
+            ):
+                with self.subTest(paths[0]):
+                    self._assert_kept(paths)
+            self.assertEqual(_collapse_paths([r"src\a.py", r"src\b.py", r"src\c.py"]), ["src/**"])
 
 
 class TestCollapseCommands(unittest.TestCase):
@@ -120,6 +221,33 @@ class TestObserveSession(unittest.TestCase):
             _tool("read_file", path="src/a.py"),
         ])
         self.assertEqual(observe_session(store, sid)["files_read"], ["src/a.py"])
+
+    def test_reads_only_skip_exact_proc_and_sys_dirs(self):
+        cases = [
+            ("/proc", False),
+            ("/proc/1/status", False),
+            ("/sys", False),
+            ("/sys/kernel/x", False),
+            ("/proc/../etc/hosts", True),
+            ("/a/../proc/1/status", False),
+            ("/system/etc/hosts", True),
+            ("/sysroot/usr/include/a.h", True),
+            ("/procedures/run.md", True),
+            ("/proc2", True),
+            ("/Sys", True),
+            ("sys/config.py", True),
+            ("src/proc/a.py", True),
+            ("/workspace/a.py", True),
+        ]
+
+        for path, kept in cases:
+            with self.subTest(path=path):
+                store, sid = _make_store_with_session([
+                    _tool("Read", file_path=path),
+                ])
+
+                expected = [path] if kept else []
+                self.assertEqual(observe_session(store, sid)["files_read"], expected)
 
     def test_bash_commands(self):
         events = [
@@ -381,6 +509,44 @@ class TestGeneratedPolicyMatchesOnlyWhatTheSessionsTouched(unittest.TestCase):
             with self.subTest(path):
                 self.assertEqual(len(self._denied(policy, [_tool("read", file_path=path)])), denied)
 
+    def test_absolute_paths_allow_the_session_and_nothing_beside_them(self):
+        store, sid, policy = self._policy(
+            [_tool("Read", file_path=f"/workspace/project/src/{name}.py") for name in "abc"]
+            + [_tool("Edit", file_path=f"/workspace/project/src/{name}.py", old_string="x", new_string="y")
+               for name in "abc"]
+        )
+        paths = [f"/workspace/project/src/{name}.py" for name in "abc"]
+        self.assertEqual(policy["files"], {"read": {"allow": paths}, "write": {"allow": paths}})
+        self.assertEqual(self._denied(policy, None, store, sid), [])
+        for other in ("/workspace/project/src/d.py", "/workspace/project/.env", "/etc/passwd", "src/a.py"):
+            with self.subTest(other):
+                self.assertEqual(len(self._denied(policy, [_tool("Read", file_path=other)])), 1)
+
+    def test_paths_that_start_with_dot_slash_allow_the_session_itself(self):
+        store, sid, policy = self._policy(
+            [_tool("Read", file_path=f"./src/{name}.py") for name in "abc"]
+            + [_tool("Read", file_path=f"src/{name}.py") for name in "def"]
+        )
+        self.assertEqual(
+            policy["files"]["read"]["allow"], ["./src/a.py", "./src/b.py", "./src/c.py", "src/**"],
+        )
+        self.assertEqual(self._denied(policy, None, store, sid), [])
+        # audit resolves the "./", so src/** covers ./src/g.py too.
+        self.assertEqual(self._denied(policy, [_tool("Read", file_path="./src/g.py")]), [])
+        self.assertEqual(len(self._denied(policy, [_tool("Read", file_path="./lib/g.py")])), 1)
+
+    def test_absolute_paths_with_glob_characters_match_only_themselves(self):
+        store, sid, policy = self._policy(
+            [_tool("Read", file_path=f"/w/[x]/{name}.py") for name in "abc"]
+        )
+        self.assertEqual(
+            policy["files"]["read"]["allow"], [f"/w/[[]x]/{name}.py" for name in "abc"],
+        )
+        self.assertEqual(self._denied(policy, None, store, sid), [])
+        for other in ("/w/x/a.py", "/w/[x]/d.py", "/w/y/a.py"):
+            with self.subTest(other):
+                self.assertEqual(len(self._denied(policy, [_tool("Read", file_path=other)])), 1)
+
     def test_a_policy_from_any_agent_allows_the_session_itself(self):
         # Every read, write and shell tool that audit checks, not only Read,
         # View, Grep, Glob, an edit and Bash.
@@ -412,6 +578,100 @@ class TestGeneratedPolicyMatchesOnlyWhatTheSessionsTouched(unittest.TestCase):
         ))
         self.assertEqual(policy["files"]["read"]["allow"], ["docs/*.md"])
         self.assertEqual(policy["commands"]["allow"], ["git *"])
+
+
+class TestGeneratedPolicyAuditsItsOwnSessionWithAbsolutePaths(unittest.TestCase):
+    """``policy generate`` keeps absolute paths as written, so ``audit
+    --policy`` with the policy it writes passes each session below. Three or
+    more absolute paths used to become ``//**``, which audit does not match
+    against a path such as ``/workspace/project/src/a.py``."""
+
+    SESSION = "a1a1a1a1a1a1a1a1"
+
+    def _generate_and_audit(self, agent_name, session_start, calls):
+        """Return the policy that policy generate writes, and the audit run on it."""
+        with tempfile.TemporaryDirectory() as tmp:
+            traces = Path(tmp) / "traces"
+            store = TraceStore(str(traces), redact=False)
+            store.create_session(SessionMeta(session_id=self.SESSION, agent_name=agent_name, started_at=0.0))
+            events = [(EventType.SESSION_START, session_start)]
+            events += [(EventType.TOOL_CALL, {"tool_name": name, "tool_use_id": f"t{index}", "arguments": args})
+                       for index, (name, args) in enumerate(calls)]
+            for event_type, data in events + [(EventType.SESSION_END, {})]:
+                store.append_event(self.SESSION, TraceEvent(
+                    event_type=event_type, timestamp=1.0, session_id=self.SESSION, data=data,
+                ))
+            env = without_telemetry({
+                key: value for key, value in os.environ.items()
+                if not key.startswith("AGENT_STRACE_") and key != "AGENT_TRACE_DIR"
+            })
+            env["HOME"] = tmp
+            env["PYTHONPATH"] = os.pathsep.join(
+                item for item in (str(_SRC), env.get("PYTHONPATH", "")) if item
+            )
+            policy_path = Path(tmp) / "generated.json"
+
+            def run(*argv):
+                return subprocess.run(
+                    [sys.executable, "-m", "agent_trace.entry", "--trace-dir", str(traces), *argv],
+                    capture_output=True, text=True, encoding="utf-8", env=env, cwd=tmp, timeout=120,
+                )
+
+            generated = run("policy", "generate", self.SESSION, "--output", str(policy_path))
+            self.assertEqual(generated.returncode, 0, generated.stdout + generated.stderr)
+            policy = json.loads(policy_path.read_text(encoding="utf-8"))
+            return policy, run("audit", self.SESSION, "--policy", str(policy_path))
+
+    def _assert_passes(self, policy, audit, reads, writes):
+        self.assertEqual(audit.returncode, 0, audit.stdout + audit.stderr)
+        self.assertIn("No violations found.", audit.stdout)
+        self.assertNotIn("Violations (", audit.stdout)
+        # Each path is a literal: no "//**", "C:/**" or other "dir/**" that
+        # would allow more than the session touched.
+        self.assertNotIn("**", json.dumps(policy))
+        self.assertEqual(policy["files"]["read"]["allow"], sorted(reads))
+        self.assertEqual(policy["files"]["write"]["allow"], sorted(writes))
+
+    def test_a_claude_code_session(self):
+        root = "/workspace/project"
+        reads = [f"{root}/src/a.py", f"{root}/src/b.py", f"{root}/README.md", f"{root}/tests/test_a.py"]
+        writes = [f"{root}/src/a.py"]
+        policy, audit = self._generate_and_audit(
+            "claude-code",
+            {"provider": "claude", "cwd": root},
+            [("Read", {"file_path": path}) for path in reads]
+            + [("Edit", {"file_path": writes[0], "old_string": "a", "new_string": "b"})],
+        )
+        self._assert_passes(policy, audit, reads, writes)
+
+    def test_an_opencode_session(self):
+        # The shape the OpenCode plugin records: tool_name is event.tool and
+        # the arguments are event.input, with absolute filePath values.
+        root = "/Users/dev/repo"
+        reads = [f"{root}/src/app.ts", f"{root}/src/util.ts", f"{root}/package.json", f"{root}/src"]
+        writes = [f"{root}/src/app.ts", f"{root}/src/new.ts", f"{root}/docs/notes.md"]
+        policy, audit = self._generate_and_audit(
+            "opencode",
+            {"provider": "opencode", "cwd": root},
+            [("read", {"filePath": path}) for path in reads[:3]]
+            + [("grep", {"pattern": "TODO", "path": reads[3], "include": "*.ts"})]
+            + [("edit", {"filePath": writes[0], "oldString": "a", "newString": "b"}),
+               ("write", {"filePath": writes[1], "content": "x"}),
+               ("write", {"filePath": writes[2], "content": "y"})],
+        )
+        self._assert_passes(policy, audit, reads, writes)
+
+    def test_a_session_recorded_on_windows(self):
+        reads = [r"C:\Users\dev\repo\src\a.py", r"C:\Users\dev\repo\src\b.py", "C:/Users/dev/repo/README.md",
+                 "C:/Users/dev/repo/setup.py", "C:/Users/dev/repo/tests/t.py"]
+        writes = [r"\\server\share\out\a.txt", "//server/share/out/b.txt", "//server/share/out/c.txt"]
+        policy, audit = self._generate_and_audit(
+            "claude-code",
+            {"provider": "claude", "cwd": r"C:\Users\dev\repo"},
+            [("Read", {"file_path": path}) for path in reads]
+            + [("Write", {"file_path": path, "content": "x"}) for path in writes],
+        )
+        self._assert_passes(policy, audit, reads, writes)
 
 
 if __name__ == "__main__":

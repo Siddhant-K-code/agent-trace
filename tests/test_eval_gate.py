@@ -134,6 +134,152 @@ class TestBuiltInMetrics(GateTestCase):
     def test_redundant_read_ratio(self):
         self.assertAlmostEqual(measure_redundant_read_ratio(self.events), 1 / 3)
 
+    def test_redundant_read_ratio_counts_text_editor_view_reads(self):
+        for tool in (
+            "str_replace_based_edit_tool",
+            "str_replace_editor",
+            "mcp__editor__str_replace_editor",
+        ):
+            with self.subTest(tool=tool, case="repeated_views"):
+                events = [
+                    _event(
+                        EventType.TOOL_CALL, 1.0,
+                        tool_name=tool,
+                        arguments={"command": "view", "path": "src/a.py"},
+                    ),
+                    _event(
+                        EventType.TOOL_CALL, 2.0,
+                        tool_name=tool,
+                        arguments={"command": "view", "path": "src/a.py"},
+                    ),
+                ]
+                self.assertAlmostEqual(measure_redundant_read_ratio(events), 0.5)
+
+            with self.subTest(tool=tool, case="distinct_views"):
+                events = [
+                    _event(
+                        EventType.TOOL_CALL, 1.0,
+                        tool_name=tool,
+                        arguments={"command": "view", "path": "src/a.py"},
+                    ),
+                    _event(
+                        EventType.TOOL_CALL, 2.0,
+                        tool_name=tool,
+                        arguments={"command": "view", "path": "src/b.py"},
+                    ),
+                ]
+                self.assertAlmostEqual(measure_redundant_read_ratio(events), 0.0)
+
+            with self.subTest(tool=tool, case="str_replace_is_not_a_read"):
+                events = [
+                    _event(
+                        EventType.TOOL_CALL, 1.0,
+                        tool_name=tool,
+                        arguments={"command": "view", "path": "src/a.py"},
+                    ),
+                    _event(
+                        EventType.TOOL_CALL, 2.0,
+                        tool_name=tool,
+                        arguments={"command": "str_replace", "path": "src/a.py"},
+                    ),
+                    _event(
+                        EventType.TOOL_CALL, 3.0,
+                        tool_name=tool,
+                        arguments={"command": "str_replace", "path": "src/a.py"},
+                    ),
+                ]
+                self.assertAlmostEqual(measure_redundant_read_ratio(events), 0.0)
+
+        with self.subTest(case="serialized_and_tool_input_arguments"):
+            events = [
+                _event(
+                    EventType.TOOL_CALL, 1.0,
+                    tool_name="str_replace_based_edit_tool",
+                    arguments='{"command": "view", "path": "src/a.py"}',
+                ),
+                _event(
+                    EventType.TOOL_CALL, 2.0,
+                    tool_name="str_replace_editor",
+                    tool_input={"command": "view", "path": "src/a.py"},
+                ),
+            ]
+            self.assertAlmostEqual(measure_redundant_read_ratio(events), 0.5)
+
+        with self.subTest(case="view_repeats_earlier_read_tool"):
+            events = [
+                _event(EventType.TOOL_CALL, 1.0, tool_name="Read", arguments={"file_path": "src/a.py"}),
+                _event(
+                    EventType.TOOL_CALL, 2.0,
+                    tool_name="str_replace_based_edit_tool",
+                    arguments={"command": "view", "path": "src/a.py"},
+                ),
+            ]
+            self.assertAlmostEqual(measure_redundant_read_ratio(events), 0.5)
+
+        with self.subTest(case="missing_or_unknown_command_is_not_a_read"):
+            events = [
+                _event(EventType.TOOL_CALL, 1.0, tool_name="str_replace_editor", arguments={"path": "src/a.py"}),
+                _event(
+                    EventType.TOOL_CALL, 2.0,
+                    tool_name="str_replace_editor",
+                    arguments={"command": "unknown", "path": "src/a.py"},
+                ),
+            ]
+            self.assertAlmostEqual(measure_redundant_read_ratio(events), 0.0)
+
+        for label, bad_args in (
+            ("int_path", {"command": "view", "path": 123}),
+            ("list_path", {"command": "view", "path": ["src/a.py"]}),
+            ("bool_path", {"command": "view", "path": True}),
+            ("none_path", {"command": "view", "path": None}),
+            ("empty_path", {"command": "view", "path": ""}),
+            ("whitespace_path", {"command": "view", "path": "   "}),
+            ("non_dict_arguments", 123),
+        ):
+            with self.subTest(case=f"ignored_{label}"):
+                events = [
+                    _event(EventType.TOOL_CALL, 1.0, tool_name="str_replace_editor", arguments=bad_args),
+                    _event(EventType.TOOL_CALL, 2.0, tool_name="str_replace_editor", arguments=bad_args),
+                ]
+                self.assertAlmostEqual(measure_redundant_read_ratio(events), 0.0)
+
+        with self.subTest(case="wrong_typed_file_path_falls_back_to_path"):
+            events = [
+                _event(
+                    EventType.TOOL_CALL, 1.0,
+                    tool_name="str_replace_editor",
+                    arguments={"command": "view", "file_path": 123, "path": "src/a.py"},
+                ),
+                _event(
+                    EventType.TOOL_CALL, 2.0,
+                    tool_name="str_replace_editor",
+                    arguments={"command": "view", "path": "src/a.py"},
+                ),
+            ]
+            self.assertAlmostEqual(measure_redundant_read_ratio(events), 0.5)
+
+        with self.subTest(case="file_read_wrong_typed_and_whitespace_paths"):
+            events = [
+                _event(EventType.FILE_READ, 1.0, path=123, file_path="src/a.py"),
+                _event(EventType.FILE_READ, 2.0, path="  src/a.py  "),
+            ]
+            self.assertAlmostEqual(measure_redundant_read_ratio(events), 0.5)
+
+        with self.subTest(case="tool_result_with_view_command_is_ignored"):
+            events = [
+                _event(
+                    EventType.TOOL_RESULT, 1.0,
+                    tool_name="str_replace_editor",
+                    arguments={"command": "view", "path": "src/a.py"},
+                ),
+                _event(
+                    EventType.TOOL_RESULT, 2.0,
+                    tool_name="str_replace_editor",
+                    arguments={"command": "view", "path": "src/a.py"},
+                ),
+            ]
+            self.assertAlmostEqual(measure_redundant_read_ratio(events), 0.0)
+
     def test_tool_call_count(self):
         self.assertEqual(measure_tool_call_count(self.events), 3)
 

@@ -8,6 +8,7 @@ from html import escape as html_escape
 
 from agent_trace.html_view import (
     Health,
+    agent_title,
     build_view,
     esc,
     event_summary,
@@ -111,6 +112,10 @@ class TestBuildView(unittest.TestCase):
         self.assertEqual(step.outcome, "failed")
         self.assertEqual(view.behavior.failed_operation_count, 1)
         self.assertIn("still failing", session_tagline(view))
+
+    def test_the_title_names_the_agent(self):
+        self.assertEqual([agent_title(name) for name in ("amp", "opencode-x", "")],
+                         ["Amp session", "opencode-x session", "Agent session"])
 
     def test_the_cover_says_what_failed_and_why(self):
         view = build_view(_session({"result": "E   assert 1 == 2", "exit_code": 1}), content=True)
@@ -298,7 +303,8 @@ class TestHealthPill(unittest.TestCase):
 
 class TestEscaping(unittest.TestCase):
     def test_esc_escapes_markup_and_line_separators(self):
-        self.assertEqual(esc('<a href="x"> '), "&lt;a href=&quot;x&quot;&gt;&#8232;")
+        self.assertEqual(esc('<a href="x">\u2028'), "&lt;a href=&quot;x&quot;&gt;&#8232;")
+        self.assertEqual(esc("a" + chr(0x2029) + "b"), "a&#8233;b")
 
     def test_trace_values_are_text_everywhere(self):
         events = [

@@ -1562,6 +1562,63 @@ class TestInvalidSessionArgument(unittest.TestCase):
                     )
 
 
+SESSION_PATH_ESCAPES = "^session path escapes the trace store$"
+SESSION_ID_RENAMED = "^session ID names another directory in the trace store$"
+
+
+class TestSessionDirContainment(unittest.TestCase):
+    """_session_dir checks the normalized path against the store on its own,
+    and returns the store's own spelling of the path."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "a").mkdir()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.root)
+
+    def test_the_path_is_the_store_directory_joined_with_the_id(self):
+        for base in ("traces", "a/../dotted", ".", str(self.root / "absolute")):
+            with self.subTest(base=base):
+                store = TraceStore(base, use_workspace_env=False)
+                store.create_session(SessionMeta(session_id="run1", started_at=1.0))
+                self.assertEqual(store._session_dir("run1"), Path(base) / "run1")
+                self.assertEqual(store.load_meta("run1").session_id, "run1")
+
+    def test_a_store_at_the_filesystem_root_keeps_its_sessions_below_it(self):
+        # Nothing is written: read_only skips the .gitignore, and
+        # _session_dir only looks at the path.
+        anchor = Path(self.root.anchor)
+        store = TraceStore(anchor, use_workspace_env=False, read_only=True)
+        name = "agent-strace-test-" + os.urandom(8).hex()
+        self.assertEqual(store._session_dir(name), anchor / name)
+
+    def test_a_path_that_leaves_the_store_is_refused_without_the_id_check(self):
+        store = TraceStore("traces", use_workspace_env=False)
+        with patch("agent_trace.store.validate_session_argument", side_effect=str):
+            for value in ("../outside", "a/../../outside", str(self.root / "outside")):
+                with self.subTest(value=value):
+                    with self.assertRaisesRegex(ValueError, SESSION_PATH_ESCAPES):
+                        store._session_dir(value)
+            # These stay in the store but normalize to another name.
+            for value in ("a/../run1", "./run1"):
+                with self.subTest(value=value):
+                    with self.assertRaisesRegex(ValueError, SESSION_ID_RENAMED):
+                        store._session_dir(value)
+
+    def test_a_name_windows_trims_is_refused_there_and_kept_elsewhere(self):
+        store = TraceStore("traces", use_workspace_env=False)
+        for value in ("run1.", "run1 "):
+            with self.subTest(value=value):
+                if os.name == "nt":
+                    # Windows drops the trailing dot or space, so the ID names run1.
+                    with self.assertRaisesRegex(ValueError, SESSION_ID_RENAMED):
+                        store._session_dir(value)
+                else:
+                    self.assertEqual(store._session_dir(value), Path("traces") / value)
+
+
 class TestSessionTheStoreRefusesToRead(unittest.TestCase):
     """A session whose directory or meta.json is a symlink, or whose meta.json
     is not a regular file, reads as missing. Writes still refuse it."""

@@ -11,6 +11,7 @@ import fnmatch
 import json
 import re
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, NamedTuple, TextIO
@@ -26,6 +27,7 @@ from .event_data import (
     require_object_event_data,
     str_field,
 )
+from .fileutil import NotRegularFileError, open_regular_file
 from .inert import inert
 from .masked_exit import call_command
 from .models import EventType, TraceEvent
@@ -36,6 +38,8 @@ from .sensitive_paths import (  # noqa: F401  re-exported for callers and tests
     _glob_match,
     _glob_match_recursive,
     _match_parts,
+    allow_rule_matches,
+    deny_rule_matches,
     is_sensitive_path,
 )
 from .session_paths import runs_command
@@ -49,6 +53,124 @@ Verdict = Literal["allowed", "denied", "no_policy"]
 # ---------------------------------------------------------------------------
 # Policy loading
 # ---------------------------------------------------------------------------
+
+# The policy file audit, policy backtest, policy coverage and watch read when
+# no --policy is given. A missing default file means no policy.
+DEFAULT_POLICY_PATH = ".agent-scope.json"
+
+
+class PolicyFileError(ValueError):
+    """A policy file named with ``--policy`` that can't be used.
+
+    The message names the file: it does not exist, can't be read, or does not
+    hold a JSON object.
+    """
+
+
+class PolicyFileNotFoundError(PolicyFileError):
+    """A policy file that does not exist."""
+
+
+class PolicyShapeError(ValueError):
+    """A policy whose sections or rule lists have the wrong shape."""
+
+
+def shown_policy_path(path: str | Path) -> str:
+    """Return *path* as an error shows it: as given when it is printable."""
+    text = str(path)
+    return text if text and text.isprintable() else repr(text)
+
+
+def _read_regular_text(path: str | Path) -> str:
+    """Return the UTF-8 text of the regular file at *path* (see open_regular_file)."""
+    with open(open_regular_file(path), encoding="utf-8") as f:
+        return f.read()
+
+
+def read_policy_file(path: str | Path, *, regular_only: bool = False) -> dict:
+    """Return the JSON object in the policy file at *path*.
+
+    Raises PolicyFileError when *path* is empty, the file does not exist or
+    can't be read, or it does not hold a JSON object. A file that does not
+    exist raises PolicyFileNotFoundError.
+
+    With *regular_only*, as watch reads its policy, the file is opened
+    without waiting for a writer and must be a regular file: a pipe or a
+    device raises PolicyFileError.
+    """
+    shown = shown_policy_path(path)
+    if not str(path):
+        raise PolicyFileError("--policy names no file")
+    if "\0" in str(path):
+        # No file name holds one, and the open would raise ValueError.
+        raise PolicyFileError(
+            f"could not read policy file {shown}: the name holds a NUL character"
+        )
+    try:
+        if regular_only:
+            text = _read_regular_text(path)
+        else:
+            text = Path(path).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise PolicyFileNotFoundError(f"policy file not found: {shown}") from None
+    except NotRegularFileError:
+        raise PolicyFileError(f"policy file {shown} is not a regular file") from None
+    except OSError as exc:
+        raise PolicyFileError(
+            f"could not read policy file {shown}: {exc.strerror or exc}"
+        ) from None
+    except UnicodeDecodeError as exc:
+        raise PolicyFileError(f"policy file {shown} is not valid JSON: {exc}") from None
+    try:
+        data = json.loads(text)
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise PolicyFileError(f"policy file {shown} is not valid JSON: {exc}") from None
+    if not isinstance(data, dict):
+        raise PolicyFileError(f"policy file {shown} does not hold a JSON object")
+    return data
+
+
+def _policy_mapping(value: object, field_name: str) -> Mapping[str, object]:
+    if not isinstance(value, Mapping):
+        raise PolicyShapeError(f"policy field {field_name!r} must be an object")
+    return value
+
+
+def _policy_patterns(section: Mapping[str, object], key: str, field_name: str) -> list[str]:
+    value = section.get(key, [])
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise PolicyShapeError(f"policy field {field_name!r} must be a list of strings")
+    return value
+
+
+def checked_policy(data: object) -> Policy:
+    """Return the policy in *data*, checking the shape of every rule.
+
+    Raises PolicyShapeError when a section is not an object, a rule list is
+    not a list of strings, or ``network.deny_all`` is not a boolean.
+    """
+    root = _policy_mapping(data, "<root>")
+    files = _policy_mapping(root.get("files", {}), "files")
+    reads = _policy_mapping(files.get("read", {}), "files.read")
+    writes = _policy_mapping(files.get("write", {}), "files.write")
+    commands = _policy_mapping(root.get("commands", {}), "commands")
+    network = _policy_mapping(root.get("network", {}), "network")
+
+    deny_all = network.get("deny_all", False)
+    if not isinstance(deny_all, bool):
+        raise PolicyShapeError("policy field 'network.deny_all' must be a boolean")
+
+    return Policy(
+        file_read_allow=_policy_patterns(reads, "allow", "files.read.allow"),
+        file_read_deny=_policy_patterns(reads, "deny", "files.read.deny"),
+        file_write_allow=_policy_patterns(writes, "allow", "files.write.allow"),
+        file_write_deny=_policy_patterns(writes, "deny", "files.write.deny"),
+        cmd_allow=_policy_patterns(commands, "allow", "commands.allow"),
+        cmd_deny=_policy_patterns(commands, "deny", "commands.deny"),
+        network_deny_all=deny_all,
+        network_allow=_policy_patterns(network, "allow", "network.allow"),
+    )
+
 
 @dataclass
 class Policy:
@@ -80,12 +202,25 @@ class Policy:
         )
 
     @classmethod
-    def load(cls, path: str | Path) -> Policy | None:
+    def load(cls, path: str | Path, *, required: bool = False) -> Policy | None:
+        """Return the policy in the file at *path*.
+
+        By default a missing file gives None, and a file that can't be read
+        or is not JSON gives None and a warning. With *required*, as for a
+        file named with ``--policy``, each of them raises PolicyFileError,
+        and rules of the wrong shape raise PolicyShapeError naming the file.
+        """
+        if required:
+            data = read_policy_file(path)
+            try:
+                return checked_policy(data)
+            except PolicyShapeError as exc:
+                raise PolicyShapeError(f"policy file {shown_policy_path(path)}: {exc}") from None
         p = Path(path)
         if not p.exists():
             return None
         try:
-            return cls.from_dict(json.loads(p.read_text()))
+            return cls.from_dict(json.loads(p.read_text(encoding="utf-8")))
         except json.JSONDecodeError as exc:
             sys.stderr.write(f"Warning: malformed policy file {p}: {exc}\n")
             return None
@@ -396,6 +531,10 @@ def _audit_event(
     per URL host and one for the command. Any other call, and a read, edit
     or command that names nothing to check, adds one generic entry, except a
     Read, View, Grep, Glob or Bash call that names nothing, which adds none.
+
+    A path is checked once its ``.`` and ``..`` are resolved, as text: an
+    allow rule admits only the resolved path, and a deny rule matches the
+    path as given or resolved (see :func:`deny_rule_matches`).
     """
     entries: list[AuditEntry] = []
     data = event.data
@@ -407,9 +546,9 @@ def _audit_event(
         for path in values:
             sensitive = _is_sensitive(path)
             if policy and (policy.file_read_allow or policy.file_read_deny):
-                if _glob_match(path, policy.file_read_deny):
+                if deny_rule_matches(path, policy.file_read_deny):
                     verdict, reason = "denied", "denied by files.read.deny"
-                elif policy.file_read_allow and not _glob_match(path, policy.file_read_allow):
+                elif policy.file_read_allow and not allow_rule_matches(path, policy.file_read_allow):
                     verdict, reason = "denied", "not in files.read.allow"
                 else:
                     verdict, reason = "allowed", "matches files.read.allow"
@@ -426,9 +565,9 @@ def _audit_event(
         for path in values:
             sensitive = _is_sensitive(path)
             if policy and (policy.file_write_allow or policy.file_write_deny):
-                if _glob_match(path, policy.file_write_deny):
+                if deny_rule_matches(path, policy.file_write_deny):
                     verdict, reason = "denied", "denied by files.write.deny"
-                elif policy.file_write_allow and not _glob_match(path, policy.file_write_allow):
+                elif policy.file_write_allow and not allow_rule_matches(path, policy.file_write_allow):
                     verdict, reason = "denied", "not in files.write.allow"
                 else:
                     verdict, reason = "allowed", "matches files.write.allow"
@@ -519,12 +658,22 @@ AUDIT_DATA_EVENT_TYPES = frozenset({EventType.TOOL_CALL})
 def audit_session(
     store: TraceStore,
     session_id: str,
-    policy_path: str | Path = ".agent-scope.json",
+    policy_path: str | Path = DEFAULT_POLICY_PATH,
 ) -> AuditReport:
-    """Audit all tool_call events in *session_id* against *policy_path*."""
-    events = store.load_events(session_id)
-    policy = Policy.load(policy_path)
+    """Audit all tool_call events in *session_id* against *policy_path*.
 
+    A missing policy file means no policy, as for the default file.
+    """
+    events = store.load_events(session_id)
+    return _audit_events(session_id, events, Policy.load(policy_path))
+
+
+def _audit_events(
+    session_id: str,
+    events: list[TraceEvent],
+    policy: Policy | None,
+) -> AuditReport:
+    """Audit the tool_call events in *events* against *policy*."""
     entries: list[AuditEntry] = []
     tool_call_count = 0
 
@@ -715,78 +864,104 @@ def verify_chain_lines(
       UTF-8 JSON object. The check stops at that line.
 
     Only ``unanchored`` sets ``ok``. Only ``broken`` sets ``broken``.
+    ChainVerifier runs the same check one line at a time.
     """
-    import hashlib
+    verifier = ChainVerifier()
+    for line in lines:
+        verifier.add(line)
+    return verifier.result(session_id=session_id)
 
-    total = len(lines)
-    root_hash = ""
-    if lines:
-        try:
-            root_hash = hashlib.sha256(
-                lines[-1].encode("utf-8", "surrogateescape")
-            ).hexdigest()
-        except UnicodeEncodeError:
-            root_hash = ""
 
-    links = 0
-    unlinked = 0
-    first_unlinked: int | None = None
-    broken_at: int | None = None
-    broken_event_id = ""
-    prev_digest = ""
-    for i, line in enumerate(lines):
+class ChainVerifier:
+    """verify_chain_lines for a reader that has one line at a time.
+
+    Call add() with each line, in order, then result(). Only the last line
+    and the digest of the one before it are held, so a reader of a large
+    file never holds all of it.
+    """
+
+    def __init__(self) -> None:
+        self.total = 0
+        self._last: str | None = None
+        self._links = 0
+        self._unlinked = 0
+        self._first_unlinked: int | None = None
+        self._broken_at: int | None = None
+        self._broken_event_id = ""
+        self._prev_digest = ""
+
+    def add(self, line: str) -> None:
+        import hashlib
+
+        i = self.total
+        self.total += 1
+        self._last = line
+        if self._broken_at is not None:
+            return
         try:
             obj = json.loads(line)
         except (ValueError, RecursionError):
-            broken_at = i
-            break
+            self._broken_at = i
+            return
         if not isinstance(obj, dict):
-            broken_at = i
-            break
+            self._broken_at = i
+            return
         event_id = obj.get("event_id", "")
         stored = obj.get("prev_hash", "")
         try:
             raw = line.encode("utf-8")
         except UnicodeEncodeError:
-            broken_at, broken_event_id = i, event_id
-            break
+            self._broken_at, self._broken_event_id = i, event_id
+            return
         if i == 0:
             if stored != "":
-                broken_at, broken_event_id = i, event_id
-                break
-        elif not isinstance(stored, str) or (stored and stored != prev_digest):
-            broken_at, broken_event_id = i, event_id
-            break
+                self._broken_at, self._broken_event_id = i, event_id
+                return
+        elif not isinstance(stored, str) or (stored and stored != self._prev_digest):
+            self._broken_at, self._broken_event_id = i, event_id
+            return
         elif stored:
-            links += 1
+            self._links += 1
         else:
-            unlinked += 1
-            if first_unlinked is None:
-                first_unlinked = i
-        prev_digest = hashlib.sha256(raw).hexdigest()
+            self._unlinked += 1
+            if self._first_unlinked is None:
+                self._first_unlinked = i
+        self._prev_digest = hashlib.sha256(raw).hexdigest()
 
-    if broken_at is not None:
-        state = "broken"
-    elif total == 0:
-        state = "empty"
-    elif unlinked == 0:
-        state = "unanchored"
-    elif unlinked == total - 1:
-        state = "legacy"
-    else:
-        state = "partial"
-    return ChainVerifyResult(
-        session_id=session_id,
-        ok=state == "unanchored",
-        total_events=total,
-        broken_at=broken_at,
-        broken_event_id=broken_event_id,
-        state=state,
-        broken=state == "broken",
-        links_verified=links,
-        first_unlinked_at=first_unlinked,
-        root_hash=root_hash,
-    )
+    def result(self, *, session_id: str = "") -> ChainVerifyResult:
+        import hashlib
+
+        total = self.total
+        root_hash = ""
+        if self._last is not None:
+            try:
+                root_hash = hashlib.sha256(
+                    self._last.encode("utf-8", "surrogateescape")
+                ).hexdigest()
+            except UnicodeEncodeError:
+                root_hash = ""
+        if self._broken_at is not None:
+            state = "broken"
+        elif total == 0:
+            state = "empty"
+        elif self._unlinked == 0:
+            state = "unanchored"
+        elif self._unlinked == total - 1:
+            state = "legacy"
+        else:
+            state = "partial"
+        return ChainVerifyResult(
+            session_id=session_id,
+            ok=state == "unanchored",
+            total_events=total,
+            broken_at=self._broken_at,
+            broken_event_id=self._broken_event_id,
+            state=state,
+            broken=state == "broken",
+            links_verified=self._links,
+            first_unlinked_at=self._first_unlinked,
+            root_hash=root_hash,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -794,6 +969,25 @@ def verify_chain_lines(
 # ---------------------------------------------------------------------------
 
 def cmd_audit(args: argparse.Namespace) -> int:
+    """CLI handler for ``audit``.
+
+    A file named with ``--policy`` must exist and hold a JSON object, or
+    audit exits 2 before it reads the session. If its rules have the wrong
+    shape, audit exits 1, as ``policy backtest`` does. With no ``--policy``,
+    a missing .agent-scope.json means no policy, as before.
+    """
+    policy_arg = getattr(args, "policy", None)
+    policy: Policy | None = None
+    if policy_arg is not None:
+        try:
+            policy = Policy.load(policy_arg, required=True)
+        except PolicyFileError as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 2
+        except PolicyShapeError as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 1
+
     store = TraceStore(args.trace_dir)
 
     session_id = args.session_id
@@ -815,14 +1009,14 @@ def cmd_audit(args: argparse.Namespace) -> int:
             chain_result.format()
             return 1
 
-    require_object_event_data(
-        store.load_events(full_id), event_types=AUDIT_DATA_EVENT_TYPES
-    )
+    events = store.load_events(full_id)
+    require_object_event_data(events, event_types=AUDIT_DATA_EVENT_TYPES)
     if chain_result is not None:
         chain_result.format()
 
-    policy_path = getattr(args, "policy", ".agent-scope.json")
-    report = audit_session(store, full_id, policy_path=policy_path)
+    if policy_arg is None:
+        policy = Policy.load(DEFAULT_POLICY_PATH)
+    report = _audit_events(full_id, events, policy)
     format_audit(report)
 
     # Exit 1 if there are violations so CI can catch them

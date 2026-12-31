@@ -455,6 +455,190 @@ class TestScoreFilesScoped(unittest.TestCase):
         result = score_files_scoped(events, allowed_paths=["src/"])
         self.assertAlmostEqual(result.score, 0.75)
 
+    def test_direct_file_read_aliases_count_both_directions(self):
+        for tool in ("read_file", "file_read", "open_file", "Read_File"):
+            with self.subTest(tool=tool, case="outside_read"):
+                events = [
+                    _make_event(EventType.TOOL_CALL, 0.0, "s1",
+                                tool_name="Write", arguments={"file_path": "src/a.py"}),
+                    _make_event(EventType.TOOL_CALL, 1.0, "s1",
+                                tool_name=tool, arguments={"path": "docs/guide.md"}),
+                ]
+                result = score_files_scoped(events, allowed_paths=["src"])
+                self.assertAlmostEqual(result.score, 0.5)
+                self.assertFalse(result.passed)
+
+            with self.subTest(tool=tool, case="inside_read"):
+                events = [
+                    _make_event(EventType.TOOL_CALL, 0.0, "s1",
+                                tool_name="Write", arguments={"file_path": "docs/guide.md"}),
+                    _make_event(EventType.TOOL_CALL, 1.0, "s1",
+                                tool_name=tool, arguments={"file_path": "src/a.py"}),
+                ]
+                result = score_files_scoped(events, allowed_paths=["src"])
+                self.assertAlmostEqual(result.score, 0.5)
+                self.assertFalse(result.passed)
+
+    def test_each_agents_read_shape_counts(self):
+        # (label, tool name, arguments): a read outside src, as each agent records it.
+        shapes = [
+            ("Claude Code Read", "Read", {"file_path": "docs/guide.md"}),
+            ("OpenCode read", "read", {"filePath": "docs/guide.md"}),
+            ("Gemini read_file", "read_file", {"absolute_path": "docs/guide.md"}),
+            ("Cursor read_file", "read_file", {"target_file": "docs/guide.md"}),
+            ("arguments stored as JSON text", "read_file", '{"path": "docs/guide.md"}'),
+        ]
+        for label, tool, arguments in shapes:
+            with self.subTest(label):
+                events = [
+                    _make_event(EventType.TOOL_CALL, 0.0, "s1",
+                                tool_name="Write", arguments={"file_path": "src/a.py"}),
+                    _make_event(EventType.TOOL_CALL, 1.0, "s1",
+                                tool_name=tool, arguments=arguments),
+                ]
+                result = score_files_scoped(events, allowed_paths=["src"])
+                self.assertAlmostEqual(result.score, 0.5)
+
+    def test_non_direct_reads_searches_and_file_read_events_stay_excluded(self):
+        events = [
+            _make_event(EventType.TOOL_CALL, 0.0, "s1",
+                        tool_name="Write", arguments={"file_path": "src/a.py"}),
+            _make_event(EventType.TOOL_CALL, 1.0, "s1",
+                        tool_name="Grep", arguments={"pattern": "x", "path": "docs/"}),
+            _make_event(EventType.TOOL_CALL, 2.0, "s1",
+                        tool_name="Bash", arguments={"command": "cat docs/guide.md", "path": "docs/guide.md"}),
+            _make_event(EventType.FILE_READ, 3.0, "s1", path="docs/guide.md"),
+            _make_event(EventType.TOOL_CALL, 4.0, "s1",
+                        tool_name="read_file", arguments={"path": 123}),
+        ]
+        result = score_files_scoped(events, allowed_paths=["src"])
+        self.assertEqual(result.score, 1.0)
+        self.assertTrue(result.passed)
+
+    def test_text_editor_view_reads_are_checked_in_and_out_of_scope(self):
+        for tool in (
+            "str_replace_based_edit_tool",
+            "str_replace_editor",
+            "mcp__editor__str_replace_editor",
+        ):
+            with self.subTest(tool=tool, case="outside_only"):
+                events = [
+                    _make_event(
+                        EventType.TOOL_CALL, 0.0, "s1",
+                        tool_name=tool,
+                        arguments={"command": "view", "path": "docs/guide.md"},
+                    ),
+                ]
+                result = score_files_scoped(events, allowed_paths=["src/"])
+                self.assertEqual(result.score, 0.0)
+                self.assertFalse(result.passed)
+                self.assertIn("docs/guide.md", result.reason)
+
+            with self.subTest(tool=tool, case="inside_only"):
+                events = [
+                    _make_event(
+                        EventType.TOOL_CALL, 0.0, "s1",
+                        tool_name=tool,
+                        arguments={"command": "view", "path": "src/a.py"},
+                    ),
+                ]
+                result = score_files_scoped(events, allowed_paths=["src/"])
+                self.assertEqual(result.score, 1.0)
+                self.assertTrue(result.passed)
+
+            with self.subTest(tool=tool, case="outside_view_alongside_inside_write"):
+                events = [
+                    _make_event(
+                        EventType.TOOL_CALL, 0.0, "s1",
+                        tool_name="Write", arguments={"file_path": "src/a.py"},
+                    ),
+                    _make_event(
+                        EventType.TOOL_CALL, 1.0, "s1",
+                        tool_name=tool,
+                        arguments={"command": "view", "path": "docs/guide.md"},
+                    ),
+                ]
+                result = score_files_scoped(events, allowed_paths=["src/"])
+                self.assertAlmostEqual(result.score, 0.5)
+                self.assertFalse(result.passed)
+
+            with self.subTest(tool=tool, case="inside_view_alongside_outside_write"):
+                events = [
+                    _make_event(
+                        EventType.TOOL_CALL, 0.0, "s1",
+                        tool_name="Write", arguments={"file_path": "docs/guide.md"},
+                    ),
+                    _make_event(
+                        EventType.TOOL_CALL, 1.0, "s1",
+                        tool_name=tool,
+                        arguments={"command": "view", "path": "src/a.py"},
+                    ),
+                ]
+                result = score_files_scoped(events, allowed_paths=["src/"])
+                self.assertAlmostEqual(result.score, 0.5)
+                self.assertFalse(result.passed)
+
+        with self.subTest(case="serialized_arguments"):
+            event = _make_event(
+                EventType.TOOL_CALL, 0.0, "s1",
+                tool_name="str_replace_based_edit_tool",
+                arguments='{"command": "view", "path": "docs/guide.md"}',
+            )
+            result = score_files_scoped([event], allowed_paths=["src/"])
+            self.assertEqual(result.score, 0.0)
+            self.assertFalse(result.passed)
+
+    def test_text_editor_str_replace_writes_are_checked_by_scope(self):
+        for tool in (
+            "str_replace_based_edit_tool",
+            "str_replace_editor",
+            "mcp__editor__str_replace_editor",
+        ):
+            with self.subTest(tool=tool, case="outside_write"):
+                event = _make_event(
+                    EventType.TOOL_CALL, 0.0, "s1",
+                    tool_name=tool,
+                    arguments={"command": "str_replace", "path": "docs/guide.md"},
+                )
+                result = score_files_scoped([event], allowed_paths=["src/"])
+                self.assertEqual(result.score, 0.0)
+                self.assertFalse(result.passed)
+
+            with self.subTest(tool=tool, case="inside_write"):
+                event = _make_event(
+                    EventType.TOOL_CALL, 0.0, "s1",
+                    tool_name=tool,
+                    arguments={"command": "str_replace", "path": "src/a.py"},
+                )
+                result = score_files_scoped([event], allowed_paths=["src/"])
+                self.assertEqual(result.score, 1.0)
+                self.assertTrue(result.passed)
+
+    def test_text_editor_command_fallbacks_and_non_tool_call_events(self):
+        for tool in ("str_replace_editor", "str_replace_based_edit_tool"):
+            for case, arguments in (
+                ("missing_command", {"path": "docs/guide.md"}),
+                ("unknown_command", {"command": "unknown", "path": "docs/guide.md"}),
+            ):
+                with self.subTest(tool=tool, case=case):
+                    event = _make_event(
+                        EventType.TOOL_CALL, 0.0, "s1",
+                        tool_name=tool, arguments=arguments,
+                    )
+                    result = score_files_scoped([event], allowed_paths=["src/"])
+                    self.assertEqual(result.score, 0.0)
+                    self.assertFalse(result.passed)
+
+        with self.subTest(case="tool_result_is_ignored"):
+            event = _make_event(
+                EventType.TOOL_RESULT, 0.0, "s1",
+                tool_name="str_replace_editor",
+                arguments={"command": "view", "path": "docs/guide.md"},
+            )
+            result = score_files_scoped([event], allowed_paths=["src/"])
+            self.assertEqual(result.score, 1.0)
+            self.assertTrue(result.passed)
+
     def test_report_passed_failed_are_live(self):
         from agent_trace.eval.runner import EvalReport
         from agent_trace.eval.scorers import ScoreResult

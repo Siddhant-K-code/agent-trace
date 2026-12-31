@@ -43,11 +43,14 @@ Schema v1 reports `schema_version: 1`, `agent_written_lines`, reviewed,
 unreviewed, and unknown line counts and percentages, plus authorship and review
 states. The unreviewed ratio is `null` when review state is unknown.
 
+What happened to the lines after they were merged is a separate section of the
+same report. See [Outcomes after merge](cognitive-debt.md#outcomes-after-merge).
+
 ## Agent-written lines
 
 A write is a `file_write` event or a tool call that `watch` treats as an edit
 (see [Paths and edits](commands.md#watch)). An MCP tool whose name ends in
-`apply_patch`, `edit_file`, `file_edit`, `search_replace`,
+`apply_patch`, `create_file`, `edit_file`, `file_edit`, `search_replace`,
 `str_replace_editor`, `str_replace_based_edit_tool`, `write_file` or
 `write_to_file`, such as `mcp__filesystem__write_file`, is also a write. These
 are not counted:

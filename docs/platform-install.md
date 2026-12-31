@@ -106,6 +106,10 @@ at. It writes nothing. The printed hooks:
 
 ### Metadata-only capture
 
+For optional test and output-cut markers, set
+[`AGENT_STRACE_METADATA_FACTS`](commands.md#push) in the environment of the
+hook process. The setting does not turn on capture, upload or streaming.
+
 `agent-strace hook --metadata-only` records:
 
 - event types, timestamps, and event IDs;
@@ -116,6 +120,11 @@ at. It writes nothing. The printed hooks:
 - subagent IDs, types, and names, and parent links;
 - token counts when the provider reports them;
 - the names and digests of the agent's hook config files at session start;
+- the kinds, scopes and digests of the agent's instruction files, skills,
+  plugins and hook settings at session start, the reason for each digest that
+  is missing, whether each MCP server is pinned, and whether the list is
+  complete. Every other text in it, such as a name, path, package or version,
+  is `[OMITTED]`. See [Recorded setup](commands.md#recorded-setup);
 - the key names of tool input objects (for example `command`), without their
   values.
 
@@ -131,7 +140,10 @@ Secret redaction is always on in this mode. `AGENT_TRACE_NO_REDACT` and
 
 The session's `meta.json` still holds the attribution agent-trace records for
 every session: OS user, hostname, process ancestry, git remote URL, branch,
-commit, and working directory. Treat traces as identifying data.
+commit, and working directory. Treat traces as identifying data. A collector
+the hooks stream to gets none of that text, nor the hook config files' names
+and digests, nor the digests of the recorded setup, nor `read.sha256`: it gets what
+[`push`](commands.md#push) sends. See [`hook`](commands.md#hook).
 
 ## Install
 
@@ -192,8 +204,19 @@ make sure standard users cannot write to it.
 
 To send events to a central [collector](server.md) instead of each project's
 `.agent-traces/`, add an `env` object to each Copilot policy entry, for example
-`"env": {"AGENT_STRACE_ENDPOINT": "https://collector.example.com"}`. Remote
-events get the same metadata-only transform and redaction.
+`"env": {"AGENT_STRACE_ENDPOINT": "https://collector.example.com"}`. The
+hooks then send what [`push`](commands.md#push) sends under its metadata tier:
+each event as `push`'s line for it, without `seq`, and the session metadata as
+`push`'s body, with `upload_tier: "metadata"`. See
+[`hook`](commands.md#hook) for what that leaves out.
+
+The hooks build what they send from the session's local `meta.json`, so they
+still need a trace store they can write. If they cannot write it, a
+`--metadata-only` hook sends nothing to the collector and prints the reason to
+stderr, such as `agent-strace: event not sent to the collector: meta.json
+cannot be read: ...`. The hook exits 0 and the tool call goes on. Earlier
+versions still streamed most events in that case, such as each prompt and
+tool call, and hooks without `--metadata-only` still do.
 
 ### 4. Remove per-user agent-trace hooks
 

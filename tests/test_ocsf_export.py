@@ -213,6 +213,23 @@ class TestClasses(OcsfCase):
         self.assertEqual(len(set(uids)), 4)
         self.assertEqual({r["metadata"]["original_event_uid"] for r in records}, {"event-1"})
 
+    def test_embedded_line_separators_keep_the_file_activity(self):
+        self.start(attribution={"working_dir": "/srv/app"})
+        expected = []
+        for index, separator in enumerate("\v\f\x1c\x1d\x1e\x85\u2028\u2029\r"):
+            for newline in ("\n", "\r\n"):
+                path = f"app{index}.py"
+                patch_text = newline.join((
+                    "*** Begin Patch", "*** Update File: example.py", "@@", "+text",
+                    f"*** Update File: {path}", "@@",
+                    f"+text{separator}*** Delete File: example.py",
+                    "*** End Patch",
+                ))
+                self.call("apply_patch", {"command": patch_text})
+                expected.extend((("Update", "/srv/app/example.py"), ("Update", f"/srv/app/{path}")))
+        records, _ = self.export()
+        self.assertEqual([(r["activity_name"], r["file"]["path"]) for r in records], expected)
+
     def test_every_patch_shape_has_a_record_for_each_file(self):
         self.start(attribution={"working_dir": "/srv/app"})
         # OpenCode's patch tool, then apply_patch with patchText and with a list command.

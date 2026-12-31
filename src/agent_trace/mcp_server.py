@@ -301,8 +301,8 @@ _TOOLS: list[dict] = [
                     "type": "string",
                     "description": (
                         "Git revision range to read Entire-Checkpoint, Agent-Logs-Url, "
-                        "Claude-Session, Assisted-by, Generated-by and Made-with "
-                        "trailers, agent co-authors, Copilot cloud agent and Google "
+                        "Claude-Session, Amp-Thread-ID, Assisted-by, Generated-by "
+                        "and Made-with trailers, agent co-authors, Copilot cloud agent and Google "
                         "Jules authors, aider name suffixes, and git-ai notes "
                         "(refs/notes/ai) from, such as origin/main..HEAD. Reported, "
                         "not graded, except by the disclosure check."

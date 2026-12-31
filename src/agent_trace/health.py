@@ -12,14 +12,17 @@ import hashlib
 import json
 import sys
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from importlib import resources
 from typing import Any, Sequence, TextIO
 
 from .agent_transcript_import import TRANSCRIPT_START_MODES
 from .backfill import hook_agent_names
+from .amp_import import IMPORT_MODE as AMP_MODE
+from .amp_import import PROVIDER as AMP_PROVIDER
 from .claude_action_import import IMPORT_MODE as CLAUDE_ACTION_MODE
 from .claude_action_import import SOURCE as CLAUDE_ACTION_PROVIDER
+from .correlation import correlate_tool_events
 from .disclosure import count_redacted_events
 from .entire_checkpoint import ENTIRE_MODE, ENTIRE_PROVIDER
 from .entire_signature import (
@@ -44,6 +47,7 @@ from .external_evidence import (
     signal_lines,
 )
 from .hook_config import (
+    claude_retention_warning,
     ADDED,
     CHANGED,
     ENTRY_REMOVED,
@@ -52,14 +56,17 @@ from .hook_config import (
     hook_config_report,
 )
 from .hooks import (
+    CAPTURE_METADATA_ONLY,
+    CAPTURE_MODE_KEY,
     IMPLICIT_SESSION_SOURCE,
+    OMITTED,
     REDACTION_MODE_KEY,
     REDACTION_OFF,
     REDACTION_ON,
     _PROVIDER_AGENT,
 )
 from .inert import inert
-from .models import EventType, SessionMeta, TraceEvent, usable_text, usable_time
+from .models import EventType, SessionMeta, TraceEvent, usable_object, usable_text, usable_time
 from .store import (
     AmbiguousSessionPrefixError,
     CorruptSessionMetaError,
@@ -67,6 +74,7 @@ from .store import (
     RefusedSessionError,
     TraceStore,
 )
+from .working_tree import WorkingTreeReport, session_working_tree
 
 CAPTURE_MATRIX_RESOURCE = "capture_matrix.json"
 CAPTURE_MATRIX_SCHEMA_VERSION = 1
@@ -75,7 +83,7 @@ REDACTION_MIXED = "mixed"
 REDACTION_NOT_RECORDED = "not_recorded"
 _RECORDED_REDACTION_MODES = (REDACTION_ON, REDACTION_OFF)
 # Importer session_start modes that record the redaction mode they applied.
-_RECORDING_IMPORT_MODES = TRANSCRIPT_START_MODES | {ENTIRE_MODE, CLAUDE_ACTION_MODE}
+_RECORDING_IMPORT_MODES = TRANSCRIPT_START_MODES | {ENTIRE_MODE, CLAUDE_ACTION_MODE, AMP_MODE}
 _REDACTION_LABELS = {
     REDACTION_ON: "on (recorded at session start)",
     REDACTION_OFF: "off (recorded at session start)",
@@ -98,6 +106,7 @@ _SOURCE_LABELS = {
     "hook_metadata": "hook metadata",
     "checkpoint_import": "Entire checkpoint import",
     "action_output_import": "Claude Code Action output import",
+    "thread_export_import": "Amp thread export import",
 }
 _HOOK_CONFIG_LABELS = {
     CHANGED: "the hook settings changed",
@@ -105,6 +114,7 @@ _HOOK_CONFIG_LABELS = {
     REMOVED: "hook settings removed",
     ENTRY_REMOVED: "the agent-strace entry is gone",
 }
+_UNRECORDED_PREVIEW = 20
 _FINALIZED_LABELS = {
     True: "yes",
     False: "no (active-session marker present)",
@@ -228,7 +238,13 @@ def detect_provider(meta: SessionMeta, events: Sequence[TraceEvent]) -> Provider
     Code Action reader wrote gets the ``claude-code-action`` entry. Their
     known gaps make the session ``partial`` at best, so the marker can only
     lower a status.
+
+    An Amp thread import gets the ``amp-export`` entry even when hooks wrote
+    to the session too: the plugin resumes an imported thread under the same
+    session ID, and the imported part keeps its gaps.
     """
+    if any(_is_import_start(event, AMP_MODE) for event in events):
+        return ProviderEvidence(AMP_PROVIDER, "thread_export_import")
     providers = sorted({_AGENT_PROVIDER[name] for name in hook_agent_names(list(events))})
     if len(providers) > 1:
         return ProviderEvidence(conflicting=tuple(providers))
@@ -427,6 +443,52 @@ def redaction_state_for(meta: SessionMeta, events: Sequence[TraceEvent]) -> Reda
 
 
 @dataclass(frozen=True)
+class ToolEvidence:
+    """One call in stream order. Event numbers start at one, including non-tool events."""
+
+    call_event: int
+    outcome: str
+    outcome_event: int | None = None
+    reply: str | None = None
+
+
+def _reply_state(event: TraceEvent) -> str:
+    """Report explicit capture markers without judging the content or the tool."""
+    data = usable_object(event.data)
+    fields = ("result", "output", "content_preview", "stdout", "stderr")
+    values = [data.get(key) for key in fields]
+    if (
+        data.get("content_omitted") is True
+        or data.get(CAPTURE_MODE_KEY) == CAPTURE_METADATA_ONLY
+        or OMITTED in values
+    ):
+        return "omitted"
+    if (
+        data.get("output_truncated") is True
+        or data.get("truncated") is True
+        or any(isinstance(v, str) and v.rstrip().endswith("... (truncated)") for v in values)
+    ):
+        return "truncated"
+    return "recorded" if any(v not in (None, "", [], {}) for v in values) else "absent"
+
+
+def tool_evidence_for(events: Sequence[TraceEvent]) -> tuple[ToolEvidence, ...]:
+    """Describe only uncontested links, independently of the health grade."""
+    links = correlate_tool_events(events, strict=True)
+    outcomes = {call: result for result, call in links.outcome_calls.items()}
+    rows = []
+    for call, state in links.call_outcomes.items():
+        outcome = outcomes.get(call)
+        if outcome is None:
+            reason = "ambiguous" if state == "ambiguous_result" else "missing"
+            rows.append(ToolEvidence(call + 1, reason))
+        else:
+            reply = _reply_state(events[outcome]) if state == "recorded_result" else None
+            rows.append(ToolEvidence(call + 1, state, outcome + 1, reply))
+    return tuple(rows)
+
+
+@dataclass(frozen=True)
 class HealthReport:
     """An evidence-health result plus the inputs the CLI supplied to the core."""
 
@@ -445,6 +507,10 @@ class HealthReport:
     checkpoint_signatures: tuple[CheckpointSignature, ...] | None = None
     # Set when the session's hooks recorded the hook settings they ran from.
     hook_config: HookConfigReport | None = None
+    # Set when the session's hooks recorded the state of the working tree.
+    working_tree: WorkingTreeReport | None = None
+    retention_warning: str | None = None
+    tool_evidence: tuple[ToolEvidence, ...] | None = None
 
     @property
     def exit_code(self) -> int:
@@ -474,8 +540,14 @@ class HealthReport:
             payload["checkpoint_signatures"] = [
                 signature.to_dict() for signature in self.checkpoint_signatures
             ]
+        if self.retention_warning:
+            payload["retention_warning"] = self.retention_warning
         if self.hook_config is not None:
             payload["hook_config"] = self.hook_config.to_dict()
+        if self.working_tree is not None:
+            payload["working_tree"] = self.working_tree.to_dict()
+        if self.tool_evidence is not None:
+            payload["tool_evidence"] = [asdict(row) for row in self.tool_evidence]
         return payload
 
 
@@ -530,7 +602,19 @@ def _hook_config_text(hook_config: HookConfigReport) -> str:
     earlier = hook_config.compared_with
     if hook_config.changes:
         return f"changed since session {earlier}" if earlier else "changed during this session"
+    if hook_config.omitted:
+        return "not compared: this copy omits the hook file paths, digests or directory"
     return f"unchanged since session {earlier}" if earlier else "no earlier session to compare with"
+
+
+def _working_tree_text(working_tree: WorkingTreeReport) -> str:
+    if not working_tree.compared:
+        reason = working_tree.unavailable.replace("_", " ")
+        return f"not compared ({inert(reason)})" if reason else "not compared: no state at both the start and the end"
+    count = len(working_tree.unrecorded)
+    if not count:
+        return "no change without a file event"
+    return f"{count} file{'s' if count != 1 else ''} changed with no file event"
 
 
 def format_health_text(report: HealthReport, out: TextIO) -> None:
@@ -538,6 +622,8 @@ def format_health_text(report: HealthReport, out: TextIO) -> None:
     w = out.write
     w(f"Evidence health: {result.status.value}\n")
     w(f"Session:   {report.session_id}\n")
+    if report.retention_warning:
+        w(f"WARNING: {report.retention_warning}\n")
     provider = result.provider or "unknown"
     if report.provider.source:
         provider += f" (from {_SOURCE_LABELS[report.provider.source]})"
@@ -556,6 +642,12 @@ def format_health_text(report: HealthReport, out: TextIO) -> None:
         w(f"Hooks:     {_hook_config_text(report.hook_config)}\n")
         for change in report.hook_config.changes:
             w(f"  - {inert(change.path)}: {_HOOK_CONFIG_LABELS[change.change]}\n")
+    if report.working_tree is not None:
+        w(f"Files:     {_working_tree_text(report.working_tree)}\n")
+        for changed in report.working_tree.unrecorded[:_UNRECORDED_PREVIEW]:
+            w(f"  - {inert(changed.path)}{changed.describe()}\n")
+        if (more := len(report.working_tree.unrecorded) - _UNRECORDED_PREVIEW) > 0:
+            w(f"  - and {more} more\n")
 
     observed = [r for r in result.reasons if r.kind == EvidenceHealthReasonKind.OBSERVED]
     limitations = [
@@ -590,6 +682,18 @@ def format_health_text(report: HealthReport, out: TextIO) -> None:
         format_signature_text(report.checkpoint_signatures, out)
     if report.external is not None:
         format_external_text(report.external, out)
+    if report.tool_evidence is not None:
+        w("\nTool evidence (events numbered from 1):\n")
+        if not report.tool_evidence:
+            w("  no tool calls recorded\n")
+        for row in report.tool_evidence:
+            detail = row.outcome
+            if row.outcome_event is not None:
+                kind = "result" if row.outcome == "recorded_result" else "error"
+                detail = f"{kind} #{row.outcome_event}"
+            if row.reply is not None:
+                detail += f" (reply {row.reply})"
+            w(f"  call #{row.call_event}: {detail}\n")
 
 
 def format_signature_text(signatures: Sequence[CheckpointSignature], out: TextIO) -> None:
@@ -677,12 +781,26 @@ def cmd_health(args: argparse.Namespace) -> int:
         return 2
     if external is not None:
         report = replace(report, external=external)
+    if report.provider.provider == "claude":
+        from .retention import RetentionConfig
+
+        try:
+            warning = claude_retention_warning(RetentionConfig.load().min_age_days)
+        except (OSError, ValueError):
+            warning = "Could not read retention policy to compare transcript lifetime."
+        report = replace(report, retention_warning=warning)
     if report.provider.provider == ENTIRE_PROVIDER:
         signatures = check_signatures(
             entire_checkpoint_ids(events), getattr(args, "commits", None) or "",
         )
         report = replace(report, checkpoint_signatures=signatures)
-    report = replace(report, hook_config=hook_config_report(store, meta, events))
+    report = replace(
+        report,
+        hook_config=hook_config_report(store, meta, events),
+        working_tree=session_working_tree(store, session_id, events),
+    )
+    if getattr(args, "tool_evidence", False):
+        report = replace(report, tool_evidence=tool_evidence_for(events))
     if getattr(args, "format", "text") == "json":
         sys.stdout.write(json.dumps(report.to_dict(), indent=2) + "\n")
     else:

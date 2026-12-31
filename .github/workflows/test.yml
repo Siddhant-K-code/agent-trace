@@ -5,12 +5,22 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    # ready_for_review runs the jobs a draft skipped.
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
 
+concurrency:
+  # A pull request only needs the run for its latest commit. Any other run has
+  # a group of its own, so a run on main is never cancelled or left waiting.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Every job skips a draft pull request, which runs once it is marked ready.
 jobs:
   test:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -35,6 +45,7 @@ jobs:
 
   lint:
     # Lints src/ and fuzz/ with the rules in pyproject.toml.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
 
     steps:
@@ -67,12 +78,15 @@ jobs:
     # under cp1252, and `export --output` writing its file as UTF-8 with the
     # csv module's own line endings, and the event index that keeps each
     # (session, seq) once (binary reads, file IDs and mtimes, and the store
-    # lock across processes), and the git capture behind
-    # `setup --code-state`, and `login`, `logout` and `login --status`
+    # lock across processes), and the normalized session-directory check
+    # under ntpath, and the git capture behind
+    # `setup --code-state` and the recorded working tree, and the setup recorded at session start (paths
+    # and digests that must match other machines), and `login`, `logout` and `login --status`
     # refusing a push.json that is a directory before opening it, without
     # O_NOFOLLOW, which the Linux jobs never run natively. Only these tests
     # run here: the full suite does not yet pass on Windows (POSIX signals
     # and file modes, CRLF in CLI and report output, cp1252 stdout).
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -105,12 +119,14 @@ jobs:
           tests.test_compliance_report.TestJunctionsAreRefused
           tests.test_assignment
           tests.test_store.TestTraceStore
+          tests.test_store.TestSessionDirContainment
           tests.test_store.TestStoreWriteLock
           tests.test_store.TestStoredSeq
           tests.test_store.TestSeqRuns
           tests.test_store.TestEventIndex
           tests.test_store.TestAppendEventOnce
           tests.test_server.TestDuplicateSafeEvents
+          tests.test_push
           tests.test_watch_paths.TestTailFollowsReplacedFile
           tests.test_proxy.StdioProxyLifecycleTest
           tests.test_auto_runner
@@ -125,6 +141,8 @@ jobs:
           tests.test_global_scope
           tests.test_code_state
           tests.test_code_match
+          tests.test_config_inventory
+          tests.test_working_tree
         env:
           PYTHONPATH: src
           # Redirected stdout defaults to cp1252, which cannot print the
@@ -136,6 +154,7 @@ jobs:
     # install step must install the checkout, not a PyPI release. Every input
     # is a default, so this also checks that a repository with no traces and
     # no eval config gets a passing review and no eval.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
 
     steps:
@@ -161,6 +180,7 @@ jobs:
           agent-strace --version
 
   vscode-extension:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     defaults:
       run:

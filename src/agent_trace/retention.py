@@ -1,6 +1,7 @@
 """Session data retention management.
 
 Enforces configurable retention policies on the local session store:
+  - min_age_days: protect younger sessions from all three limits
   - max_age_days: delete sessions older than N days
   - max_sessions: keep only the most recent N sessions
   - max_size_mb: delete oldest sessions when total storage exceeds limit
@@ -30,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import shutil
 import sys
 import time
@@ -37,6 +39,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TextIO
 
+from .hook_config import claude_retention_warning
+from .inert import inert
+from .retention_holds import active_holds, cmd_hold, held_session_ids
 from .models import SessionMeta, usable_time
 from .reviewability import _strip_yaml_comment
 from .store import TraceStore
@@ -52,39 +57,54 @@ OPEN_SESSION_IDLE_DAYS = 7
 
 @dataclass
 class RetentionConfig:
-    max_age_days: int | None = None       # delete sessions older than N days
+    max_age_days: int | float | None = None  # delete sessions older than N days
     max_sessions: int | None = None       # keep only the most recent N sessions
     max_size_mb: float | None = None      # delete oldest when storage > N MB
     on_delete: str = "log"                # "log" | "silent"
     log_path: str = ""                    # defaults to <trace_dir>/retention.log
+    min_age_days: int = 0
+
+    def validate(self) -> None:
+        if type(self.min_age_days) is not int or self.min_age_days < 0:
+            raise ValueError("min_age_days must be a nonnegative integer")
+        age = self.max_age_days
+        if age is not None and (
+            type(age) not in (int, float) or (isinstance(age, float) and not math.isfinite(age))
+            or age < self.min_age_days
+        ):
+            raise ValueError("max_age_days must be a finite number at least min_age_days")
 
     @classmethod
     def from_dict(cls, d: dict) -> "RetentionConfig":
         r = d.get("retention", d)  # accept both top-level and nested
-        return cls(
+        if not isinstance(r, dict):
+            raise ValueError("expected a retention policy mapping")
+        policy = cls(
+            min_age_days=r.get("min_age_days", 0),
             max_age_days=r.get("max_age_days"),
             max_sessions=r.get("max_sessions"),
             max_size_mb=r.get("max_size_mb"),
             on_delete=str(r.get("on_delete", "log")),
             log_path=str(r.get("log_path", "")),
         )
+        policy.validate()
+        return policy
 
     @classmethod
     def load(cls, config_path: str | Path | None = None) -> "RetentionConfig":
         """Load from .agent-strace.yaml, falling back to defaults."""
-        paths = []
-        if config_path:
-            paths.append(Path(config_path))
-        paths += [Path(".agent-strace.yaml"), Path(".agent-strace.yml")]
-
-        for p in paths:
-            if p.exists():
-                try:
-                    data = _parse_simple_yaml(p.read_text())
-                    return cls.from_dict(data)
-                except Exception:
-                    pass
-        return cls()
+        project = cls()
+        for path in (Path(".agent-strace.yaml"), Path(".agent-strace.yml")):
+            if path.exists():
+                project = cls.from_dict(_parse_simple_yaml(path.read_text(encoding="utf-8")))
+                break
+        if not config_path or not Path(config_path).exists():
+            return project
+        override = cls.from_dict(_parse_simple_yaml(Path(config_path).read_text(encoding="utf-8")))
+        # An alternate cleanup policy can only strengthen the project's floor.
+        override.min_age_days = max(project.min_age_days, override.min_age_days)
+        override.validate()
+        return override
 
 
 def _parse_simple_yaml(text: str) -> dict:
@@ -323,6 +343,18 @@ class RetentionStatus:
         return self.bytes_to_free / (1024 * 1024)
 
 
+@dataclass
+class _Plan:
+    delete: list[str] = field(default_factory=list)
+    held: set[str] = field(default_factory=set)
+    young: set[str] = field(default_factory=set)
+    open_ids: set[str] = field(default_factory=set)
+
+
+def _below_floor(age_time: float | None, now: float, days: int) -> bool:
+    return days > 0 and (age_time is None or now - age_time < days * 86400)
+
+
 def compute_sessions_to_delete(
     store: TraceStore,
     config: RetentionConfig,
@@ -335,16 +367,29 @@ def compute_sessions_to_delete(
     sessions are never selected and do not count toward the count or size
     limits. Neither does a session with no usable age time.
     """
-    sessions = store.list_sessions()
-    if not sessions:
-        return []
+    return _plan(store, config).delete
 
+
+def _plan(store: TraceStore, config: RetentionConfig) -> _Plan:
+    config.validate()
+    sessions = store.list_sessions()
+    held = held_session_ids(store)
+    plan = _Plan(held=held.intersection(m.session_id for m in sessions))
     now = time.time()
-    eligible, _ = _split_open_sessions(store, sessions, now)
+    eligible, running = _split_open_sessions(
+        store, [m for m in sessions if m.session_id not in held], now,
+    )
+    plan.open_ids = {m.session_id for m in running}
     dated = sorted(
         _dated_sessions(store, eligible),
         key=lambda pair: (pair[0], pair[1].session_id),
     )
+    # Younger sessions still consume the count and size budgets. They sort
+    # last, so protect them after calculating the oldest-first candidates.
+    plan.young = {
+        meta.session_id for stamp, meta in dated
+        if _below_floor(stamp, now, config.min_age_days)
+    }
     sessions_oldest_first = [meta for _, meta in dated]
     to_delete: set[str] = set()
 
@@ -384,9 +429,13 @@ def compute_sessions_to_delete(
                 to_delete.add(meta.session_id)
                 total -= sizes[meta.session_id]
 
+    plan.young.intersection_update(to_delete)
     # Return in oldest-first order for deterministic output
-    ordered = [m.session_id for m in sessions_oldest_first if m.session_id in to_delete]
-    return ordered
+    plan.delete = [
+        m.session_id for m in sessions_oldest_first
+        if m.session_id in to_delete and m.session_id not in plan.young
+    ]
+    return plan
 
 
 def get_retention_status(store: TraceStore, config: RetentionConfig) -> RetentionStatus:
@@ -430,6 +479,8 @@ def get_retention_status(store: TraceStore, config: RetentionConfig) -> Retentio
 class _DeletionResult:
     deleted: list[str] = field(default_factory=list)
     kept_open: list[str] = field(default_factory=list)
+    kept_held: set[str] = field(default_factory=set)
+    kept_young: set[str] = field(default_factory=set)
     bytes_freed: int = 0
 
 
@@ -443,7 +494,10 @@ def _delete_sessions(
     result = _DeletionResult()
     effective_log = log_path or config.log_path or str(store.base_dir / "retention.log")
 
+    config.validate()
     with store.write_lock():
+        # Holds can be added after selection. The hold writer takes this same lock.
+        result.kept_held = held_session_ids(store).intersection(session_ids)
         try:
             # Validate shared record files before deleting any trace data.
             store.external_session_records(set(session_ids))
@@ -456,9 +510,12 @@ def _delete_sessions(
         now = time.time()
         marker_ids = _active_marker_session_ids(store)
         for sid in session_ids:
+            if sid in result.kept_held:
+                continue
             try:
                 session_dir = store._session_dir(sid)
                 checkpoint_path = store.checkpoint_path(sid)
+                meta = None
                 if session_dir.exists():
                     store._session_file(sid, "events.ndjson", "event stream")
                     meta_path = store._session_file(sid, "meta.json", "session metadata")
@@ -467,6 +524,11 @@ def _delete_sessions(
                         if _is_open(store, meta, marker_ids, now):
                             result.kept_open.append(sid)
                             continue
+                if config.min_age_days and _below_floor(
+                    _age_time(store, meta) if meta else None, now, config.min_age_days,
+                ):
+                    result.kept_young.add(sid)
+                    continue
                 size = _retained_session_size_bytes(store, sid)
                 checkpoint_path.unlink(missing_ok=True)
                 if not session_dir.exists():
@@ -519,14 +581,40 @@ def _log_deletion(session_id: str, log_path: str) -> None:
 # CLI handlers
 # ---------------------------------------------------------------------------
 
+def retention_protections(store: TraceStore, config: RetentionConfig, days: float) -> dict:
+    return {
+        "min_age_days": config.min_age_days,
+        "active_holds": len(active_holds(store)),
+        "floor_meets_requirement": config.min_age_days >= days,
+    }
+
+
+def format_protections(info: dict, days: float | None) -> str:
+    result = "meets" if info["floor_meets_requirement"] else "below"
+    comparison = f" ({result} {days:g} days required)" if days is not None else ""
+    return (
+        f"Retention floor: {info['min_age_days']} days{comparison}\n"
+        f"Active holds: {info['active_holds']}\n"
+    )
+
+
 def cmd_retention_status(args: argparse.Namespace, out: TextIO = sys.stdout) -> int:
     store = TraceStore(args.trace_dir)
     config = RetentionConfig.load(getattr(args, "config", None))
     status = get_retention_status(store, config)
+    _write_status(status, out)
+    days = getattr(args, "retention_days", None)
+    out.write(format_protections(retention_protections(store, config, days or 0), days))
+    warning = claude_retention_warning(config.min_age_days)
+    if warning:
+        out.write(f"WARNING: {warning}\n")
+    return 0
 
+
+def _write_status(status: RetentionStatus, out: TextIO) -> None:
     if status.session_count == 0:
         out.write("No sessions found.\n")
-        return 0
+        return
 
     out.write(f"Sessions:    {status.session_count}\n")
     if status.oldest_session_id:
@@ -544,8 +632,6 @@ def cmd_retention_status(args: argparse.Namespace, out: TextIO = sys.stdout) -> 
     else:
         out.write("\nNo sessions exceed retention limits.\n")
 
-    return 0
-
 
 def cmd_retention_clean(args: argparse.Namespace, out: TextIO = sys.stdout) -> int:
     store = TraceStore(args.trace_dir)
@@ -559,19 +645,11 @@ def cmd_retention_clean(args: argparse.Namespace, out: TextIO = sys.stdout) -> i
     if getattr(args, "max_size_mb", None) is not None:
         config.max_size_mb = args.max_size_mb
 
-    to_delete = compute_sessions_to_delete(store, config)
-    _, open_sessions = _split_open_sessions(store, store.list_sessions(), time.time())
-    open_note = (
-        f"Kept: {len(open_sessions)} open session(s)\n" if open_sessions else ""
-    )
-
+    plan = _plan(store, config)
+    to_delete = plan.delete
     if not to_delete:
         out.write("Nothing to delete — all sessions are within retention limits.\n")
-        out.write(open_note)
-        return 0
-
-    dry_run = getattr(args, "dry_run", False)
-    if dry_run:
+    elif getattr(args, "dry_run", False):
         bytes_to_free = sum(
             _retained_session_size_bytes(store, sid) for sid in to_delete
         )
@@ -579,26 +657,34 @@ def cmd_retention_clean(args: argparse.Namespace, out: TextIO = sys.stdout) -> i
         out.write(f"Would delete: {len(to_delete)} session(s) ({mb_to_free:.1f} MB)\n")
         for sid in to_delete:
             out.write(f"  {sid}\n")
-        out.write(open_note)
-        return 0
-
-    result = _delete_sessions(store, to_delete, config)
-    mb_freed = result.bytes_freed / (1024 * 1024)
-    out.write(f"Deleted: {len(result.deleted)} session(s) ({mb_freed:.1f} MB freed)\n")
-    kept = len({m.session_id for m in open_sessions} | set(result.kept_open))
-    if kept:
-        out.write(f"Kept: {kept} open session(s)\n")
+    else:
+        result = _delete_sessions(store, to_delete, config)
+        mb_freed = result.bytes_freed / (1024 * 1024)
+        out.write(f"Deleted: {len(result.deleted)} session(s) ({mb_freed:.1f} MB freed)\n")
+        plan.open_ids.update(result.kept_open)
+        plan.held.update(result.kept_held)
+        plan.young.update(result.kept_young)
+    if plan.open_ids:
+        out.write(f"Kept: {len(plan.open_ids)} open session(s)\n")
+    if plan.held or config.min_age_days:
+        out.write(f"Kept: {len(plan.held)} held, {len(plan.young)} below the retention floor\n")
     return 0
 
 
-def cmd_retention(args: argparse.Namespace) -> int:
+def cmd_retention(args: argparse.Namespace, out: TextIO = sys.stdout) -> int:
     sub = getattr(args, "retention_command", None)
-    if sub == "status":
-        return cmd_retention_status(args)
-    if sub == "clean":
-        return cmd_retention_clean(args)
+    try:
+        if sub == "status":
+            return cmd_retention_status(args, out)
+        if sub == "clean":
+            return cmd_retention_clean(args, out)
+        if sub == "hold":
+            return cmd_hold(TraceStore(args.trace_dir), args, out)
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"[retention] {inert(exc)}\n")
+        return 2
     sys.stderr.write(
-        "Usage: agent-strace retention <status|clean> [--dry-run]\n"
-        "Run `agent-strace retention --help` for details.\n"
+        "Usage: agent-strace retention <status|clean|hold>\n"
+        "Run agent-strace retention --help for details.\n"
     )
     return 1

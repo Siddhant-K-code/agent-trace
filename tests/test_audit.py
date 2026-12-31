@@ -7,21 +7,28 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
+from unittest import mock
 
 from agent_trace.audit import (
     AuditEntry,
     AuditReport,
     Policy,
+    PolicyFileError,
+    PolicyShapeError,
     _cmd_matches,
     _glob_match,
     _extract_urls,
     _is_sensitive,
     _url_allowed,
     audit_session,
+    checked_policy,
+    cmd_audit,
     format_audit,
     verify_chain,
 )
+from agent_trace.cli import build_parser
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.store import TraceStore
 
@@ -299,6 +306,327 @@ class TestFileReadPolicy(unittest.TestCase):
         report = audit_session(store, "sess1", policy_path=self.policy_path)
         self.assertEqual(report.entries[0].verdict, "denied")
         tmp2.cleanup()
+
+
+class TestFilePolicyResolvesDots(unittest.TestCase):
+    """files rules match a path once its "." and ".." are resolved, as text."""
+
+    def _verdicts(self, policy: dict, tool_name: str, paths: list[str]) -> dict:
+        events = [
+            _make_event(EventType.TOOL_CALL, float(i), "sess1",
+                        tool_name=tool_name, arguments={"file_path": path})
+            for i, path in enumerate(paths)
+        ]
+        store, tmp = _make_store(events)
+        self.addCleanup(tmp.cleanup)
+        report = audit_session(store, "sess1", policy_path=_write_policy(policy, tmp.name))
+        return {entry.action.split(" ", 1)[1]: entry.verdict for entry in report.entries}
+
+    def test_a_dot_dot_does_not_leave_an_allowed_folder(self):
+        for tool_name, rule in (("Read", "read"), ("Write", "write")):
+            with self.subTest(tool_name=tool_name):
+                verdicts = self._verdicts(
+                    {"files": {rule: {"allow": ["src/**"]}}}, tool_name,
+                    ["src/../../etc/passwd", "./src/../x", "src/a.py", "src/./a.py", "src//a.py"],
+                )
+                self.assertEqual(verdicts, {
+                    "src/../../etc/passwd": "denied", "./src/../x": "denied",
+                    "src/a.py": "allowed", "src/./a.py": "allowed", "src//a.py": "allowed",
+                })
+        verdicts = self._verdicts(
+            {"files": {"read": {"allow": ["/w/src/**"]}}}, "Read",
+            ["/w/src/../../etc/shadow", "/w/src/a.py"],
+        )
+        self.assertEqual(verdicts, {"/w/src/../../etc/shadow": "denied", "/w/src/a.py": "allowed"})
+
+    def test_a_dot_dot_does_not_get_past_a_deny_rule(self):
+        for tool_name, rule in (("Read", "read"), ("Write", "write")):
+            with self.subTest(tool_name=tool_name):
+                verdicts = self._verdicts(
+                    {"files": {rule: {"deny": ["/etc/**"]}}}, tool_name,
+                    ["/w/../etc/passwd", "/etc/passwd", "/w/etc/passwd"],
+                )
+                self.assertEqual(verdicts, {
+                    "/w/../etc/passwd": "denied", "/etc/passwd": "denied", "/w/etc/passwd": "allowed",
+                })
+
+    def test_a_deny_rule_also_matches_the_path_as_written(self):
+        # "../.env" stays above the start once resolved, where only a
+        # wildcard over the written path reaches it.
+        for tool_name, rule in (("Read", "read"), ("Write", "write")):
+            with self.subTest(tool_name=tool_name):
+                verdicts = self._verdicts(
+                    {"files": {rule: {"allow": ["src/**", "../**"], "deny": ["**/.env"]}}}, tool_name,
+                    ["../.env", "../a.py", "src/a.py"],
+                )
+                self.assertEqual(verdicts, {"../.env": "denied", "../a.py": "allowed", "src/a.py": "allowed"})
+
+    def test_a_deny_rule_sees_a_start_that_a_tool_reads_as_a_folder(self):
+        verdicts = self._verdicts(
+            {"files": {"write": {"deny": ["secrets/**"]}}}, "Write", ["~x/../secrets/a", "~x/secrets/a"],
+        )
+        self.assertEqual(verdicts, {"~x/../secrets/a": "denied", "~x/secrets/a": "allowed"})
+
+    def test_windows_shapes(self):
+        verdicts = self._verdicts(
+            {"files": {"read": {"allow": ["C:/w/**", "//server/share/**"], "deny": ["C:/etc/**"]}}},
+            "Read", [r"C:\w\..\etc\x", r"\\server\share\..\x", r"C:\w\a.py", r"\\server\share\a"],
+        )
+        self.assertEqual(verdicts, {
+            r"C:\w\..\etc\x": "denied", r"\\server\share\..\x": "denied",
+            r"C:\w\a.py": "allowed", r"\\server\share\a": "allowed",
+        })
+
+    def test_sensitive_reads_are_flagged_through_a_dot_dot(self):
+        events = [
+            _make_event(EventType.TOOL_CALL, 1.0, "sess1", tool_name="Read",
+                        arguments={"file_path": path})
+            for path in (".aws/x/../credentials", "~/.ssh/../.ssh/id_rsa", "src/a.py")
+        ]
+        store, tmp = _make_store(events)
+        self.addCleanup(tmp.cleanup)
+        report = audit_session(store, "sess1", policy_path="/nonexistent")
+        self.assertEqual(
+            [entry.action for entry in report.sensitive_accesses],
+            ["Read .aws/x/../credentials", "Read ~/.ssh/../.ssh/id_rsa"],
+        )
+
+
+class TestCredentialFilesAreFlagged(unittest.TestCase):
+    """A process's environment, direnv files and cloud token caches are flagged, not denied."""
+
+    READS = (
+        "/proc/self/environ", "/proc/4242/environ", "/proc/thread-self/environ", ".envrc",
+        "~/.aws/sso/cache/0a1b2c.json", r"C:\Users\me\.azure\msal_token_cache.json",
+    )
+
+    def _report(self, policy_path: str):
+        events = [
+            _make_event(EventType.TOOL_CALL, float(i), "sess1", tool_name="Read", arguments={"file_path": path})
+            for i, path in enumerate((*self.READS, "src/a.py", "/proc/4242/environment-x"))
+        ]
+        events.append(_make_event(EventType.TOOL_CALL, 9.0, "sess1", tool_name="Write",
+                                  arguments={"file_path": "/home/me/.pgpass", "content": "x"}))
+        store, tmp = _make_store(events)
+        self.addCleanup(tmp.cleanup)
+        return audit_session(store, "sess1", policy_path=policy_path)
+
+    def test_they_are_listed_as_sensitive_files_accessed(self):
+        report = self._report("/nonexistent")
+        self.assertEqual(
+            [entry.action for entry in report.sensitive_accesses],
+            [f"Read {path}" for path in self.READS] + ["Write /home/me/.pgpass"],
+        )
+        self.assertEqual(report.denied, [])
+        out = io.StringIO()
+        format_audit(report, out)
+        self.assertIn("Sensitive files accessed (7):", out.getvalue())
+        self.assertIn("Read /proc/self/environ  (event #1)", out.getvalue())
+        self.assertNotIn("No violations found.", out.getvalue())
+
+    def test_a_policy_verdict_does_not_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            policy = _write_policy({"files": {"read": {"allow": ["**"]}, "write": {"allow": ["**"]}}}, tmp)
+            report = self._report(policy)
+        self.assertEqual({entry.verdict for entry in report.entries}, {"allowed"})
+        self.assertEqual(len(report.sensitive_accesses), 7)
+
+
+class TestAuditPolicyFile(unittest.TestCase):
+    """A file named with --policy must be usable. Without --policy, a missing
+    .agent-scope.json still means no policy."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.traces = self.root / "traces"
+        store = TraceStore(str(self.traces), redact=False)
+        store.create_session(SessionMeta(session_id="sess1", started_at=0.0))
+        store.append_event("sess1", _make_event(
+            EventType.TOOL_CALL, 1.0, "sess1", tool_name="Read", arguments={"file_path": "/etc/passwd"},
+        ))
+        cwd = os.getcwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, cwd)
+
+    def _audit(self, *flags):
+        args = build_parser().parse_args(["--trace-dir", str(self.traces), "audit", "sess1", *flags])
+        err = io.StringIO()
+        # format_audit writes to the stdout it was defined with.
+        with mock.patch("agent_trace.audit.format_audit") as show, redirect_stderr(err):
+            code = cmd_audit(args)
+        report = show.call_args.args[0] if show.called else None
+        return code, err.getvalue(), report
+
+    def test_a_given_file_that_cannot_be_used_exits_2(self):
+        (self.root / "dir.json").mkdir()
+        (self.root / "bad.json").write_text("{not json")
+        (self.root / "list.json").write_text("[]")
+        (self.root / "latin1.json").write_bytes(b'{"files": {"read": {"allow": ["\xe9"]}}}')
+        for value, problem in (
+            ("missing.json", "policy file not found: missing.json"),
+            ("dir.json", "could not read policy file dir.json: "),
+            ("bad.json", "policy file bad.json is not valid JSON: "),
+            ("list.json", "policy file list.json does not hold a JSON object"),
+            ("latin1.json", "policy file latin1.json is not valid JSON: "),
+            ("", "--policy names no file"),
+        ):
+            with self.subTest(value=value):
+                code, err, report = self._audit("--policy", value)
+                self.assertEqual(code, 2)
+                self.assertTrue(err.startswith(f"Error: {problem}"), err)
+                self.assertIsNone(report)
+
+    def test_a_given_file_is_checked_before_the_session(self):
+        args = build_parser().parse_args(
+            ["--trace-dir", str(self.traces), "audit", "nope", "--policy", "missing.json"],
+        )
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(cmd_audit(args), 2)
+        self.assertEqual(err.getvalue(), "Error: policy file not found: missing.json\n")
+
+    def test_a_given_file_that_works_is_used(self):
+        Path("scope.json").write_text(json.dumps({"files": {"read": {"deny": ["/etc/**"]}}}))
+        code, err, report = self._audit("--policy", "scope.json")
+        self.assertEqual((code, err), (1, ""))
+        self.assertTrue(report.policy_loaded)
+
+    def test_a_given_file_with_rules_of_the_wrong_shape_exits_1(self):
+        # As policy backtest exits for the same file: no traceback, and a
+        # rule list given as a string is not read one character at a time.
+        for policy, problem in (
+            ({"files": "nope"}, "policy field 'files' must be an object"),
+            ({"files": {"read": "src/**"}}, "policy field 'files.read' must be an object"),
+            ({"files": {"read": {"allow": "src/**"}}},
+             "policy field 'files.read.allow' must be a list of strings"),
+            ({"commands": {"deny": ["rm", 1]}}, "policy field 'commands.deny' must be a list of strings"),
+            ({"network": {"deny_all": "yes"}}, "policy field 'network.deny_all' must be a boolean"),
+        ):
+            with self.subTest(policy=policy):
+                Path("shape.json").write_text(json.dumps(policy))
+                code, err, report = self._audit("--policy", "shape.json")
+                self.assertEqual((code, err), (1, f"Error: policy file shape.json: {problem}\n"))
+                self.assertIsNone(report)
+
+    def test_no_policy_flag_keeps_the_default_lookup(self):
+        code, err, report = self._audit()
+        self.assertEqual((code, err), (0, ""))
+        self.assertFalse(report.policy_loaded)
+        Path(".agent-scope.json").write_text("{not json")
+        code, err, report = self._audit()
+        self.assertEqual(code, 0)
+        self.assertTrue(err.startswith("Warning: malformed policy file .agent-scope.json: "), err)
+        self.assertFalse(report.policy_loaded)
+        Path(".agent-scope.json").write_text(json.dumps({"files": {"read": {"deny": ["/etc/**"]}}}))
+        code, err, report = self._audit()
+        self.assertEqual((code, err), (1, ""))
+        self.assertTrue(report.policy_loaded)
+
+    def test_the_process_exits_2_and_the_default_still_prints_no_policy_file(self):
+        env = without_telemetry({
+            key: value for key, value in os.environ.items()
+            if not key.startswith("AGENT_STRACE_") and key != "AGENT_TRACE_DIR"
+        })
+        env["HOME"] = str(self.root)
+        env["PYTHONPATH"] = os.pathsep.join(
+            item for item in (str(_SRC), env.get("PYTHONPATH", "")) if item
+        )
+
+        def run(*flags):
+            return subprocess.run(
+                [sys.executable, "-m", "agent_trace.entry", "--trace-dir", str(self.traces),
+                 "audit", "sess1", *flags],
+                capture_output=True, text=True, encoding="utf-8", env=env, cwd=self.root, timeout=120,
+            )
+
+        missing = run("--policy", "missing.json")
+        self.assertEqual(missing.returncode, 2, missing.stdout + missing.stderr)
+        self.assertEqual(missing.stdout, "")
+        self.assertIn("Error: policy file not found: missing.json", missing.stderr)
+        default = run()
+        self.assertEqual(default.returncode, 0, default.stdout + default.stderr)
+        self.assertIn("(no policy file)", default.stdout)
+
+    def test_policy_load_required_raises(self):
+        with self.assertRaises(PolicyFileError):
+            Policy.load(self.root / "missing.json", required=True)
+        self.assertIsNone(Policy.load(self.root / "missing.json"))
+
+    def test_a_shape_error_quotes_a_path_that_is_not_printable(self):
+        with mock.patch("agent_trace.audit.read_policy_file", return_value={"files": "nope"}):
+            with self.assertRaises(PolicyShapeError) as caught:
+                Policy.load("esc\x1b[31m.json", required=True)
+        self.assertEqual(
+            str(caught.exception), "policy file 'esc\\x1b[31m.json': policy field 'files' must be an object",
+        )
+
+    def test_the_policy_is_read_as_utf8_whatever_the_locale(self):
+        Path("p.json").write_text('{"files": {}}', encoding="utf-8")
+        read_text = Path.read_text
+        encodings = []
+
+        def recording(path, *args, **kwargs):
+            if Path(path).name == "p.json":
+                encodings.append(kwargs.get("encoding", args[0] if args else None))
+            return read_text(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", recording):
+            Policy.load("p.json", required=True)
+            Policy.load("p.json")
+        self.assertEqual(encodings, ["utf-8", "utf-8"])
+
+
+class TestCheckedPolicy(unittest.TestCase):
+    """checked_policy refuses every section and rule list of the wrong shape."""
+
+    def test_every_section_must_be_an_object(self):
+        for policy, name in (
+            ({"files": []}, "files"),
+            ({"files": {"read": []}}, "files.read"),
+            ({"files": {"write": "x"}}, "files.write"),
+            ({"commands": "rm"}, "commands"),
+            ({"network": None}, "network"),
+            ([], "<root>"),
+        ):
+            with self.subTest(name=name):
+                with self.assertRaises(PolicyShapeError) as caught:
+                    checked_policy(policy)
+                self.assertEqual(str(caught.exception), f"policy field {name!r} must be an object")
+
+    def test_every_rule_list_must_be_a_list_of_strings(self):
+        for name in (
+            "files.read.allow", "files.read.deny", "files.write.allow", "files.write.deny",
+            "commands.allow", "commands.deny", "network.allow",
+        ):
+            *sections, key = name.split(".")
+            for value in ("x", None, 1, [1], [["x"]], {"x": True}):
+                policy = node = {}
+                for section in sections:
+                    node = node.setdefault(section, {})
+                node[key] = value
+                with self.subTest(name=name, value=value):
+                    with self.assertRaises(PolicyShapeError) as caught:
+                        checked_policy(policy)
+                    self.assertEqual(str(caught.exception), f"policy field {name!r} must be a list of strings")
+
+    def test_deny_all_must_be_a_boolean(self):
+        for value in ("yes", 1, 0, None, []):
+            with self.subTest(value=value):
+                with self.assertRaises(PolicyShapeError) as caught:
+                    checked_policy({"network": {"deny_all": value}})
+                self.assertEqual(str(caught.exception), "policy field 'network.deny_all' must be a boolean")
+
+    def test_a_policy_of_the_right_shape_reads_as_before(self):
+        policy = {
+            "files": {"read": {"allow": ["src/**"], "deny": [".env"]}, "write": {"allow": ["src/**"], "deny": []}},
+            "commands": {"allow": ["pytest"], "deny": ["rm -rf"]},
+            "network": {"deny_all": True, "allow": ["pypi.org"]},
+            "schema": "kept for other tools",
+        }
+        self.assertEqual(checked_policy(policy), Policy.from_dict(policy))
+        self.assertEqual(checked_policy({}), Policy())
 
 
 class TestCommandPolicy(unittest.TestCase):

@@ -1,6 +1,7 @@
 """Tests for the stdio MCP proxy: pairing, and relaying what it cannot trace."""
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -499,6 +500,24 @@ class ClassifyMessageTest(unittest.TestCase):
         event = _classify_message({"id": 1, "result": {"content": content}}, "server_to_agent")
         # The first 200 characters of the join, then three dots.
         self.assertEqual(event.data["content_preview"], "x" * 150 + "\n" + "y" * 49 + "...")
+
+    def test_a_resource_read_of_a_credential_file_has_no_digest(self):
+        text = "PLAIN=hello\n"
+        for uri in (
+            "file:///proc/self/environ", "file:///proc/4242/environ", "file:///proc/thread-self/environ",
+            "file:///repo/.envrc", "file:///home/me/.aws/sso/cache/0a1b2c.json",
+            "file:///home/me/.azure/msal_token_cache.json", "file:///home/me/.pgpass",
+        ):
+            with self.subTest(uri=uri):
+                message = {"id": 1, "result": {"contents": [{"uri": uri, "text": text}]}}
+                read = _classify_message(message, "server_to_agent", redact=False).data["read"]
+                self.assertEqual(read, {"url": uri, "bytes": len(text)})
+        # The same text from a file that is not sensitive keeps its digest.
+        for uri in ("file:///proc/4242/environment-x", "file:///repo/docs/proc/environ.md"):
+            with self.subTest(uri=uri):
+                message = {"id": 1, "result": {"contents": [{"uri": uri, "text": text}]}}
+                read = _classify_message(message, "server_to_agent", redact=False).data["read"]
+                self.assertEqual(read["sha256"], hashlib.sha256(text.encode("utf-8")).hexdigest())
 
 
 class StdioProxyRelayTest(unittest.TestCase):

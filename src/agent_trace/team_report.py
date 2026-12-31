@@ -23,7 +23,8 @@ from typing import TextIO
 from .attribution import EXPLICIT_IDENTITY_FIELDS
 from .budget_report import _parse_date
 from .cost import session_cost
-from .event_data import require_object_event_data
+from .event_data import editor_access, event_paths, require_object_event_data
+from .file_writes import is_dry_run, session_writes, write_data_event_types
 from .inert import escape_surrogates, inert
 from .models import EventType, SessionMeta, TraceEvent, usable_count, usable_text, usable_time
 from .store import TraceStore
@@ -176,26 +177,28 @@ def _pr_from_branch(branch: str) -> str:
     return branch
 
 
-# _modified_files reads the data of every event of these types.
-MODIFIED_FILES_DATA_EVENT_TYPES = frozenset({EventType.FILE_WRITE, EventType.TOOL_CALL})
-
-
 def _modified_files(events: list[TraceEvent]) -> list[str]:
+    """Return the files a session wrote, in order, once each.
+
+    They are the files :func:`~agent_trace.file_writes.session_writes` finds.
+    A call it does not count still writes the files it names when its
+    lower-cased name has ``write`` or ``edit`` in it, as review's file
+    activity reads such a call, unless it is a text editor view or a dry
+    run.
+    """
     files: list[str] = []
     seen: set[str] = set()
-    write_tools = {"write", "edit", "multiedit", "write_file", "edit_file", "replace"}
-    for ev in events:
-        path = ""
-        if ev.event_type == EventType.FILE_WRITE:
-            path = str(ev.data.get("path") or ev.data.get("file_path") or "")
-        elif ev.event_type == EventType.TOOL_CALL:
+    writes = session_writes(events)
+    for index, ev in enumerate(events):
+        paths = writes.get(index)
+        if paths is None and ev.event_type == EventType.TOOL_CALL:
             tool = str(ev.data.get("tool_name", "")).lower()
-            args = ev.data.get("arguments", {})
-            if isinstance(args, dict) and (tool in write_tools or "write" in tool or "edit" in tool):
-                path = str(args.get("file_path") or args.get("path") or "")
-        if path and path not in seen:
-            seen.add(path)
-            files.append(path)
+            if ("write" in tool or "edit" in tool) and editor_access(ev) != "read" and not is_dry_run(ev):
+                paths = event_paths(ev)
+        for path in paths or ():
+            if path not in seen:
+                seen.add(path)
+                files.append(path)
     return files
 
 
@@ -267,9 +270,10 @@ def build_team_report(
         except Exception:
             events = []
             loaded = False
+        # The data _modified_files reads (see file_writes.write_data_event_types).
         require_object_event_data(
             events,
-            event_types=MODIFIED_FILES_DATA_EVENT_TYPES,
+            event_types=write_data_event_types(events),
             session_id=meta.session_id,
         )
         files = _modified_files(events)

@@ -1379,13 +1379,24 @@ def _read_commented_json(path: Path) -> dict:
 
 
 def _copilot_disabled_plugins(config_dir: Path) -> tuple[set[str], set[str]]:
-    """Return (disabled ``name@marketplace`` keys, disabled install paths)."""
+    """Return copilot_disabled_plugins() of the settings files in *config_dir*."""
+    return copilot_disabled_plugins(
+        _read_commented_json(config_dir / "settings.json"), _read_commented_json(config_dir / "config.json")
+    )
+
+
+def copilot_disabled_plugins(settings: dict, config: dict) -> tuple[set[str], set[str]]:
+    """Return (disabled ``name@marketplace`` keys, disabled install paths).
+
+    *settings* and *config* are the contents of Copilot CLI's settings.json and
+    config.json.
+    """
     keys: set[str] = set()
     paths: set[str] = set()
-    enabled = _read_commented_json(config_dir / "settings.json").get("enabledPlugins")
+    enabled = settings.get("enabledPlugins")
     if isinstance(enabled, dict):
         keys.update(key for key, value in enabled.items() if value is False)
-    installed = _read_commented_json(config_dir / "config.json").get("installedPlugins")
+    installed = config.get("installedPlugins")
     if isinstance(installed, list):
         for item in installed:
             if not isinstance(item, dict) or item.get("enabled") is not False:

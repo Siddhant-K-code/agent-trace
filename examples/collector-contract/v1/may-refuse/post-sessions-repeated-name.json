@@ -1,0 +1,281 @@
+{
+  "name": "post-sessions-repeated-name",
+  "summary": "A receiver may refuse a POST /sessions body that repeats a member name in any object, in a create or an update, with 400 and no change, or store it.",
+  "may_refuse": "repeated-name",
+  "steps": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "text": "{\"session_id\":\"contract-session-1\",\"started_at\":1767225600,\"agent_name\":\"contract-agent-1\",\"agent_name\":\"contract-agent-2\"}"
+      },
+      "outcomes": {
+        "stored": {
+          "response": {
+            "status": 200,
+            "json": {
+              "session_id": "contract-session-1",
+              "status": "ok"
+            }
+          },
+          "then": [
+            {
+              "request": {
+                "method": "GET",
+                "path": "/sessions/contract-session-1"
+              },
+              "response": {
+                "status": 200,
+                "json": {
+                  "session_id": "contract-session-1",
+                  "started_at": 1767225600,
+                  "agent_name": {
+                    "$type": "string",
+                    "$pattern": "^(contract-agent-1|contract-agent-2)$"
+                  }
+                }
+              }
+            },
+            {
+              "request": {
+                "method": "GET",
+                "path": "/sessions"
+              },
+              "response": {
+                "status": 200,
+                "json": {
+                  "$type": "array"
+                }
+              }
+            }
+          ]
+        },
+        "refused": {
+          "response": {
+            "status": 400,
+            "json": {
+              "error": {
+                "code": "invalid_request",
+                "message": {
+                  "$type": "string"
+                }
+              }
+            }
+          },
+          "then": [
+            {
+              "request": {
+                "method": "GET",
+                "path": "/sessions/contract-session-1"
+              },
+              "response": {
+                "status": 404,
+                "json": {
+                  "error": {
+                    "code": "not_found",
+                    "message": {
+                      "$type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "text": "{\"session_id\":\"contract-session-2\",\"started_at\":1767225600,\"agent_name\":\"contract-agent\",\"attribution\":{\"user\":\"contract-user-1\",\"user\":\"contract-user-2\"}}"
+      },
+      "outcomes": {
+        "stored": {
+          "response": {
+            "status": 200,
+            "json": {
+              "session_id": "contract-session-2",
+              "status": "ok"
+            }
+          },
+          "then": [
+            {
+              "request": {
+                "method": "GET",
+                "path": "/sessions/contract-session-2"
+              },
+              "response": {
+                "status": 200,
+                "json": {
+                  "session_id": "contract-session-2",
+                  "started_at": 1767225600,
+                  "agent_name": "contract-agent",
+                  "attribution": {
+                    "user": {
+                      "$type": "string",
+                      "$pattern": "^(contract-user-1|contract-user-2)$"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "request": {
+                "method": "GET",
+                "path": "/sessions"
+              },
+              "response": {
+                "status": 200,
+                "json": {
+                  "$type": "array"
+                }
+              }
+            }
+          ]
+        },
+        "refused": {
+          "response": {
+            "status": 400,
+            "json": {
+              "error": {
+                "code": "invalid_request",
+                "message": {
+                  "$type": "string"
+                }
+              }
+            }
+          },
+          "then": [
+            {
+              "request": {
+                "method": "GET",
+                "path": "/sessions/contract-session-2"
+              },
+              "response": {
+                "status": 404,
+                "json": {
+                  "error": {
+                    "code": "not_found",
+                    "message": {
+                      "$type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "json": {
+          "session_id": "contract-session-3",
+          "started_at": 1767225600,
+          "agent_name": "contract-agent"
+        }
+      },
+      "response": {
+        "status": 200,
+        "json": {
+          "session_id": "contract-session-3",
+          "status": "ok"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "text": "{\"session_id\":\"contract-session-3\",\"agent_name\":\"contract-agent-updated\",\"team\":\"contract-team-1\",\"team\":\"contract-team-2\"}"
+      },
+      "outcomes": {
+        "stored": {
+          "response": {
+            "status": 200,
+            "json": {
+              "session_id": "contract-session-3",
+              "status": "ok"
+            }
+          },
+          "then": [
+            {
+              "request": {
+                "method": "GET",
+                "path": "/sessions/contract-session-3"
+              },
+              "response": {
+                "status": 200,
+                "json": {
+                  "session_id": "contract-session-3",
+                  "started_at": 1767225600,
+                  "agent_name": "contract-agent-updated",
+                  "team": {
+                    "$type": "string",
+                    "$pattern": "^(contract-team-1|contract-team-2)$"
+                  }
+                }
+              }
+            },
+            {
+              "request": {
+                "method": "GET",
+                "path": "/sessions"
+              },
+              "response": {
+                "status": 200,
+                "json": {
+                  "$type": "array"
+                }
+              }
+            }
+          ]
+        },
+        "refused": {
+          "response": {
+            "status": 400,
+            "json": {
+              "error": {
+                "code": "invalid_request",
+                "message": {
+                  "$type": "string"
+                }
+              }
+            }
+          },
+          "then": [
+            {
+              "request": {
+                "method": "GET",
+                "path": "/sessions/contract-session-3"
+              },
+              "response": {
+                "status": 200,
+                "json": {
+                  "session_id": "contract-session-3",
+                  "started_at": 1767225600,
+                  "agent_name": "contract-agent"
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

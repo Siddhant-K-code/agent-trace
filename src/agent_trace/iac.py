@@ -50,6 +50,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -65,6 +66,7 @@ from .http_post import (
     same_origin_opener,
 )
 from .inert import inert
+from .reviewability import _strip_yaml_comment
 from .store import resolve_trace_dir
 from .workspace import create_workspace, list_workspaces
 from .rbac import RBACStore
@@ -75,61 +77,100 @@ DEFAULT_CONFIG = ".agent-strace.yaml"
 # YAML-free parser (stdlib only)
 # ---------------------------------------------------------------------------
 
+class ConfigError(ValueError):
+    """A config that is not UTF-8, or whose sections are not plain lists of items."""
+
+
+# The sections that ``apply`` and ``config-diff`` read. Other blocks belong to
+# other commands and may hold any YAML.
+_SECTIONS = ("workspaces", "identities", "team_budgets", "rbac")
+
+# ``key: value`` or ``key:``. The key may not start with a YAML indicator.
+_ITEM_KEY_RE = re.compile(r"""([^\s\-?:,\[\]{}#&*!|>'"%@`][^:]*):(?:\s+(.*))?""")
+
+
 def _parse_yaml(text: str) -> dict:
     """Minimal YAML parser for the subset used in .agent-strace.yaml.
 
     Supports:
     - Top-level keys
-    - List items (- key: value)
-    - Nested key: value pairs under list items
+    - In each of ``_SECTIONS``, a list of ``- key: value`` items at any indent,
+      also level with the section key
+    - Further ``key: value`` lines of an item, in the column of its first key
     - String, float, int, bool values
     - Inline comments (#)
+
+    Any other line in one of ``_SECTIONS`` raises ``ConfigError``, so a line
+    that YAML refuses or nests under another key never changes an item. So does
+    a section key in quotes or with a value on its line. Lines in other blocks
+    are skipped.
 
     Does NOT support: anchors, multi-line strings, flow style, nested dicts.
     """
     result: dict[str, Any] = {}
-    current_list: list | None = None
-    current_item: dict | None = None
+    section = ""  # The section being read, or "" in any other block.
+    item: dict[str, Any] = {}
+    # Column of the section's dashes, set by its first item.
+    dash_column: int | None = None
+    # Column of the item's keys, set by its first key.
+    key_column: int | None = None
 
-    for raw_line in text.splitlines():
-        # Strip inline comments
-        line = raw_line.split("#")[0].rstrip()
-        if not line.strip():
+    # Editors such as Notepad write a byte order mark before the first key.
+    for number, raw_line in enumerate(text.removeprefix("\ufeff").splitlines(), start=1):
+        line = _strip_yaml_comment(raw_line).rstrip()
+        if not line:
             continue
 
-        indent = len(line) - len(line.lstrip())
+        # Only spaces indent, so a tab stays in body and matches nothing below.
+        body = line.lstrip(" ")
+        column = len(line) - len(body)
+        is_dash = body == "-" or body.startswith("- ")
 
-        if indent == 0:
+        if column == 0 and not is_dash and not body[0].isspace():
             # Top-level key
-            if ":" in line:
-                k, _, v = line.partition(":")
+            k, colon, v = line.partition(":")
+            if colon:
                 k = k.strip()
                 v = v.strip()
-                if v:
-                    result[k] = _coerce(v)
-                    current_list = None
-                    current_item = None
-                else:
-                    current_list = []
-                    result[k] = current_list
-                    current_item = None
-        elif indent == 2 and line.lstrip().startswith("- "):
-            # List item start
-            rest = line.lstrip()[2:].strip()
-            if current_list is None:
+                name = k.strip("\"'")
+                if name in _SECTIONS and (v or k != name):
+                    raise ConfigError(
+                        f"line {number}: write '{name}:' alone on its line, without quotes, "
+                        "and its items below it as '- key: value'"
+                    )
+                result[k] = _coerce(v) if v else []
+                section = k if k in _SECTIONS else ""
+                dash_column = None
                 continue
-            if ":" in rest:
-                k, _, v = rest.partition(":")
-                current_item = {k.strip(): _coerce(v.strip())}
-            else:
-                current_item = {}
-            current_list.append(current_item)
-        elif indent >= 4 and current_item is not None:
-            # Nested key under list item
-            stripped = line.strip()
-            if ":" in stripped:
-                k, _, v = stripped.partition(":")
-                current_item[k.strip()] = _coerce(v.strip())
+        if not section:
+            continue
+
+        if is_dash:
+            if dash_column not in (None, column):
+                raise ConfigError(
+                    f"line {number}: this '-' is not in the column of the first '-' in {section}"
+                )
+            dash_column = column
+            key_column = None
+            item = {}
+            result[section].append(item)
+            body = body[1:].lstrip(" ")
+            if not body:
+                continue
+            column = len(line) - len(body)
+
+        match = _ITEM_KEY_RE.fullmatch(body)
+        if dash_column is None or not match:
+            raise ConfigError(
+                f"line {number}: expected '- key: value' or 'key: value' in {section}"
+            )
+        if key_column is None and column > dash_column:
+            key_column = column
+        if column != key_column:
+            raise ConfigError(
+                f"line {number}: this key is not in the column of the item's first key in {section}"
+            )
+        item[match[1].strip()] = _coerce((match[2] or "").strip())
 
     return result
 
@@ -155,11 +196,19 @@ def _coerce(v: str) -> Any:
 
 
 def load_config(path: str | Path) -> dict:
-    """Load and parse an .agent-strace.yaml file. Returns empty dict if missing."""
+    """Load and parse an .agent-strace.yaml file. Returns empty dict if missing.
+
+    Raises ``ConfigError`` when the file is not UTF-8 or a declared section holds
+    a line it cannot read.
+    """
     p = Path(path)
     if not p.exists():
         return {}
-    return _parse_yaml(p.read_text())
+    try:
+        text = p.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        raise ConfigError("it is not valid UTF-8") from None
+    return _parse_yaml(text)
 
 
 # ---------------------------------------------------------------------------
@@ -432,7 +481,11 @@ def cmd_apply(args: argparse.Namespace) -> int:
         )
         return 1
 
-    cfg = load_config(config_path)
+    try:
+        cfg = load_config(config_path)
+    except ConfigError as exc:
+        sys.stderr.write(f"Invalid config {config_path}: {exc}\n")
+        return 1
     if not cfg:
         sys.stderr.write(f"No config found at {config_path}\n")
         return 1
@@ -467,7 +520,11 @@ def cmd_config_diff(args: argparse.Namespace) -> int:
     config_path = getattr(args, "config", DEFAULT_CONFIG) or DEFAULT_CONFIG
     base_dir = getattr(args, "dir", None) or resolve_trace_dir(getattr(args, "trace_dir", None))
 
-    cfg = load_config(config_path)
+    try:
+        cfg = load_config(config_path)
+    except ConfigError as exc:
+        sys.stderr.write(f"Invalid config {config_path}: {exc}\n")
+        return 1
     if not cfg:
         sys.stderr.write(f"No config found at {config_path}\n")
         return 1

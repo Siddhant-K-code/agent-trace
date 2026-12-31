@@ -2,6 +2,8 @@
 
 Instrument any supported agent framework without modifying application code.
 
+For Amp, see [Record threads and check a test run before shipping](amp.md). The example uses an Amp project plugin and runs independently of `agent-strace auto`.
+
 ---
 
 ## Quick start
@@ -125,6 +127,7 @@ Use setup-generated hooks when the agent CLI has its own lifecycle hook system.
 | Cursor (now [Grok Build](https://docs.grok.com/build/)) | `agent-strace setup --cli cursor` | Session start/end, prompts, shell execution, file edits, assistant responses when emitted by its hooks. The `grok` terminal UI records through the Claude Code hooks instead ([setup](setup.md#grok-build-terminal-ui)) |
 | GitHub Copilot CLI | `agent-strace setup --cli copilot` | Session start/end, prompts, hook-visible tool calls/results and failures, stop markers (no response text), and `task` subagent starts/stops, with subagent sessions linked to their parent. Re-run setup after upgrading to register new hooks. See the [capture matrix](capture-matrix.md#github-copilot-cli) |
 | OpenCode | `agent-strace setup --cli opencode` installs a plugin | Each run (prompt to final reply) as a session start/end pair, prompts, tool calls/results and failures, the final reply, and subagent child sessions linked to their parent. A call to OpenCode's `patch` tool (`{"patchText": ...}`) counts as an edit of each file its patch names. Git repositories only by default. Unverified; see the [capture matrix](capture-matrix.md#opencode) |
+| Amp | Copy the [project plugin example](amp.md#record-threads) | Each turn (prompt to final reply) as a session start/end pair, prompts, tool calls/results and failures, and the final reply. Tools that run on Amp's servers are [not covered](amp.md#record-threads) |
 | GitHub Copilot Desktop | Wrap each local MCP server with `agent-strace record -- ...` | MCP initialize/tool call/tool result traffic for wrapped servers only; full chat transcripts and non-MCP activity are not exposed |
 
 All paths write the same event stream under `.agent-traces/`, so replay, timeline, explain, why, watch, export, and audit commands work the same way after capture.

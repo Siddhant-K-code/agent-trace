@@ -30,12 +30,14 @@ from .event_data import (
     PATCH_TOOLS,
     NonObjectEventDataError,
     UnusableTimestampError,
+    editor_access,
     patch_targets as _patch_targets,
     require_object_event_data,
     require_usable_timestamps,
 )
 from .explain import explain_session
 from .failures import count_session_errors
+from .file_writes import patch_refused as _patch_refused
 from .http_post import no_redirect_opener, printable_ascii, redirect_hint, same_origin_opener
 from .inert import inert
 from .lint import lint_session
@@ -61,9 +63,10 @@ _MAX_API_PAGES = 1000
 
 _READ_TOOLS = {"read", "read_file", "file_read", "view"}
 _WRITE_TOOLS = {
-    "write", "write_file", "edit", "edit_file", "create", "multiedit",
+    "write", "write_file", "edit", "edit_file", "create", "create_file", "multiedit",
     "replace", "str_replace", "str_replace_based_edit_tool", "notebook_edit",
 }
+_SHELL_TOOLS = {"bash", "shell", "run", "exec", "exec_command", "shell_command", "mac_shell"}
 _TEST_COMMAND_RE = re.compile(
     r"(?:^|(?:&&|;|\|\|)\s*)"
     r"(?:python\s+-m\s+(?:pytest|unittest)|pytest|tox|nox|go\s+test|"
@@ -139,24 +142,6 @@ def _is_apply_patch(event: TraceEvent) -> bool:
     )
 
 
-def _patch_refused(result: TraceEvent) -> bool:
-    """True when a patch result says it failed or was declined, and nothing
-    in it says it applied."""
-    data = result.data
-    code = data.get("exit_code")
-    code = code if isinstance(code, int) and not isinstance(code, bool) else None
-    passed = data.get("success") is True or data.get("ok") is True or code == 0
-    refused = (
-        result.event_type == EventType.ERROR
-        or data.get("is_error") is True
-        or data.get("declined") is True
-        or data.get("success") is False
-        or data.get("ok") is False
-        or (code is not None and code != 0)
-    )
-    return refused and not passed
-
-
 def _unapplied_patches(events: list[TraceEvent]) -> set[int]:
     """Indexes of patch calls (see :func:`_is_apply_patch`) whose one
     correlated result says the patch failed or was declined, so it changed
@@ -178,7 +163,9 @@ def _file_activity(
     With ``cwd``, paths are made relative to it first, so ``/tmp/x/a.py``,
     ``/private/tmp/x/a.py`` and ``./a.py`` count as one file. A patch call,
     such as ``apply_patch`` or OpenCode's ``patch``, writes every file it
-    names, unless its result says it failed or was declined.
+    names, unless its result says it failed or was declined. A text editor
+    call reads or writes as :func:`~agent_trace.event_data.editor_access`
+    says, so a ``view`` is a read.
     """
     read_counts: Counter[str] = Counter()
     modified: set[str] = set()
@@ -202,9 +189,14 @@ def _file_activity(
             modified.add(path)
         elif event.event_type == EventType.TOOL_CALL:
             tool = str(event.data.get("tool_name", "")).lower()
-            if tool in _READ_TOOLS:
+            access = editor_access(event) or (
+                "read" if tool in _READ_TOOLS
+                else "write" if tool in _WRITE_TOOLS or "write" in tool or "edit" in tool
+                else ""
+            )
+            if access == "read":
                 read_counts[path] += 1
-            elif tool in _WRITE_TOOLS or "write" in tool or "edit" in tool:
+            elif access == "write":
                 modified.add(path)
 
     redundant = {
@@ -310,7 +302,7 @@ def _test_runs(events: list[TraceEvent]) -> int:
         if event.event_type != EventType.TOOL_CALL:
             continue
         tool = str(event.data.get("tool_name", "")).lower()
-        if tool not in {"bash", "shell", "run", "exec", "exec_command"}:
+        if tool not in _SHELL_TOOLS:
             continue
         args = event.data.get("arguments", {})
         if not isinstance(args, dict):
@@ -342,7 +334,7 @@ def _categorical_phases(phases: list[Any]) -> list[str]:
         has_shell = any(
             event.event_type == EventType.TOOL_CALL
             and str(event.data.get("tool_name", "")).lower()
-            in {"bash", "shell", "run", "exec", "exec_command"}
+            in _SHELL_TOOLS
             for event in events
         )
         has_llm = any(
@@ -1095,6 +1087,7 @@ def _request_json(
     payload: dict[str, Any] | None = None,
     opener: Callable[..., Any] | None = None,
     token_header: str = "",
+    max_bytes: int | None = None,
 ) -> Any:
     if token and not printable_ascii(token):
         raise PRCommentError(
@@ -1130,7 +1123,9 @@ def _request_json(
         open_url = same_origin_opener().open
     try:
         with open_url(request, timeout=_HTTP_TIMEOUT) as response:
-            raw = response.read()
+            # A caller that expects one small object reads at most one byte
+            # past its limit, so an oversized body never sits in memory.
+            raw = response.read() if max_bytes is None else response.read(max_bytes + 1)
     except urllib.error.HTTPError as exc:
         exc.close()
         hint = redirect_hint(exc) if no_redirect else ""
@@ -1143,6 +1138,8 @@ def _request_json(
         # response cut short raises IncompleteRead, an HTTPException.
         raise PRCommentError(f"{platform.title()} API request failed: {inert(exc)}") from exc
 
+    if max_bytes is not None and len(raw) > max_bytes:
+        raise PRCommentError(f"{platform.title()} API response exceeded {max_bytes} bytes")
     if not raw:
         return None
     try:

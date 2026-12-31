@@ -5,14 +5,17 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -37,6 +40,21 @@ from agent_trace.share import render_html
 from agent_trace.store import TraceStore
 
 POSIX = os.name == "posix"
+SRC = str(Path(__file__).resolve().parent.parent / "src")
+
+
+def running(pid):
+    """Return whether process *pid* has not exited. A zombie has."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:  # an orphan stays a zombie where nothing reaps it, as in some containers
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+    except OSError:
+        return True
 
 
 class RepoCase(unittest.TestCase):
@@ -249,6 +267,23 @@ class TestCapture(RepoCase):
             {"path": ".env.local", "omitted": "sensitive"}, {"path": "deploy/prod.key", "omitted": "sensitive"},
         ])
 
+    def test_a_direnv_file_has_no_blob_as_a_dotenv_file_has_none(self):
+        self.write(".envrc", "export A=1\n")
+        self.write("svc/.envrc", "dotenv\n")
+        self.write("docs/envrc.md", "notes\n")
+        self.commit()
+        self.write(".envrc", "export A=2\n")
+        self.write("svc/.envrc", "dotenv .env.local\n")
+        self.write("docs/envrc.md", "more notes\n")
+        state = self.capture()
+        files = {entry.pop("path"): entry for entry in state["files"]}
+        self.assertEqual(files, {
+            ".envrc": {"omitted": "sensitive"}, "svc/.envrc": {"omitted": "sensitive"},
+            "docs/envrc.md": {"mode": "100644", "blob": self.git("hash-object", "docs/envrc.md")},
+        })
+        # Only the list leaves the blob out. The tree still holds the file.
+        self.assertEqual(state["tree"], self.commit_all_tree())
+
     def test_the_trace_directory_is_left_out(self):
         clean = self.capture()["tree"]
         self.write(".agent-traces/s1/events.ndjson", "{}\n")
@@ -415,6 +450,20 @@ class TestUnavailable(RepoCase):
         self.git("config", "hook.a.event", "post-index-change")
         self.assertUnavailable("unsupported", self.capture())
 
+    @unittest.skipUnless(POSIX, "needs a POSIX shell script")
+    def test_a_file_system_monitor_in_the_config_of_the_repository_is_not_run(self):
+        ran = self.tmp / "ran"
+        monitor = self.tmp / "monitor"
+        monitor.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(ran))}\n")
+        monitor.chmod(0o755)
+        self.git("config", "core.fsmonitor", str(monitor))
+        self.write("price.py", "PRICE = 4\n")
+        state = self.capture()
+        self.assertFalse(ran.exists())
+        self.assertEqual([entry["path"] for entry in state["files"]], ["price.py"])
+        self.git("status")  # git itself runs it
+        self.assertTrue(ran.exists())
+
     def change_config_after_it_is_read(self, change):
         """Return the state of a capture during which *change* runs, after the config is read."""
         original = code_state._settings
@@ -534,6 +583,307 @@ class TestUnavailable(RepoCase):
                 for _ in range(100):  # until init reaps it
                     os.kill(int(pid_file.read_text()), 0)
                     time.sleep(0.05)
+
+
+# A hook process whose capture is still running git when it is stopped.
+_STOPPED_HOOK = """\
+import json, signal, sys
+sys.path.insert(0, sys.argv[1])
+from agent_trace import code_state
+for signum in (signal.SIGTERM, signal.SIGHUP):
+    signal.signal(signum, signal.SIG_DFL)
+signal.signal(signal.SIGINT, signal.default_int_handler)
+code_state.TIME_LIMIT = 600.0
+print(json.dumps(code_state.capture(sys.argv[2], sys.argv[3])), flush=True)
+"""
+# A hook process killed with SIGKILL while a process of its group runs.
+_KILLED_HOOK = """\
+import os, signal, subprocess, sys
+sys.path.insert(0, sys.argv[1])
+from agent_trace import code_state
+with code_state._workspace() as (temporary, group):
+    member = subprocess.Popen(
+        ["/bin/sh", "-c", sys.argv[2], "sh", str(temporary), sys.argv[3]],
+        stdout=subprocess.PIPE, **code_state._in_group(group),
+    )
+    member.stdout.readline()
+    print(member.pid, temporary, flush=True)
+    os.kill(os.getpid(), signal.SIGKILL)
+"""
+# Takes a moment to exit after SIGTERM, as git can, and then says whether
+# the temporary directory is still there. The shell waits with "wait", which
+# a trapped signal interrupts at once: during a command in the foreground,
+# the trap could wait until the command ends.
+_SLOW_TO_EXIT = (
+    'trap \'sleep 0.1; test -d "$1" && echo there > "$2"; exit 0\' TERM; '
+    "sleep 30 & echo ready; wait"
+)
+# Never exits on SIGTERM, so only SIGKILL ends it.
+_IGNORES_SIGTERM = 'trap "" TERM; echo ready; while :; do sleep 0.1; done'
+
+
+@unittest.skipUnless(POSIX, "needs POSIX signals, process groups and FIFOs")
+class TestStoppedHook(RepoCase):
+    """Git and the temporary directory do not outlive a hook that the agent stops."""
+
+    WAIT = 10.0  # seconds, for what takes about one
+
+    def setUp(self):
+        super().setUp()
+        # Records the PID and the arguments of every git command, which keeps the PID.
+        self.log = self.tmp / "git.log"
+        commands = self.tmp / "bin"
+        commands.mkdir()
+        (commands / "git").write_text(
+            f'#!/bin/sh\necho "$$ $*" >> {shlex.quote(str(self.log))}\n'
+            f'exec {shlex.quote(shutil.which("git"))} "$@"\n'
+        )
+        (commands / "git").chmod(0o755)
+        self.env = dict(os.environ, PATH=f"{commands}{os.pathsep}{os.environ['PATH']}")
+        # "git status" waits to open it until something opens it to write.
+        self.fifo = self.tmp / "excludes"
+        os.mkfifo(self.fifo)
+        self.git("config", "core.excludesFile", str(self.fifo))
+        self.addCleanup(self.kill_left)
+
+    def kill_left(self, pids=None, needle=None):
+        """Kill a process of this test that outlived its hook: by default, a git command."""
+        killed = []
+        for pid in filter(running, self.logged() if pids is None else pids):
+            command = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True)
+            if (needle or str(self.repo)) in command.stdout:  # not a process that got the PID since
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+                killed.append(pid)
+        self.wait_until(lambda: not any(map(running, killed)))
+
+    def end(self, hook):
+        if hook.poll() is None:
+            hook.kill()
+        hook.communicate()
+
+    def logged(self, after=0, command=None):
+        """Return the PIDs of the git commands after the first *after*, of *command* only if given."""
+        lines = self.log.read_text().splitlines()[after:] if self.log.exists() else []
+        return [int(line.split()[0]) for line in lines if command is None or f" {command} " in line]
+
+    def wait_until(self, condition):
+        deadline = time.monotonic() + self.WAIT
+        while not condition():
+            if time.monotonic() > deadline:
+                return False
+            time.sleep(0.02)
+        return True
+
+    def stop_capture(self, signum, name=None, env=None):
+        """Send *signum* to a hook while its git waits.
+
+        The hook's temporary directory is *name* in the test's, and *env*
+        adds to its environment. Returns the hook's exit status, its output,
+        git's PID and that directory.
+        """
+        after = len(self.logged())
+        temporary = self.tmp / (name or f"tmp-{signum.name}")
+        temporary.mkdir()
+        hook = subprocess.Popen(
+            [sys.executable, "-I", "-c", _STOPPED_HOOK, SRC, str(self.repo), str(self.traces)],
+            env={**self.env, "TMPDIR": str(temporary), **(env or {})},
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.addCleanup(self.end, hook)
+        self.assertTrue(
+            self.wait_until(lambda: any(map(running, self.logged(after, "status")))), "git status did not start",
+        )
+        git = self.logged(after, "status")[0]
+        hook.send_signal(signum)
+        output, _ = hook.communicate(timeout=self.WAIT)
+        return hook.returncode, output, git, temporary
+
+    def test_a_stop_signal_ends_the_capture_and_then_the_hook(self):
+        for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            with self.subTest(signum.name):
+                returncode, output, git, temporary = self.stop_capture(signum)
+                if signum == signal.SIGINT:  # Python's KeyboardInterrupt, as before
+                    self.assertEqual((returncode, json.loads(output)["unavailable"]), (0, "git_error"))
+                else:
+                    self.assertEqual(returncode, -signum)
+                # Done before the hook exits.
+                self.assertEqual(os.listdir(temporary), [])
+                self.assertTrue(self.wait_until(lambda: not running(git)), "git outlived the hook")
+
+    def test_after_sigkill_the_group_does_the_same(self):
+        returncode, _, git, temporary = self.stop_capture(signal.SIGKILL)
+        self.assertEqual(returncode, -signal.SIGKILL)
+        self.assertTrue(self.wait_until(lambda: not running(git)), "git outlived the hook")
+        self.assertTrue(self.wait_until(lambda: not os.listdir(temporary)), os.listdir(temporary))
+
+    def test_after_sigkill_only_the_directory_goes_whatever_its_name(self):
+        decoy = self.tmp / "tmp"  # what the path would split into at its space
+        decoy.mkdir()
+        returncode, _, git, temporary = self.stop_capture(signal.SIGKILL, "tmp 'x\"$HOME")
+        self.assertEqual(returncode, -signal.SIGKILL)
+        self.assertTrue(self.wait_until(lambda: not os.listdir(temporary)), os.listdir(temporary))
+        self.assertTrue(decoy.is_dir())
+
+    def test_after_sigkill_the_environment_does_not_change_the_watchdog(self):
+        # Where /bin/sh is bash, as on macOS, it reads SHELLOPTS and exported
+        # functions from the environment. Dash does not.
+        returncode, _, git, temporary = self.stop_capture(signal.SIGKILL, env={
+            "SHELLOPTS": "errexit", "BASH_FUNC_kill%%": "() { :; }", "BASH_FUNC_rm%%": "() { :; }",
+        })
+        self.assertEqual(returncode, -signal.SIGKILL)
+        self.assertTrue(self.wait_until(lambda: not running(git)), "git outlived the hook")
+        self.assertTrue(self.wait_until(lambda: not os.listdir(temporary)), os.listdir(temporary))
+
+    def test_after_sigkill_a_process_that_ignores_sigterm_is_killed(self):
+        needle = str(self.tmp / "ignores")
+        hook = subprocess.Popen(
+            [sys.executable, "-I", "-c", _KILLED_HOOK, SRC, _IGNORES_SIGTERM, needle],
+            env={**self.env, "TMPDIR": str(self.tmp)}, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,  # the member must not hold a pipe of this test
+        )
+        self.addCleanup(self.end, hook)
+        output, _ = hook.communicate(timeout=self.WAIT)
+        self.assertEqual(hook.returncode, -signal.SIGKILL)
+        member, temporary = output.decode().split(maxsplit=1)
+        self.addCleanup(self.kill_left, [int(member)], needle)
+        self.assertTrue(self.wait_until(lambda: not running(int(member))), "it outlived the watchdog")
+        self.assertTrue(self.wait_until(lambda: not os.path.exists(temporary.strip())))
+
+    def test_after_sigkill_git_has_a_moment_to_exit_before_the_directory_goes(self):
+        marker = self.tmp / "marker"
+        hook = subprocess.Popen(
+            [sys.executable, "-I", "-c", _KILLED_HOOK, SRC, _SLOW_TO_EXIT, str(marker)],
+            env={**self.env, "TMPDIR": str(self.tmp)}, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,  # the member must not hold a pipe of this test
+        )
+        self.addCleanup(self.end, hook)
+        output, _ = hook.communicate(timeout=self.WAIT)
+        self.assertEqual(hook.returncode, -signal.SIGKILL)
+        member, temporary = output.decode().split(maxsplit=1)
+        self.addCleanup(self.kill_left, [int(member)], str(marker))
+        # It got SIGTERM, and the directory was still there after it exited.
+        self.assertTrue(self.wait_until(lambda: not running(int(member))))
+        self.assertEqual(marker.read_text() if marker.exists() else "", "there\n")
+        self.assertTrue(self.wait_until(lambda: not os.path.exists(temporary.strip())))
+
+    def test_a_capture_outside_the_main_thread(self):
+        # Handlers can only be installed in the main thread. The group still works.
+        os.unlink(self.fifo)
+        states = []
+        thread = threading.Thread(target=lambda: states.append(self.capture()))
+        thread.start()
+        thread.join(self.WAIT)
+        self.assertIn("tree", states[0])
+
+    def test_a_signal_during_the_cleanup_waits_for_it(self):
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        kill_group = code_state._kill_group
+
+        def signalled(process, group=None):
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)  # as if it came now
+            kill_group(process, group)
+
+        os.unlink(self.fifo)
+        with patch.object(code_state, "_kill_group", side_effect=signalled) as killed, \
+                patch.object(code_state.os, "kill") as kill:
+            state = self.capture()
+        self.assertIn("tree", state)
+        self.assertEqual(killed.call_args.args[0].returncode, -signal.SIGKILL)  # the watchdog
+        kill.assert_called_once_with(os.getpid(), signal.SIGTERM)
+        self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+
+    def test_a_capture_kills_and_waits_for_its_group(self):
+        spawn, started, environments = subprocess.Popen, [], []
+
+        def record(*args, **kwargs):
+            started.append(spawn(*args, **kwargs))
+            environments.append(kwargs.get("env"))
+            return started[-1]
+
+        os.unlink(self.fifo)
+        os.environ["PATH"] = os.pathsep.join(("relative", os.environ["PATH"]))
+        with patch.object(code_state.subprocess, "Popen", side_effect=record):
+            self.assertIn("tree", self.capture())
+        watchdog, *gits = started
+        self.assertEqual(watchdog.args[:2], ["/bin/sh", "-c"])
+        self.assertEqual(watchdog.returncode, -signal.SIGKILL)
+        self.assertFalse(os.path.exists(watchdog.args[-1]))
+        self.assertEqual([git.returncode for git in gits], [0] * len(gits))
+        self.assertGreater(len(gits), 3)
+        # The shell gets a PATH only, and git the environment it had.
+        absolute = [entry for entry in os.environ["PATH"].split(os.pathsep) if os.path.isabs(entry)]
+        self.assertEqual(environments[0], {"PATH": os.pathsep.join([os.defpath, *absolute])})
+        for env in environments[1:]:
+            self.assertEqual({key: env[key] for key in ("PATH", "HOME")},
+                             {key: os.environ[key] for key in ("PATH", "HOME")})
+
+    def test_handlers_replace_only_default_actions_and_only_during_a_capture(self):
+        names = ("SIGTERM", "SIGHUP", "SIGINT")
+        for name in names:
+            self.addCleanup(signal.signal, getattr(signal, name), signal.getsignal(getattr(signal, name)))
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)  # as under nohup
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        during = {}
+        open_git = code_state._Git.open
+
+        def look(git):
+            during.update({name: signal.getsignal(getattr(signal, name)) for name in names})
+            return open_git(git)
+
+        os.unlink(self.fifo)
+        with patch.object(code_state._Git, "open", autospec=True, side_effect=look):
+            self.assertIn("tree", self.capture())
+        self.assertNotIn(during["SIGTERM"], (signal.SIG_DFL, signal.SIG_IGN, None))
+        self.assertEqual((during["SIGHUP"], during["SIGINT"]), (signal.SIG_IGN, signal.default_int_handler))
+        self.assertEqual([signal.getsignal(getattr(signal, name)) for name in names],
+                         [signal.SIG_DFL, signal.SIG_IGN, signal.default_int_handler])
+
+    def test_a_signal_waits_while_the_workspace_is_made_or_removed(self):
+        with patch.object(code_state.os, "kill") as kill:
+            # One while the workspace is made stops the capture as soon as it is.
+            made = code_state._StopSignals()
+            made._on_signal(signal.SIGTERM, None)
+            with self.assertRaises(code_state._Stopped):
+                made.interrupt()
+            made._on_signal(signal.SIGHUP, None)  # only the first one raises
+            made.restore()
+            # One while git runs stops it.
+            running_git = code_state._StopSignals()
+            running_git.interrupt()
+            with self.assertRaises(code_state._Stopped):
+                running_git._on_signal(signal.SIGHUP, None)
+            # One while the workspace is removed waits for that.
+            removed = code_state._StopSignals()
+            removed.interrupt()
+            removed.defer()
+            removed._on_signal(signal.SIGTERM, None)
+            removed.restore()
+            quiet = code_state._StopSignals()
+            quiet.interrupt()
+            quiet.restore()
+        self.assertEqual(kill.call_args_list, [call(os.getpid(), signal.SIGTERM)] * 2)
+
+
+@unittest.skipUnless(POSIX, "needs POSIX process groups")
+class TestKillGroup(unittest.TestCase):
+    def test_never_the_group_of_this_process_or_of_init(self):
+        for group in (0, 1, os.getpgrp()):
+            with self.subTest(group=group):
+                process = subprocess.Popen(["sleep", "30"], stdin=subprocess.DEVNULL)
+                self.addCleanup(self.end, process)
+                # Mocked, so nothing is signalled if the check is gone.
+                with patch.object(code_state.os, "killpg") as killpg:
+                    code_state._kill_group(process, group)
+                killpg.assert_not_called()
+                self.assertEqual(process.returncode, -signal.SIGKILL)
+
+    def end(self, process):
+        if process.poll() is None:
+            process.kill()
+        process.wait()
 
 
 # ---------------------------------------------------------------------------

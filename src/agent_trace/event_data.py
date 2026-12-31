@@ -98,6 +98,7 @@ MAX_ARGUMENT_CHARS = 200_000
 EDIT_TOOLS = frozenset({
     "apply_patch",
     "create",
+    "create_file",
     "delete_file",
     "edit",
     "edit_file",
@@ -127,10 +128,16 @@ PATCH_TEXT_KEYS = ("command", "input", "patch", "patchText")
 FILE_EVENT_PATH_KEYS = ("path", "file_path", "uri")
 # Editor tools that only read the file when their command is "view".
 VIEW_COMMAND_TOOLS = frozenset({"str_replace_editor", "str_replace_based_edit_tool"})
+# Commands of a VIEW_COMMAND_TOOLS call that change the file it names.
+# undo_edit counts: it puts back the file's earlier text.
+EDITOR_WRITE_COMMANDS = frozenset({"create", "insert", "str_replace", "undo_edit"})
 
 # Set by hooks on a check's call and result: the state of the code it ran on.
 # See code_state.py.
 CODE_STATE_KEY = "code_state"
+# Set by hooks on a session's start and end: what differs from HEAD in the
+# working tree. See working_tree.py.
+WORKING_TREE_KEY = "working_tree"
 
 _PATCH_PATH_LINE = re.compile(
     r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.*)$", re.MULTILINE,
@@ -172,14 +179,14 @@ def str_list_field(data: Mapping[str, Any], key: str, default: Any = None) -> An
 
 
 def without_code_state(data: Any) -> Any:
-    """Return *data* without ``code_state``, for shared copies and text scans.
+    """Return *data* without ``code_state`` and ``working_tree``, for shared copies and text scans.
 
-    It holds file paths and content hashes, which stay in the local trace, and
-    it is not something the agent said or read.
+    They hold file paths and content hashes, which stay in the local trace, and
+    they are not something the agent said or read.
     """
-    if not isinstance(data, Mapping) or CODE_STATE_KEY not in data:
+    if not isinstance(data, Mapping) or not (CODE_STATE_KEY in data or WORKING_TREE_KEY in data):
         return data
-    return {key: value for key, value in data.items() if key != CODE_STATE_KEY}
+    return {key: value for key, value in data.items() if key not in (CODE_STATE_KEY, WORKING_TREE_KEY)}
 
 
 def event_id_of(event: TraceEvent) -> str:
@@ -365,6 +372,36 @@ def is_editor_view(event: TraceEvent, tool_name: str | None = None) -> bool:
         and _call_name(event, tool_name) in VIEW_COMMAND_TOOLS
         and tool_arguments(event)[0].get("command") == "view"
     )
+
+
+def editor_access(event: TraceEvent, tool_name: str | None = None) -> str:
+    """Return "read" or "write" for a text editor call, otherwise "".
+
+    The text editor is a VIEW_COMMAND_TOOLS tool, named in any case, alone
+    or as the last part of an MCP tool name such as
+    ``mcp__editor__str_replace_editor``. Its ``view`` command reads the path
+    it names, a file or a directory, and an EDITOR_WRITE_COMMANDS command
+    writes it. A call with another command or none, and any other event,
+    return "", so the caller keeps its own rule for them.
+
+    The name is the event's ``tool_name`` field, or *tool_name* when given.
+    Either one is stripped and lower-cased, and an ``mcp__<server>__`` prefix
+    is resolved to the last part, before it is matched. Once the name is
+    matched, a view is what :func:`is_editor_view` says it is.
+    """
+    if event.event_type != EventType.TOOL_CALL or not isinstance(event.data, Mapping):
+        return ""
+    name = _call_name(event, tool_name).strip().lower()
+    if name.startswith("mcp__") and "__" in name[5:]:
+        name = name.split("__")[-1]
+    if name not in VIEW_COMMAND_TOOLS:
+        return ""
+    if is_editor_view(event, name):
+        return "read"
+    command = tool_arguments(event)[0].get("command")
+    if isinstance(command, str) and command in EDITOR_WRITE_COMMANDS:
+        return "write"
+    return ""
 
 
 def app_generated_prompt(event: TraceEvent) -> bool:

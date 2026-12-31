@@ -173,6 +173,10 @@ def tool_result_status(event: TraceEvent, *, read_exit_text: bool = True) -> tup
     carry an exit code in their text, such as Copilot's shell footer.
     """
     data = event.data
+    if data.get("background_shell") is True:
+        if data.get("provider") == "opencode":
+            return "unknown", None, "background shell launch acknowledged"
+        return "unknown", None, "no exit code recorded"
     sources = [data]
     code = recorded_exit_code(data.get("exit_code"))
     codes = set() if code is None else {code}

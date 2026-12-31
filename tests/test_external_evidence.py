@@ -21,6 +21,7 @@ from agent_trace.external_evidence import (
     agent_coauthors,
     agent_identity,
     aider_name,
+    amp_thread_urls,
     assess_commits,
     assess_otel_logs,
     assisted_by_tools,
@@ -219,6 +220,7 @@ class TestTrailerParsing(unittest.TestCase):
             "Generated-by space run": f"Generated-by: a{run}x\n",
             "Made-with space run": f"Made-with: a{run}x\n",
             "Claude-Session space run": f"Claude-Session: a{run}x\n",
+            "Amp-Thread-ID space run": f"Amp-Thread-ID: a{run}x\n",
             "co-author space run": f"Co-authored-by: a{run}x\n",
             "co-author leading space run": f"Co-authored-by:{run}x <noreply@openai.com\n",
             "distinct values": "".join(f"Assisted-by: tool {i}\n" for i in range(50_000)),
@@ -229,8 +231,8 @@ class TestTrailerParsing(unittest.TestCase):
         for name, message in shapes.items():
             with self.subTest(name):
                 for parse in (assisted_by_tools, generated_by_tools, made_with_tools,
-                              claude_session_urls, agent_coauthors, copilot_agent_coauthored,
-                              aider_name, lambda text: is_jules_agent(text, text)):
+                              claude_session_urls, amp_thread_urls, agent_coauthors,
+                              copilot_agent_coauthored, aider_name, lambda text: is_jules_agent(text, text)):
                     start = time.thread_time()
                     parse(message)
                     self.assertLess(time.thread_time() - start, 1.0, parse.__name__)
@@ -533,6 +535,32 @@ class TestDeclaredAgentSignals(_RepoCase):
             [s.subject for s in signals], ["https://example.com/code/session_1", "", ""],
         )
         self.assertTrue(all(s.shows_agent for s in signals))
+
+    def test_amp_thread_link_is_present_at_low_confidence(self):
+        url = "https://ampcode.com/threads/T-01a2bd14-2a4c-743b-ba12-3a71603c262a"
+        first = self.commit(f"a\n\nAmp-Thread-ID: {url}\n")
+        # A squash merge keeps the trailers of its commits in the body.
+        squash = self.commit(f"b (#2)\n\n* one\n\nAmp-Thread-ID: {url}\n\n* two\n\nAmp-Thread-ID: {url}\n")
+        [signal] = _by_source(self.signals(), "amp_thread")
+        self.assertEqual(
+            (signal.status, signal.confidence, signal.subject, signal.facts),
+            ("present", "low", url, {"commits": [first, squash]}),
+        )
+        self.assertIn("The thread is on ampcode.com and was not read", signal.detail)
+        self.assertTrue(signal.shows_agent)
+
+    def test_other_amp_thread_values_are_inconclusive(self):
+        for value in ("https://example.com/threads/T-01a2bd14-2a4c-743b-ba12-3a71603c262a",
+                      "https://ampcode.com/threads/T-1", "T-01a2bd14-2a4c-743b-ba12-3a71603c262a", "`x`"):
+            self.commit(f"x\n\nAmp-Thread-ID: {value}\n")
+        signals = _by_source(self.signals(), "amp_thread")
+        self.assertEqual(
+            [(s.status, s.confidence) for s in signals], [("inconclusive", "medium")] * 4,
+        )
+        self.assertEqual(
+            [s.subject for s in signals],
+            ["https://example.com/threads/T-01a2bd14-2a4c-743b-ba12-3a71603c262a", "https://ampcode.com/threads/T-1", "", ""],
+        )
 
     def test_assisted_by_names_the_tool(self):
         first = self.commit("a\n\nAssisted-by: Claude:claude-3-opus coccinelle sparse\n")

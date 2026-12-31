@@ -9,6 +9,7 @@
 [![Open VSX](https://img.shields.io/open-vsx/v/Siddhant-K-code/agent-strace)](https://open-vsx.org/extension/Siddhant-K-code/agent-strace)
 [![VS Marketplace](https://img.shields.io/badge/VS%20Marketplace-v0.3.0-blue?logo=visual-studio-code)](https://marketplace.visualstudio.com/items?itemName=Siddhant-K-code.agent-strace)
 [![License](https://img.shields.io/github/license/Siddhant-K-code/agent-trace)](LICENSE)
+[![Contributors](https://img.shields.io/github/contributors/Siddhant-K-code/agent-trace?logo=github)](https://github.com/Siddhant-K-code/agent-trace/graphs/contributors)
 [![PyPI Downloads](https://static.pepy.tech/personalized-badge/agent-strace?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads)](https://pepy.tech/projects/agent-strace)
 [![Docs](https://img.shields.io/badge/docs-agent--trace-f2633f)](https://siddhant-k-code.github.io/agent-trace/)
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/fBDMYxYHWh)
@@ -51,6 +52,8 @@ agent-strace replay   # the latest session, in order
 agent-strace health   # what the capture recorded and what it missed
 agent-strace review   # findings for this branch
 ```
+
+Later, `agent-strace blame FILE:LINE` names the session, the event and the prompt behind a line ([blame](docs/commands.md#blame)).
 
 For Claude Code, `setup` prints the hooks to merge into `~/.claude/settings.json`. A [plugin](#agents) installs the hooks instead: use one or the other, not both.
 
@@ -97,7 +100,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.150.0
+      - uses: Siddhant-K-code/agent-trace@v0.160.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
 ```
@@ -107,6 +110,8 @@ With the defaults, the Action reviews on every run and comments on `pull_request
 On GitLab, Azure Pipelines, Bitbucket Pipelines or Jenkins, `agent-strace review --junit FILE` writes the findings as a JUnit test report, and the job's exit code gates the merge. `--change-record FILE` also writes a JSON record of the change for change-management evidence. On GitLab, the [`agent-review` CI/CD component](docs/review.md#gitlab-component) adds the job. See [gate merges on any forge](docs/review.md#gate-merges-on-any-forge).
 
 No CI? Paste `agent-strace review --format markdown` into the pull request body. That is the author's own claim, so the Action is the stronger path. See the [pull request evidence workflow](docs/ai-agent-pr-evidence.md) and the [Action reference](docs/review.md#github-action).
+
+Have a PR URL and no session ID? [Find recorded approvals, merge attempts and reviewer replies](docs/review.md#investigate-a-github-pr) across the trace stores your team selects.
 
 ## What review checks
 
@@ -136,6 +141,7 @@ The packet leaves out prompts, responses, commands, paths, and tool values unles
 | Copilot cloud agent | Partial and unverified, only through a [collector](docs/copilot-cloud-agent.md). |
 | Claude Code GitHub Action | No hooks. Partial and unverified: tool calls and results [imported](docs/ci-agents.md) from the run's execution file. No prompt. |
 | OpenCode | A [plugin](docs/setup.md#opencode): prompts, tool calls, final replies, subagents. Unverified. |
+| Amp | The [plugin example](docs/amp.md) records each thread, and compares a Python test run with the commit about to ship. |
 | Gemini CLI, Cursor (now [Grok Build](https://docs.grok.com/build/)) | Hooks via [setup](docs/setup.md); not in the capture matrix yet. |
 
 Details: [capture matrix](docs/capture-matrix.md). Plugins install the hooks plus a skill that runs `review` before a pull request opens:
@@ -154,9 +160,11 @@ from agent_trace import trace_tool, start_session, end_session
 
 ## Privacy and telemetry
 
-Traces stay local in `.agent-traces/`, with secret redaction on by default ([security](docs/security.md)). Anonymous CLI telemetry is on after a [one-time notice](docs/telemetry.md#when-sending-starts) and off in CI and test environments. It never sends prompts, arguments, paths, repository data, or trace contents. Turn it off with `agent-strace telemetry disable` or `DO_NOT_TRACK=1`.
+Traces stay local by default in `.agent-traces/`, with secret redaction on ([security](docs/security.md)). Anonymous CLI telemetry is on after a [one-time notice](docs/telemetry.md#when-sending-starts) and off in CI and test environments. It never sends prompts, arguments, paths, repository data, or trace contents. Turn it off with `agent-strace telemetry disable` or `DO_NOT_TRACK=1`.
 
-[`agent-strace login`](docs/commands.md#login) saves this machine's key for a collector you name, and `logout` removes it. No command uploads sessions with it yet.
+Use [`export --anonymize --relative-tags`](docs/security.md#number-repeated-identifiers) to follow the same invoice or receipt across a prompt, tool result and recommendation in a local JSON export.
+
+[`agent-strace login`](docs/commands.md#login) saves a machine key for a collector you choose. [Opt in to automatic metadata uploads](docs/setup.md#upload-sessions-across-repositories) for new hook sessions across repositories at login or later with `agent-strace push on --all`. Use [`push`](docs/commands.md#push) to review and upload older recordings. Add `--verification` for check outcomes and retry comparisons, with optional [Git revision and CI evidence](docs/commands.md#push). `logout` removes the key.
 
 For a GitHub Agentic Workflows run, [`agent-strace import --grade-firewall aw_session.jsonl`](docs/gh-aw.md#grade-firewall-evidence-locally) checks token coverage and network denials locally without storing the trace or sending telemetry.
 

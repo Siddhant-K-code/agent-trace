@@ -1,5 +1,7 @@
 """Review test authorship separately from the result of a run."""
 
+from unittest.mock import patch
+
 try:
     import _no_telemetry  # noqa: F401
     from test_reviewability import _Builder, _StoreCase, CWD
@@ -7,6 +9,7 @@ except ImportError:
     from tests import _no_telemetry  # noqa: F401
     from tests.test_reviewability import _Builder, _StoreCase, CWD
 
+from agent_trace import reviewability
 from agent_trace.external_evidence import ExternalEvidence
 from agent_trace.line_attribution import Attribution, AttributionSet
 from agent_trace.review_gate import build_change_record
@@ -146,3 +149,43 @@ class TestIndependence(_StoreCase):
         _, fact = self.review(b, changed=["packages/api/src/x.ts", "packages/api/src/x.test.ts"])
         self.assertEqual(fact["same_session"], 1)
         self.assertEqual(sum(fact.values()), 1)
+
+    def shared_names(self, cwd, root=CWD):
+        b = _Builder(self.store, "shared000001")
+        b.events[0].data["cwd"] = cwd
+        b.tool("Edit", file_path="src/x.ts")
+        b.tool("Edit", file_path="src/x.test.ts")
+        b.tool("Bash", command="jest", result="PASS src/x.test.ts\nexit_code: 0")
+        changed = [
+            f"packages/{package}/src/{file}"
+            for package in ("web", "api") for file in ("x.ts", "x.test.ts")
+        ]
+        checkout = reviewability._Checkout(root, frozenset())
+        with patch.object(reviewability, "_checkout", return_value=checkout):
+            return self.review(b, changed=changed)[1]
+
+    def test_shared_suffix_uses_the_session_package_for_edits_and_runs(self):
+        fact = self.shared_names(CWD + "/packages/api")
+        self.assertEqual(fact["same_session"], 1)
+        self.assertEqual(fact["unknown"], 1)
+        self.assertEqual(sum(fact.values()), 2)
+
+    def test_shared_suffix_does_not_credit_an_unrelated_package(self):
+        fact = self.shared_names(CWD + "/packages/other")
+        self.assertEqual(fact["unknown"], 2)
+        self.assertEqual(sum(fact.values()), 2)
+
+    def test_shared_suffix_under_windows_checkout(self):
+        fact = self.shared_names(r"c:\Repo\packages\api", r"C:\repo")
+        self.assertEqual(fact["same_session"], 1)
+        self.assertEqual(sum(fact.values()), 2)
+
+    def test_shared_suffix_outside_checkout_keeps_the_recorded_path(self):
+        fact = self.shared_names(CWD + "-elsewhere/packages/api")
+        self.assertEqual(fact["unknown"], 2)
+        self.assertEqual(fact["same_session"], 1)
+
+    def test_shared_suffix_without_recorded_directory_keeps_the_recorded_path(self):
+        fact = self.shared_names("")
+        self.assertEqual(fact["unknown"], 2)
+        self.assertEqual(fact["same_session"], 1)

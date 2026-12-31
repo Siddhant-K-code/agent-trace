@@ -29,6 +29,11 @@ from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.jsonl_import import import_jsonl
 from agent_trace.store import TraceStore
 
+try:
+    from _write_calls import listed_write_calls, patch_text
+except ImportError:  # pragma: no cover - package-style test discovery
+    from tests._write_calls import listed_write_calls, patch_text
+
 
 def _event(event_type: EventType, timestamp: float, **data) -> TraceEvent:
     return TraceEvent(
@@ -495,6 +500,95 @@ class ContextAndBehaviorDiffTests(unittest.TestCase):
             ("File modified", "src/middleware.py"),
             {(item.kind, item.text) for item in diff.likely_dropped},
         )
+
+    def test_a_text_editor_view_is_not_a_modified_file(self):
+        def editor(timestamp: float, command: str, path: str) -> TraceEvent:
+            return _event(EventType.TOOL_CALL, timestamp, tool_name="Str_Replace_Based_Edit_Tool",
+                          arguments={"command": command, "path": path})
+
+        events = [
+            _event(EventType.USER_PROMPT, 1, prompt="Implement middleware."),
+            editor(2, "view", "src/viewed.py"),
+            editor(3, "view", "src"),
+            editor(4, "create", "src/made.py"),
+            editor(5, "undo_edit", "src/undone.py"),
+            _request(6, 180_000),
+            _request(7, 10_000, context_summary="Implement middleware."),
+        ]
+
+        diff = context_diff_for_compaction(events, detect_compactions(events)[0])
+        modified = [item.text for item in diff.likely_dropped + diff.survived
+                    if item.kind == "File modified"]
+        self.assertEqual(modified, ["src/made.py", "src/undone.py"])
+        checkpoint = build_checkpoint_markdown(events, "session-1", timestamp=8)
+        self.assertIn("src/made.py", checkpoint)
+        self.assertNotIn("src/viewed.py", checkpoint)
+
+    def test_a_text_editor_call_with_another_command_keeps_the_old_rule(self):
+        # Only a view changes: an unknown or missing command is still a write.
+        events = [
+            _event(EventType.TOOL_CALL, 1, tool_name="str_replace_based_edit_tool",
+                   arguments={"command": "rename", "path": "src/renamed.py"}),
+            _event(EventType.TOOL_CALL, 2, tool_name="str_replace_based_edit_tool",
+                   arguments={"path": "src/no_command.py"}),
+        ]
+        checkpoint = build_checkpoint_markdown(events, "session-1", timestamp=3)
+        self.assertIn("Modified files: src/renamed.py, src/no_command.py", checkpoint)
+
+    @staticmethod
+    def _modified(events: list[TraceEvent]) -> tuple[list[tuple[str, int]], str]:
+        """The context diff's modified files with the index of the event
+        that wrote each, and the checkpoint's line."""
+        diff = context_diff_for_compaction(events, detect_compactions(events)[0])
+        items = [(item.text, item.event_index) for item in diff.likely_dropped + diff.survived
+                 if item.kind == "File modified"]
+        checkpoint = build_checkpoint_markdown(events, "session-1", timestamp=99)
+        line = next((row[2:] for row in checkpoint.splitlines() if row.startswith("- Modified files:")), "")
+        return items, line
+
+    def _around_a_compaction(self, *steps: TraceEvent) -> list[TraceEvent]:
+        return [
+            _event(EventType.USER_PROMPT, 1, prompt="Implement middleware."),
+            *steps,
+            _request(10, 180_000),
+            _request(11, 10_000, context_summary="Implement middleware."),
+        ]
+
+    def test_every_write_tool_lists_its_file_as_modified(self):
+        for name, arguments in listed_write_calls("src/a.py"):
+            with self.subTest(name=name):
+                events = self._around_a_compaction(
+                    _event(EventType.TOOL_CALL, 2, tool_name=name, arguments=arguments))
+                self.assertEqual(self._modified(events), ([("src/a.py", 1)], "Modified files: src/a.py"))
+
+    def test_a_patch_lists_each_file_it_changed_unless_it_failed(self):
+        def patch_call(timestamp: float, event_id: str, *sections: tuple[str, str]) -> TraceEvent:
+            return TraceEvent(event_type=EventType.TOOL_CALL, timestamp=timestamp, session_id="session-1",
+                              event_id=event_id,
+                              data={"tool_name": "apply_patch", "arguments": {"command": patch_text(*sections)}})
+
+        def result(timestamp: float, parent_id: str, event_type=EventType.TOOL_RESULT, **data) -> TraceEvent:
+            return TraceEvent(event_type=event_type, timestamp=timestamp, session_id="session-1",
+                              parent_id=parent_id, data=data)
+
+        events = self._around_a_compaction(
+            patch_call(2, "ok", ("Add", "src/new.py"), ("Update", "src/old.py")),
+            result(3, "ok", exit_code=0),
+            patch_call(4, "error", ("Update", "src/errored.py")),
+            result(5, "error", EventType.ERROR, error="no match"),
+            patch_call(6, "declined", ("Update", "src/declined.py")),
+            result(7, "declined", is_error=True),
+        )
+        self.assertEqual(self._modified(events),
+                         ([("src/new.py", 1), ("src/old.py", 1)], "Modified files: src/new.py, src/old.py"))
+
+    def test_a_modified_file_is_listed_stripped_and_once(self):
+        events = self._around_a_compaction(
+            _event(EventType.TOOL_CALL, 2, tool_name="Write", arguments={"file_path": " src/a.py "}),
+            _event(EventType.FILE_WRITE, 3, path="src/a.py"),
+            _event(EventType.TOOL_CALL, 4, tool_name="Write", arguments={"file_path": "  "}),
+        )
+        self.assertEqual(self._modified(events), ([("src/a.py", 1)], "Modified files: src/a.py"))
 
     def test_behavior_diff_flags_rereads_redundancy_and_reexploration(self):
         behavior = behavior_diff_for_compaction(

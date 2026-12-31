@@ -85,6 +85,9 @@
     "tenant_id": {
       "type": "string"
     },
+    "inventory_digest": {
+      "type": "string"
+    },
     "conversation_id": {
       "type": "string"
     },

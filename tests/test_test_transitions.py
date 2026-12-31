@@ -78,6 +78,76 @@ class TestTransitions(_StoreCase):
         self.assertEqual([f["fixed"] for f in facts],
                          [["TestA"], ["checks input"], ["checks input"], ["a"]])
 
+    def test_vitest_nested_suites_do_not_inflate_still_passing(self):
+        output = (
+            " ✓ orbit.test.mjs (2 tests) 908ms\n"
+            "   ✓ orbit (2)\n"
+            "     ✓ arc (2)\n"
+            "       ✓ west (2) 454ms\n"
+            "       ✓ east 452ms\n"
+        )
+        b = _Builder(self.store, "vitest000001")
+        b.tool("Bash", command="vitest run", result=output)
+        b.tool("Edit", file_path="orbit.mjs")
+        b.tool("Bash", command="vitest run", result=output)
+        fact, = self.finding(self.report(b.save()), "validation").facts["transitions"]
+        self.assertEqual(fact["still_passing"], ["east", "west (2)"])
+
+    def test_vitest_keeps_numeric_suffixes_on_sibling_and_final_tests(self):
+        from agent_trace.test_transitions import outcomes
+        output = "   \x1b[32m✓\x1b[0m west (2)\n   × east (3)"
+        self.assertEqual(outcomes("vitest", output), {"west (2)": True, "east (3)": False})
+
+    def test_vitest_keeps_a_count_name_before_a_failed_suite(self):
+        from agent_trace.test_transitions import outcomes
+        for duration in ("", " 1200ms"):
+            tree = (
+                " ❯ a.test.mjs (3 tests | 1 failed) 12ms\n"
+                "   ✓ west (2) 1ms\n"
+                f"   ❯ arc (2){duration}\n"
+                "     × east 2ms\n"
+                "     ✓ north 1ms\n"
+            )
+            self.assertEqual(outcomes("vitest", tree),
+                             {"west (2)": True, "east": False, "north": True}, tree)
+        for marker in ("↓", "□"):
+            tree = f"   ✓ west (2) 1ms\n   ✓ arc (1)\n     {marker} east\n"
+            self.assertEqual(outcomes("vitest", tree), {"west (2)": True}, tree)
+
+    def test_vitest_verbose_annotations_do_not_hide_tests(self):
+        from agent_trace.test_transitions import compare, outcomes
+        output = (
+            " × a.test.mjs:9 > breaks (3) 2ms\n"
+            "   → expected 1 to be 2\n"
+            "\n"
+            "   ❯ a.test.mjs:10:5 notice\n"
+            "     ↳ saved a screenshot\n"
+            "\n"
+            " ✓ a.test.mjs:12 > plain 1ms\n"
+            " ✓ a.test.mjs:14 > handles (2) 1ms\n"
+            "   ❯ a.test.mjs:15:5 notice\n"
+            "     ↳ saved a screenshot\n"
+        )
+        final = outcomes("vitest", output)
+        self.assertEqual(final, {"a.test.mjs:9 > breaks (3)": False,
+                                 "a.test.mjs:12 > plain": True,
+                                 "a.test.mjs:14 > handles (2)": True})
+        baseline = {"a.test.mjs:9 > breaks (3)": True}
+        fact = compare("session", "vitest", baseline, final, set())
+        self.assertEqual(fact["broken"], ["a.test.mjs:9 > breaks (3)"])
+
+    def test_vitest_suite_counts_durations_and_detail_lines(self):
+        from agent_trace.test_transitions import outcomes
+        output = (
+            "   ✓ big (12) 1200ms\n"
+            "     × west (2) 3ms\n"
+            "       → expected 1 to be 2\n"
+            "     ✓ east 1ms\n"
+        )
+        self.assertEqual(outcomes("vitest", output), {"west (2)": False, "east": True})
+        jest = "  ✓ west (2) (5 ms)\n  nested\n    ✓ east (3 ms)\n"
+        self.assertEqual(outcomes("jest", jest), {"west (2)": True, "east": True})
+
     def test_missing_output_does_not_fall_back_to_an_intermediate_run(self):
         b = _Builder(self.store, "named0000003")
         b.tool("Bash", command="pytest", result="FAILED test_x.py::test_one")

@@ -158,6 +158,7 @@ _DEFAULT_HOSTS = {
     "cargo": _words("crates.io index.crates.io"),
     "go": _words("proxy.golang.org"),
     "rubygems": _words("rubygems.org"),
+    "maven": _words("repo.maven.apache.org repo1.maven.org"),
 }
 # Values that name the default registry, or for Go the module's own host.
 _DEFAULT_SOURCES = _words("pypi crates-io direct off https://github.com/rust-lang/crates.io-index")
@@ -179,6 +180,7 @@ _NAMES = {
     "cargo": re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}"),
     "go": re.compile(r"[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63}){1,8}(?:/[A-Za-z0-9._~-]{1,100}){0,8}"),
     "rubygems": re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,99}"),
+    "maven": re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,99}:[A-Za-z0-9_][A-Za-z0-9._-]{0,99}"),
 }
 _REPOSITORY = re.compile(rf"{_PLAIN}/{_PLAIN}")
 _PYPI_REQUIREMENT = re.compile(
@@ -486,9 +488,18 @@ def _fold(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name)
 
 
+def package_key(name: str, ecosystem: str) -> str:
+    """Return *name* in a form that is the same for each spelling of one package."""
+    if ecosystem == "pypi":
+        return _fold(name.lower())
+    # crates.io takes ``-`` and ``_`` as the same.
+    return name.replace("_", "-") if ecosystem == "cargo" else name
+
+
 def _prompt_names(target: InstallTarget) -> list[tuple[bool, str]]:
     """Return ``(folded, name)`` for each name a prompt can use for *target*."""
-    names = [target.name]
+    # A Maven package is ``group:artifact``.
+    names = [target.name.rpartition(":")[2]]
     if "/" in target.name and not target.name.startswith("@"):
         # A path such as a Go module or a repository is also named by its last part.
         parts = [part for part in target.name.split("/") if not re.fullmatch(r"v[0-9]+", part)]
@@ -519,4 +530,4 @@ def first_named(targets: Iterable[InstallTarget], prompts: Iterable[tuple[float,
     return {target: min(times) for target, times in found.items() if times}
 
 
-__all__ = ["UNKNOWN_HOST", "InstallTarget", "first_named", "install_targets", "shell_scripts"]
+__all__ = ["UNKNOWN_HOST", "InstallTarget", "first_named", "install_targets", "package_key", "shell_scripts"]

@@ -218,6 +218,28 @@ class TestReadContextHooks(_HookTestBase):
             self.assertEqual(read["start_line"], 1)
             self.assertEqual(read["end_line"], 5)
 
+    def test_credential_and_environment_files_omit_sha256(self) -> None:
+        sid = self._start_session("sess-credential-path")
+        paths = (
+            "/proc/self/environ", "/proc/4242/environ", "/proc/thread-self/environ",
+            "/repo/.envrc", "/home/user/.aws/sso/cache/0a1b2c.json",
+            "/home/user/.azure/msal_token_cache.json", "/home/user/.terraform.d/credentials.tfrc.json",
+            # Not sensitive: the digest stays.
+            "/proc/4242/environment-x",
+        )
+        for path in paths:
+            handle_post_tool({
+                "session_id": "sess-credential-path", "tool_name": "Read",
+                "tool_input": {"file_path": path}, "tool_output": "PLAIN_VALUE=hello\n",
+            })
+        events = [e for e in self.store.load_events(sid) if e.event_type == EventType.TOOL_RESULT]
+        self.assertEqual([ev.data["read"]["path"] for ev in events], list(paths))
+        self.assertEqual(
+            ["sha256" in ev.data["read"] for ev in events], [False] * (len(paths) - 1) + [True],
+        )
+        for ev in events:
+            self.assertEqual(ev.data["read"]["bytes"], len(b"PLAIN_VALUE=hello\n"))
+
     def test_redacted_content_omits_sha256(self) -> None:
         sid = self._start_session("sess-redacted")
         secret_body = "TOKEN = 'ghp_1234567890abcdefghijklmnopqrstuvwxyz'\n"

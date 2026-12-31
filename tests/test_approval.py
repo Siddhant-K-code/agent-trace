@@ -79,6 +79,52 @@ class TestApprovalStorage(unittest.TestCase):
         result = load_request(self.store, "nonexistent")
         self.assertIsNone(result)
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
+    def test_load_does_not_wait_on_a_pipe(self):
+        # watch calls load_request on every poll while it holds an approval
+        # pause, so a request path that is a pipe reads as no request.
+        req = ApprovalRequest(session_id="s1", state=APPROVED)
+        path = approval_mod._request_path(self.store, req.request_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(path)
+        stop, waited = threading.Event(), threading.Event()
+
+        def release():
+            # An open that waits for a writer still waits after 2 seconds.
+            # Opening the other end then lets it go, so the test fails
+            # instead of hanging.
+            if stop.wait(2.0):
+                return
+            while not stop.is_set():
+                try:
+                    descriptor = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+                except OSError:  # nothing has it open to read
+                    stop.wait(0.02)
+                    continue
+                waited.set()
+                try:
+                    os.write(descriptor, req.to_json().encode())
+                finally:
+                    os.close(descriptor)
+
+        thread = threading.Thread(target=release, daemon=True)
+        thread.start()
+        try:
+            loaded = load_request(self.store, req.request_id)
+        finally:
+            stop.set()
+            thread.join(timeout=10)
+        self.assertFalse(waited.is_set(), "load_request waited on the pipe")
+        self.assertIsNone(loaded)
+        path.unlink()
+        save_request(self.store, req)
+        self.assertEqual(load_request(self.store, req.request_id).state, APPROVED)
+        # A record it cannot read still reads as no request.
+        for text in (b"{not json", b"\xff\xfe", json.dumps({"state": "maybe"}).encode()):
+            with self.subTest(text=text):
+                path.write_bytes(text)
+                self.assertIsNone(load_request(self.store, req.request_id))
+
     def test_find_by_prefix(self):
         req = ApprovalRequest(session_id="s1")
         save_request(self.store, req)

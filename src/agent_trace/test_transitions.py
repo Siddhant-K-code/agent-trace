@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from typing import Any
 from xml.etree import ElementTree
 
@@ -15,6 +16,8 @@ _VERBOSE = re.compile(_NODE + r"\s+(PASSED|FAILED|ERROR)(?:\s+\[\s*\d+%\])?")
 _SHORT = re.compile(r"(PASSED|FAILED|ERROR)\s+" + _NODE + r"(?: - .*)?")
 _GO = re.compile(r"--- (PASS|FAIL): (\S+) \([\d.]+s\)")
 _JS = re.compile(r"([✓✔√×✕✗✖])\s+(.+)")
+# Failed suites (❯), skipped (↓) and todo (□) rows also mark Vitest tree boundaries.
+_VITEST_ROW = re.compile(r"[✓✔√×✕✗✖❯↓□]\s+.+")
 _JS_TIME = re.compile(r"(?<!\s)\s+\(?[\d.]+\s*m?s\)?$")
 _GROUPS = ("fixed", "still_passing", "broken", "new", "not_rerun")
 
@@ -56,6 +59,36 @@ def _junit(text: str) -> dict[str, bool]:
     return cases
 
 
+def _has_vitest_count(line: str) -> bool:
+    return re.search(r"\(\d+\)$", _JS_TIME.sub("", line)) is not None
+
+
+def _result_lines(label: str, text: str) -> Iterator[str]:
+    previous = ""
+    previous_indent = 0
+    for raw in text.splitlines():
+        if len(raw) > 2048:
+            continue
+        clean = _ANSI_RE.sub("", raw).rstrip()
+        line = clean.lstrip()
+        if label != "vitest":
+            yield line
+            continue
+        if not _VITEST_ROW.fullmatch(line):
+            continue
+        # ❯ also starts stack frames and annotations. Failed suites end in a count.
+        if line[0] == "❯" and not _has_vitest_count(line):
+            continue
+        indent = len(clean) - len(line)
+        # A trailing count denotes a suite only if the next tree row is nested.
+        if previous and (indent <= previous_indent or not _has_vitest_count(previous)):
+            yield previous
+        previous = line if _JS.fullmatch(line) else ""
+        previous_indent = indent
+    if previous:
+        yield previous
+
+
 def outcomes(label: str, text: str | None) -> dict[str, bool]:
     """A missing or ambiguous observation cannot establish a transition."""
     if not text or len(text) > 1_000_000:
@@ -65,10 +98,7 @@ def outcomes(label: str, text: str | None) -> dict[str, bool]:
     else:
         cases = {}
         errors = set()
-        for line in text.splitlines():
-            if len(line) > 2048:
-                continue
-            line = _ANSI_RE.sub("", line).strip()
+        for line in _result_lines(label, text):
             error = False
             if label == "pytest" and (m := _VERBOSE.fullmatch(line)):
                 name, passed, error = m[1], m[2] == "PASSED", m[2] == "ERROR"

@@ -10,6 +10,7 @@ after #563.
 
 It is not part of the package or its tests, and it is left out of the sdist
 with the rest of `experiments/`. Nothing here is an agent-strace dependency.
+A workflow [runs it on pull requests](#in-ci).
 
 ## Pinned versions
 
@@ -18,10 +19,11 @@ with the rest of `experiments/`. Nothing here is an agent-strace dependency.
 | Conformance runner | `open-telemetry/semantic-conventions-conformance` at `65781818cf534d30836c890f642fc8b820e4033a` |
 | Weaver | `v0.28.0` release binary |
 | GenAI registry | `open-telemetry/semantic-conventions-genai` tag `v0.1.0` (`d0e74ba6c48bcc4ded473b1828a8212f06b23753`, 2026-11-21), and commit `e6658f14c9d9ea0760825f029cb82e7673f48fab` (2026-11-06) for the comparison |
+| Core conventions | `open-telemetry/semantic-conventions` tag `v1.45.0` (`fb30ca17193b551473b1f43c315482918ab6987c`), which the `v0.1.0` registry builds on |
 | Python | 3.12 |
-| SDKs, `sdk` scenario only | `openai` 3.57.0, `anthropic` 2.12.0 |
+| SDKs, `sdk` scenario only | `openai` and `anthropic`, at the versions in [`conformance.txt`](../../.github/requirements/conformance.txt). [RESULTS.md](RESULTS.md) used `openai` 3.57.0 and `anthropic` 2.12.0 |
 
-The runner pulled in `grpcio` 1.85.3, `opentelemetry-proto` 1.45.2 and
+For RESULTS.md the runner pulled in `grpcio` 1.85.3, `opentelemetry-proto` 1.45.2 and
 `protobuf` 7.36.2.
 
 SHA-256 of the Weaver `v0.28.0` archives:
@@ -58,11 +60,11 @@ tar -xf "weaver-$TARGET.tar.xz"
 cd "$WORK"
 
 python3.12 -m venv venv
-venv/bin/pip install \
+venv/bin/pip install --require-hashes -r "$REPO/.github/requirements/conformance.txt"
+venv/bin/pip install --no-deps --no-build-isolation \
   -e semantic-conventions-conformance/tools/runner \
   -e semantic-conventions-conformance/tools/gen-ai/mock-server \
-  -e semantic-conventions-conformance/tools/gen-ai/runner \
-  openai==3.57.0 anthropic==2.12.0
+  -e semantic-conventions-conformance/tools/gen-ai/runner
 
 export PATH="$WORK/weaver/weaver-$TARGET:$WORK/venv/bin:$PATH"
 weaver --version   # weaver 0.28.0
@@ -106,6 +108,42 @@ python3 ../summarize.py output/negative-v0.1.0
 It must report `genai_content_schema` on each `invoke_agent` root. If it
 does not, the check is not reading the content attributes, and a clean result
 from the main run means nothing.
+
+### In CI
+
+The [GenAI conformance workflow](../../.github/workflows/conformance.yml) runs
+the check and the negative check when `src/agent_trace/`, this directory or one
+of its other inputs changes, on pull requests and on `main`. The runner,
+Weaver, the `v0.1.0` registry and the core conventions are the ones pinned
+above. It compares what `summarize.py` prints with [`expected.md`](expected.md)
+and [`negative/expected.md`](negative/expected.md), and fails when they differ:
+recorded findings or span-link counts changed.
+
+It doesn't notice every change. A chat span of kind `INTERNAL`, a missing
+`server.port` and a token count of 0 give the same findings. The tests of the
+export check those.
+
+The workflow doesn't start on a pull request that changes none of its inputs,
+so don't make it a required check. GitHub would keep that pull request waiting
+for it.
+
+When a difference is intended, record it in the same pull request. The failed
+run has the new files in its `conformance-output` artifact: `output/ci.md` is
+the new `expected.md`, `negative/output/ci.md` the new `negative/expected.md`.
+Or, from this directory:
+
+```bash
+for directory in . negative; do
+  (cd "$directory" && genai-conformance . --registry "$WORK/genai-v0.1.0/model" \
+    --report-only --report-dir output/ci --data-file output/ci/data.json) &&
+    python3 summarize.py "$directory/output/ci" > "$directory/expected.md"
+done
+```
+
+The workflow's Python packages are in
+[`conformance.txt`](../../.github/requirements/conformance.txt). Dependabot
+updates them, the two SDKs included, and the workflow runs on that pull
+request too.
 
 ### Read a payload without the runner
 

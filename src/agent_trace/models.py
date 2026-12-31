@@ -330,6 +330,7 @@ class EventType(str, Enum):
     SESSION_END = "session_end"
     TOOL_CALL = "tool_call"
     TOOL_RESULT = "tool_result"
+    SHELL_COMPLETION = "shell_completion"
     LLM_REQUEST = "llm_request"
     LLM_RESPONSE = "llm_response"
     FILE_READ = "file_read"
@@ -464,6 +465,9 @@ class SessionMeta:
     conversation_id: str = ""
     # Tickets the session works on, as {"id", "source"} (see tickets.py)
     tickets: list = field(default_factory=list)
+    # Digest of the setup the session last started with: the ``digest`` of
+    # that session_start event's ``config_inventory`` (config_inventory.py)
+    inventory_digest: str = ""
 
     def to_json(self) -> str:
         # asdict and json.dumps recurse, so the depth is checked before either

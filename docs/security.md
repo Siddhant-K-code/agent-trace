@@ -76,7 +76,57 @@ The cases for these patterns are also in a language-neutral file, [`tests/fixtur
 
 For capture without prompts, responses, or tool input and output, use `agent-strace hook --metadata-only`, which `setup --managed` configures. See [Platform-team install](platform-install.md).
 
-Hook sessions also record the redaction mode on each `session_start` event, as `"redaction": "on"` or `"off"`, and so do sessions built by `agent-strace import` from Copilot `events.jsonl` files, Codex rollouts and Claude Code Action execution files. [`agent-strace health`](commands.md#health) reports that mode and the number of redacted events. Older traces and other capture paths do not record the mode, and health reports it as not recorded. The `redacted` flag is set only when redaction changed something, so zero redacted events does not prove that redaction was on.
+Hook sessions also record the redaction mode on each `session_start` event, as `"redaction": "on"` or `"off"`, and so do sessions built by `agent-strace import` from Copilot `events.jsonl` files, Codex rollouts, Claude Code Action execution files and Amp thread exports. [`agent-strace health`](commands.md#health) reports that mode and the number of redacted events. Older traces and other capture paths do not record the mode, and health reports it as not recorded. The `redacted` flag is set only when redaction changed something, so zero redacted events does not prove that redaction was on.
+
+Claude Code, Codex and Copilot CLI hooks also record the setup a session started with: names, versions and digests of instruction files, skills, plugins, hook settings and MCP servers, including your own user-level ones. Content, paths outside the repository, and MCP server arguments, environment and URLs are not recorded. See [Recorded setup](commands.md#recorded-setup).
+
+### Choosing what survives metadata omission
+
+For `hook --metadata-only` and `push`, the optional
+[`AGENT_STRACE_METADATA_FACTS`](commands.md#push) setting can retain
+a test-command hint, a cut-output marker, or both. These disclose something
+about the work even without its content. No extra fact is derived by default.
+Neither option allows arbitrary fields or command text through the filter.
+
+Test detection checks simple shell commands up to 4,096 characters and
+recognizes a limited set of runners. It skips commands containing an
+argument that looks like a shell operator after quote removal, such as
+`echo ';' pytest`. Names can be misleading. A recorded
+marker is a hint to check the original source, never proof of execution
+or a complete result. Existing numeric and Boolean values can already be
+present. Changing the setting leaves previously captured markers and
+confirmed uploads alone.
+
+### Verification on a manual push
+
+[`push --verification`](commands.md#push) inspects a local session before
+discarding content. The extra object reveals the presence and order of
+checks, the reported outcomes, whether replies were cut, and whether
+arguments or test selections changed. On its own it adds no names, paths,
+free text or fingerprints. Ordinary metadata, including identifiers and
+timestamps, remains visible. The client reserves `data.verification` and
+`data.verification_revision` and ignores preexisting values when
+projecting a batch.
+
+Adding `--revision` or `--github-run` changes that. A clean match adds the
+full Git commit and tree IDs of the checked code. These identify a
+project, and a public commit ID names its repository, which is why
+[`export --anonymize`](#trace-anonymization) removes recorded code states.
+A `matched` report also adds the GitHub repository ID, run ID, attempt,
+event and CI outcome.
+`--github-run` sends one `GET` to `https://api.github.com`, even with
+`--dry-run`. It sends `GITHUB_TOKEN`, or `GH_TOKEN` when that is unset,
+and never reads the credentials `gh` stores. It follows a redirect only on
+that origin, so the token goes nowhere else. The run URL, repository name
+and token are not uploaded, printed or written to the ledger.
+
+Treat these labels as client reports. A command can print a misleading
+summary, and a successful process can skip work. The local trace can be
+rewritten with a valid hash chain, so a `matched` report shows what this
+machine recorded, not what ran. Check the original evidence, the final
+revision and authorization separately before clearing an exception. A
+missing object says nothing about success. Live hooks and previously
+confirmed lines cannot supply these facts retroactively.
 
 ### Local gh-aw firewall grades
 
@@ -167,12 +217,41 @@ The rules also apply to the exported session metadata. In `attribution`,
 `actor_id`, `engineer_id`, `user_id`, `git_author`, and `os_user` are
 replaced with `<user>`, `git_author_email` with `<email>`, and `hostname`
 with `<hostname>`. Empty and null fields are preserved. Elsewhere, in events
-and metadata, the same recorded values are replaced as whole words (the host
-name in any case, the others as recorded), and `/Users/<os_user>` and
-`/home/<os_user>` become `~`, so it does not matter
-which machine runs the export. Values shorter than 3 characters are only
-replaced in `attribution` and in those two paths. Home paths, user names and
-hostnames of the machine that runs the export are replaced too.
+and metadata, the same recorded values are replaced, and so are the home
+path, user name and host name of the machine that runs the export, so it
+does not matter which machine runs the export:
+
+- Host names match in any case, as whole words. A letter or digit next to
+  the name makes it part of a longer word and `_` does not, so
+  `mybox_backup` becomes `<hostname>_backup`. A full host name such as
+  `alices-mbp.local` also replaces its first label, `alices-mbp`, the short
+  name a shell prompt shows, unless the label is all digits or `localhost`.
+  A longer user or host name that holds the label as a word, such as
+  `john.smith` for the host `john.corp.example`, is replaced whole first.
+- User names match as recorded, as whole words. A letter, digit or `_` next
+  to the name makes it part of a longer word, so `alice_x` is kept.
+- Home paths match in any case, since macOS and Windows ignore it, with `/`
+  or `\` between folder names, also as JSON writes them (`\/`, `\\`) and
+  URL-encoded (`%2F`, `%5C`). A Windows home matches on any drive, written
+  as `C:`, `c%3A` or `/c`. A home ends where its last folder name ends, so
+  `/Users/alice2` and `/Users/alice.bak` are other folders, and a home at the
+  end of a sentence is still a home. Every home in a list such as `PATH` is
+  replaced. `~alice`, or `%7Ealice` in a URL, is a home too, for the user
+  name of the machine that runs the export and for the recorded `os_user`.
+  For the recorded `os_user`, `/Users/<os_user>` and `/home/<os_user>` become
+  `~` anywhere in a path. The backslashes in front of a home are replaced
+  with it, so JSON text inside a string still decodes.
+- A name right after a terminal escape sequence such as a colour code, also
+  in caret notation (`^[`), URL-encoded or as an HTML character reference,
+  after another control character in caret notation such as `^M`, after an
+  escape written as text such as `\n`, `\u001b[32m` or `\E[1m`, also in text
+  escaped more than once as JSON inside JSON is, or after a URL-encoded byte
+  such as `%20` is replaced, and the escape is kept.
+
+Recorded values shorter than 3 characters are only replaced in `attribution`
+and in home paths, and a shorter user name of the machine that runs the
+export only in home paths. The first label of a host name is replaced from 3
+characters.
 
 Add custom patterns via `.agent-strace/anonymize.yaml`:
 
@@ -183,6 +262,58 @@ rules:
   - pattern: "192\\.168\\.\\d+\\.\\d+"
     replacement: "<internal-ip>"
 ```
+
+### Number repeated identifiers
+
+To check whether an assistant recommended the invoice covered by a receipt,
+give each distinct identifier a numbered tag. Save this example as
+`tags.json` in a trusted location.
+
+```json
+[
+  {"tag": "INVOICE", "pattern": "\\bINV-[0-9]+\\b"},
+  {"tag": "RECEIPT", "pattern": "\\bREC-[0-9]+\\b"}
+]
+```
+
+```bash
+agent-strace export SESSION_ID --anonymize --relative-tags tags.json --dry-run
+agent-strace export SESSION_ID --anonymize --relative-tags tags.json --output review.json
+```
+
+| Original | Export |
+|---|---|
+| Compare INV-44 with INV-81 | Compare `<INVOICE_1>` with `<INVOICE_2>` |
+| REC-18 covers INV-81 | `<RECEIPT_1>` covers `<INVOICE_2>` |
+| Pay INV-81 | Pay `<INVOICE_2>` |
+
+Each tag counts exact matched strings from 1 in first-seen order, visiting
+events first and session metadata last. Rules scan string values in event
+data, tenant IDs, event extensions and metadata. Keys, numbers, event IDs,
+event links, event hashes and the top-level session ID remain as recorded.
+Relative tags skip the session ID, well-formed parent links in metadata and
+valid `read.sha256` and `output_sha256` digests. On a tool call with a valid
+`agent_trace_authorization` record, the schema, decision, mode and policy
+digest also skip tagging. The rule ID is still scanned. Existing anonymization
+rules still apply to those fields. The output cannot replace the source
+session files or rules.
+The map exists only in memory and starts fresh on every export.
+`--dry-run` prints aggregate counts only.
+This local JSON mode skips CLI telemetry and never sends the export.
+
+Supply a nonempty UTF-8 JSON array. Each object has exactly two fields.
+`tag` must be unique and match `[A-Z][A-Z0-9_]{0,31}`. It appears in the
+output, so choose a generic name. `pattern` is a Python regular expression.
+The whole match is replaced. Use trusted, narrow patterns, since expensive
+expressions can slow export. Missing or invalid files, empty matches,
+overlaps between rules, or an existing numbered marker for a configured tag
+stop the export. No tag file is loaded automatically.
+
+The export checks for secrets even if redaction was off at capture. Existing
+identity and project anonymization rules run before tagging. Patterns run
+between built-in markers, so a value already removed cannot be recovered.
+Review the file before sharing. Tags reveal repetition and order, and
+unmatched text can still identify people. This offers no privacy guarantee.
 
 ### Organization-report anonymization
 
@@ -270,6 +401,8 @@ agent-strace audit --policy .agent-scope.json || exit 1
 
 Glob patterns support `**` as a recursive wildcard. File read policy applies to every read tool call, such as `Read`, `View`, `Grep`, `Glob`, `read_file`, `open_file`, an editor call whose command is `view` and an MCP read tool such as `mcp__filesystem__read_file`; a read is checked for each local path it names. A remote read is not checked: a URL such as `https://` or `s3://`, and GitHub's `get_file_contents`, which reads another repository. File write policy applies to every edit tool call, such as `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, `apply_patch`, OpenCode's `patch` and an MCP write tool such as `mcp__filesystem__write_file`; a patch is checked for each file it names. The patch text can be the whole arguments, or a `command`, `input`, `patch` or `patchText` argument, as a string or as a list of strings such as `["apply_patch", "<patch>"]`. Command and network policy apply to every shell call, such as `Bash`, Codex's `exec_command` and `local_shell`, Gemini's `run_shell_command`, Cursor's `run_terminal_cmd`, and `powershell` (Copilot CLI, Claude Code on Windows), also when the command is recorded as a list. Network policy checks the URLs in those commands. [`audit`](commands.md#audit) lists every tool each rule checks.
 
+A path's `.`, `..` and repeated slashes are resolved as text before a rule matches it, without reading the file system or following symlinks, so `src/lib/../a.py`, `src/./a.py` and `src//a.py` are all matched as `src/a.py`. An allow rule matches the resolved path, and a deny rule or the [sensitive-file check](commands.md#audit) matches the path as written or resolved. A deny rule and the sensitive-file check also read a leading drive letter, `~` or `scheme://` start as an ordinary folder. A `--policy` file that is missing, can't be read or is not a JSON object is an error, and `audit`, `policy backtest`, `policy coverage`, `compliance-report` and `watch` exit 2; `watch` checks a policy that its `--config` file names the same way. With no `--policy`, `audit` and `watch` still treat a missing `.agent-scope.json` as no policy. A `--policy` that names a pipe, such as `<(jq ...)`, waits until something writes to it in `audit`, `policy backtest` and `policy coverage`. `watch` reads its policy once, at startup, and only from a regular file, so it refuses a pipe with exit 2; restart watch to apply an edit to the policy. `compliance-report` reads only a regular file.
+
 ### Auto-generate a policy from traces
 
 ```bash
@@ -335,6 +468,7 @@ at once, for example a hook and a CLI command:
 |---|---|
 | `~/.agent-strace/auth.json` | Per-server CLI tokens from the deprecated `agent-strace auth login`. Only the deprecated `auth` commands read it, and `login` does not move its tokens to `push.json`. An existing file is left in place and is safe to delete |
 | `~/.agent-strace/push.json` | This machine's collector key and project choices from `agent-strace login`, mode `0600`, lock wait 2 s |
+| `.agent-traces/push-ledger.json` | What `agent-strace push` has confirmed at each collector, with no key and no session content, mode `0600`, lock wait 2 s for the whole run |
 | `~/.agent-strace/telemetry.json` | Telemetry preference, anonymous ID, current analytics session, and whether the research invite was shown (path can be set with `AGENT_STRACE_TELEMETRY_CONFIG`) |
 | `.agent-traces/rbac.json` | RBAC assignments |
 | `.agent-traces/identities.json`, `.agent-traces/team_budgets.json` | Entries written by `agent-strace apply` |

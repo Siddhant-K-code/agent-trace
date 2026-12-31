@@ -52,6 +52,7 @@ from .live_verify import (
 )
 from .entry import HOOK_PROVIDERS, HOOK_SCOPES
 from .hook_config import claude_config_dir as _claude_config_dir
+from .hook_config import claude_managed_settings_dir as _claude_managed_settings_dir
 from .hook_config import codex_config_dir as _codex_config_dir
 from .hook_config import gemini_config_dir as _gemini_config_dir
 from .hooks import CODE_STATE_FLAG, METADATA_ONLY_FLAG, hook_main
@@ -64,7 +65,9 @@ from .rbac import cmd_rbac
 from .iac import cmd_apply, cmd_config_diff
 from .sso import cmd_auth
 from .login import cmd_login, cmd_logout
+from .push import cmd_push
 from .baseline import _mean, cmd_baseline
+from .blame import cmd_blame
 from .compliance import (
     _parse_time_bound,
     cmd_audit_readiness,
@@ -460,7 +463,8 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 def cmd_inspect(args: argparse.Namespace) -> int:
     """Inspect a session: show full event data as JSON."""
-    store = TraceStore(args.trace_dir)
+    event_id = getattr(args, "event", None)
+    store = TraceStore(args.trace_dir, read_only=event_id is not None)
 
     session_id = args.session_id
     if not store.session_exists(session_id):
@@ -470,6 +474,15 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         else:
             sys.stderr.write(f"Session not found: {session_id}\n")
             return 1
+
+    if event_id is not None:
+        events = store.load_events(session_id, validate_tenant_ids=True, strict_event_tenants=True)
+        matches = [e for e in events if event_id and event_id_of(e) == event_id]
+        if len(matches) != 1:
+            sys.stderr.write("Expected exactly one matching event in the session.\n")
+            return 1
+        print(matches[0].to_json())
+        return 0
 
     meta = store.load_meta(session_id)
     events = store.load_events(session_id)
@@ -522,6 +535,14 @@ def _export_anonymize_not_used(args: argparse.Namespace) -> str | None:
     --scores, --metrics and --backend send the session as recorded, so the
     flag is refused there instead of dropped.
     """
+    tags = getattr(args, "relative_tags", None)
+    if tags is not None:
+        if not getattr(args, "anonymize", False) or getattr(args, "format", "json") != "json":
+            return "--relative-tags requires --anonymize with --format json"
+        if len(tags) != 1:
+            return "give --relative-tags only once"
+        if getattr(args, "anonymize_config", None) is not None:
+            return "--relative-tags cannot be combined with --anonymize-config"
     if not getattr(args, "anonymize", False):
         return None
     for flag in ("scores", "metrics", "backend"):
@@ -1478,14 +1499,6 @@ def _claude_settings_target() -> str:
     if os.environ.get("CLAUDE_CONFIG_DIR") is None:
         return "~/.claude/settings.json"
     return str(_claude_config_dir() / "settings.json")
-
-
-def _claude_managed_settings_dir() -> Path:
-    if sys.platform == "darwin":
-        return Path("/Library/Application Support/ClaudeCode")
-    if sys.platform == "win32":
-        return Path(r"C:\Program Files\ClaudeCode")
-    return Path("/etc/claude-code")
 
 
 def _verify_claude_setup(args: argparse.Namespace) -> int:
@@ -2833,8 +2846,8 @@ JOB_SENTENCE = (
 # The commands `agent-strace --help` lists, in groups.
 HELP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Review an agent pull request", ("review", "share", "cognitive-debt")),
-    ("Capture sessions", ("setup", "health", "import", "login", "logout")),
-    ("Look at a session", ("list", "replay", "explain")),
+    ("Capture sessions", ("setup", "health", "import", "login", "logout", "push")),
+    ("Look at a session", ("list", "replay", "explain", "blame")),
     ("Other", ("mcp", "telemetry", "labs")),
 )
 
@@ -3169,6 +3182,7 @@ def build_parser() -> argparse.ArgumentParser:
     # inspect
     p_inspect = sub.add_parser("inspect", help="inspect a session as raw JSON")
     p_inspect.add_argument("session_id", help="session ID or prefix")
+    p_inspect.add_argument("--event", metavar="ID", help="show just this exact event as raw JSON (may contain sensitive text)")
 
     # export
     p_export = sub.add_parser("export", help="export a session")
@@ -3245,6 +3259,9 @@ def build_parser() -> argparse.ArgumentParser:
                           help="strip identifying information (paths, hostnames, emails, usernames) from the export")
     p_export.add_argument("--anonymize-config", dest="anonymize_config", metavar="FILE",
                           help="path to custom anonymization rules YAML file")
+    p_export.add_argument("--relative-tags", action="append", metavar="FILE",
+                          help="use local JSON rules to number repeated identifiers within one "
+                               "export (requires --anonymize with --format json)")
     p_export.add_argument("--output", "-o", default="", metavar="FILE",
                           help="write the export to FILE (json, csv, ndjson, eu-ai-act, ocsf, aw-session, autofa and atif "
                                "default to stdout; "
@@ -3375,12 +3392,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_import = sub.add_parser(
         "import",
         help="import a Claude Code transcript, gh-aw aw_session.jsonl, GitHub Copilot "
-             "events.jsonl, Codex rollout, Claude Code Action run or Entire checkpoints")
+             "events.jsonl, Codex rollout, Claude Code Action run, Amp thread export or Entire checkpoints")
     p_import.add_argument(
         "path", nargs="?",
         help="path to a Claude Code .jsonl session file, a gh-aw aw_session.jsonl, a GitHub "
-             "Copilot events.jsonl, a Codex rollout-*.jsonl or a Claude Code Action "
-             "execution file")
+             "Copilot events.jsonl, a Codex rollout-*.jsonl, a Claude Code Action "
+             "execution file or the JSON `amp threads export` prints")
     p_import.add_argument(
         "--grade-firewall", action="store_true",
         help="grade an original gh-aw session locally (or - for stdin), print only "
@@ -3421,6 +3438,12 @@ def build_parser() -> argparse.ArgumentParser:
     # explain
     p_explain = sub.add_parser("explain", help="explain a session in plain English")
     p_explain.add_argument("session_id", nargs="?", help="session ID or prefix (default: latest)")
+
+    # blame
+    p_blame = sub.add_parser("blame", help="find the session and event that wrote a line")
+    p_blame.add_argument("target", metavar="FILE:LINE",
+                         help="a file in a git checkout and a line number, such as src/app.py:42")
+    p_blame.add_argument("--json", action="store_true", help="print the result as JSON")
 
     # timeline
     p_timeline = sub.add_parser("timeline",
@@ -3469,8 +3492,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit.add_argument("session_id", nargs="?", help="session ID or prefix (default: latest)")
     p_audit.add_argument("--verify-chain", dest="verify_chain", action="store_true",
                          help="verify SHA-256 hash chain integrity before policy audit")
-    p_audit.add_argument("--policy", default=".agent-scope.json",
-                         help="path to policy file (default: .agent-scope.json)")
+    # None tells a given --policy, which must name a usable file, from the
+    # default .agent-scope.json, which may be missing.
+    p_audit.add_argument("--policy", default=None,
+                         help="path to policy file (default: .agent-scope.json); "
+                              "a given file that is missing or not a JSON object exits 2")
 
     # verify
     p_verify = sub.add_parser("verify", help="verify session or exported trace integrity")
@@ -3523,6 +3549,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_health.add_argument("session_id", nargs="?", help="session ID or prefix (default: latest)")
     p_health.add_argument("--format", choices=["text", "json"], default="text")
+    p_health.add_argument(
+        "--tool-evidence", action="store_true",
+        help="show each tool call's linked result or error and whether reply content was recorded",
+    )
     add_external_arguments(p_health)
 
     # share
@@ -3640,6 +3670,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_review.add_argument(
         "--branch", default="", metavar="NAME",
         help="branch to link sessions by (default: from CI or git)",
+    )
+    p_review.add_argument(
+        "--pr", metavar="URL", help="look up local actions by GitHub PR URL or OWNER/REPO#N (read only)",
+    )
+    p_review.add_argument(
+        "--pr-store", action="append", metavar="DIR",
+        help="store to search with --pr, repeat for multiple stores (replaces the default store)",
+    )
+    p_review.add_argument(
+        "--pr-metadata", metavar="FILE", help="optional gh pr view JSON for --pr, or - for stdin",
     )
     add_review_threshold_arguments(p_review)
     add_review_disclosure_arguments(p_review)
@@ -3791,7 +3831,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="context fill ratio for compaction checkpoints (default: 0.80)",
     )
     p_watch.add_argument("--policy", metavar="POLICY_FILE",
-                         help="path to scope policy file (default: .agent-scope.json)")
+                         help="path to scope policy file (default: .agent-scope.json); "
+                              "a given file that is missing or not a JSON object exits 2")
     p_watch.add_argument("--rules", metavar="FILE_OR_BUILTINS",
                          help="JSON or YAML rules file for rule-based kill switch (nanny mode), "
                               "or comma-separated built-in rules (mcp-poisoning, loop[:N[/W]], "
@@ -3857,6 +3898,9 @@ def build_parser() -> argparse.ArgumentParser:
                         metavar="FILE",
                         help="also count the agent lines these Agent Trace (agent-trace.dev) "
                              "records attribute: JSON, a JSON array, or JSON Lines")
+    p_debt.add_argument("--outcome-days", dest="outcome_days", type=int, default=0, metavar="N",
+                        help="also follow each session's lines for N days after merge: "
+                             "reverted, fixed, rewritten or untouched (default: 0, off)")
 
     # context-score
     p_context_score = sub.add_parser(
@@ -4021,8 +4065,9 @@ def build_parser() -> argparse.ArgumentParser:
         "backtest", help="simulate a policy against historical sessions"
     )
     p_policy_backtest.add_argument(
-        "--policy", default=".agent-scope.json",
-        help="policy file (default: .agent-scope.json)",
+        "--policy", default=None,
+        help="policy file (default: .agent-scope.json); "
+             "a given file that is missing or not a JSON object exits 2",
     )
     p_policy_backtest.add_argument(
         "--days", type=int, default=30, help="history window in days (default: 30)"
@@ -4052,8 +4097,9 @@ def build_parser() -> argparse.ArgumentParser:
         "coverage", help="measure explicit-rule coverage over historical sessions"
     )
     p_policy_coverage.add_argument(
-        "--policy", default=".agent-scope.json",
-        help="policy file (default: .agent-scope.json)",
+        "--policy", default=None,
+        help="policy file (default: .agent-scope.json); "
+             "a given file that is missing or not a JSON object exits 2",
     )
     p_policy_coverage.add_argument(
         "--days", type=int, default=30, help="history window in days (default: 30)"
@@ -4269,6 +4315,47 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("logout", help="remove this machine's saved collector key")
 
+    # push (upload sessions with this machine's collector key)
+    # Short prefixes must not opt into identifier sharing or a GitHub lookup.
+    p_push = sub.add_parser(
+        "push", allow_abbrev=False, help="upload sessions to the collector this machine is signed in to",
+    )
+    p_push.add_argument("push_action", nargs="?", choices=("on", "off"),
+                        help="allow or exclude this project, or toggle automatic uploads with --all")
+    scope = p_push.add_mutually_exclusive_group()
+    scope.add_argument("--all", dest="all_stores", action="store_true",
+                       help="push from reviewed stores, or apply on/off to automatic uploads on this machine")
+    scope.add_argument("--discover", metavar="DIR", action="append",
+                       help="review saved projects under DIR without uploading (repeat for more roots)")
+    p_push.add_argument(
+        "--endpoint", metavar="URL", default=None,
+        help="collector base URL to push to; it must be the one login saved the key for "
+             "(default: AGENT_STRACE_PUSH_ENDPOINT, push.endpoint in .agent-strace.yaml, "
+             "then push.json)",
+    )
+    p_push.add_argument(
+        "--dry-run", action="store_true",
+        help="preview without uploading to the collector (--github-run still queries GitHub)",
+    )
+    p_push.add_argument(
+        "--show", action="store_true",
+        help="with --dry-run, also print each body and event line that would be sent",
+    )
+
+    p_push.add_argument(
+        "--verification", action="store_true",
+        help="include local check outcomes and retry comparisons on linked metadata results",
+    )
+
+    p_push.add_argument(
+        "--revision", action="store_true",
+        help="with --verification, include local revision evidence and clean commit and tree IDs when available",
+    )
+    p_push.add_argument(
+        "--github-run", metavar="URL",
+        help="with --verification, query a GitHub Actions run once, even on dry runs, and include --revision",
+    )
+
     # auth (SSO login/logout/status)
     p_auth = sub.add_parser("auth", help="authenticate with a hosted collector via SSO")
     auth_sub = p_auth.add_subparsers(dest="auth_cmd")
@@ -4349,7 +4436,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_compliance_report.add_argument(
         "--policy", metavar="FILE",
-        help="evaluate a local policy retrospectively (never historical authorization)",
+        help="evaluate a local policy retrospectively (never historical authorization); "
+             "a file that is missing or not a JSON object exits 2",
     )
     p_compliance_report.add_argument(
         "--rescan", nargs="?", const="installed", metavar="INSTALLED_OR_FILE",
@@ -4732,7 +4820,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_ret = sub.add_parser("retention", help="manage session data retention")
     ret_sub = p_ret.add_subparsers(dest="retention_command")
 
-    ret_sub.add_parser("status", help="show retention status and what would be deleted")
+    status = ret_sub.add_parser("status", help="show retention status and what would be deleted")
+    status.add_argument("--retention-days", type=float,
+                        help="compare the configured floor with N days")
+    hold = ret_sub.add_parser("hold", help="protect sessions from retention cleanup")
+    actions = hold.add_subparsers(dest="hold_command", required=True)
+    add = actions.add_parser("add", help="hold sessions by ID or inclusive UTC date range")
+    add.add_argument("sessions", nargs="*", metavar="SESSION")
+    add.add_argument("--since", metavar="YYYY-MM-DD")
+    add.add_argument("--until", metavar="YYYY-MM-DD")
+    add.add_argument("--reason", required=True)
+    actions.add_parser("list", help="list active holds")
+    release = actions.add_parser("release", help="release an active hold")
+    release.add_argument("hold_id", metavar="HOLD_ID")
+    release.add_argument("--reason", required=True)
 
     p_ret_clean = ret_sub.add_parser("clean", help="delete sessions that exceed retention limits")
     p_ret_clean.add_argument("--dry-run", action="store_true",
@@ -5099,6 +5200,27 @@ def main() -> None:
         parser.print_help()
         sys.exit(1)
 
+    if args.command == "inspect" and args.event is not None:
+        try:
+            sys.exit(cmd_inspect(args))
+        except (OSError, ValueError, TypeError, RecursionError):
+            sys.stderr.write("Cannot read the requested event. Check the session and store.\n")
+            sys.exit(1)
+
+    # Local PR investigations must never publish, invoke git, or send telemetry.
+    if args.command == "review" and any(
+        value is not None for value in (args.pr, args.pr_store, args.pr_metadata)
+    ):
+        from .pr_lookup import cmd_pr_lookup
+
+        allowed = {"pr", "pr_store", "pr_metadata", "format", "trace_dir"}
+        defaults = vars(parser.parse_args(["review"]))
+        if not args.pr or args.format == "markdown" or any(
+            key not in allowed and value != defaults.get(key) for key, value in vars(args).items()
+        ):
+            parser.error("PR lookup takes --pr, --pr-store, --pr-metadata and --format text|json only")
+        sys.exit(cmd_pr_lookup(args))
+
     # hook subcommand is handled separately (reads stdin)
     if args.command == "hook":
         hook_args = ["--provider", getattr(args, "provider", "claude")]
@@ -5115,6 +5237,10 @@ def main() -> None:
 
     if args.command == "telemetry":
         sys.exit(_product_telemetry.cmd_telemetry(args))
+
+    # Keep private tag policies local, including previews and failed requests.
+    if args.command == "export" and args.relative_tags is not None:
+        sys.exit(_run_handler(args, cmd_export))
 
     # Even failed grade-only requests must bypass notice, telemetry and invitations.
     if args.command == "import" and (args.grade_firewall or args.format is not None):
@@ -5133,6 +5259,7 @@ def main() -> None:
         "stats": cmd_stats,
         "import": cmd_import,
         "explain": cmd_explain,
+        "blame": cmd_blame,
         "timeline": cmd_timeline,
         "cost": cmd_cost,
         "cognitive-debt": cmd_cognitive_debt,
@@ -5182,6 +5309,7 @@ def main() -> None:
         "auth": cmd_auth,
         "login": cmd_login,
         "logout": cmd_logout,
+        "push": cmd_push,
         "optimize": cmd_optimize,
         "oncall": cmd_oncall,
         "freshness": cmd_freshness,

@@ -44,6 +44,16 @@ def _peak(function) -> int:
 
 
 class TestShellSplit(unittest.TestCase):
+    def test_quoted_operator_is_an_argument(self):
+        for command in ("echo '|' pytest", 'echo "&&" go test', r"echo \; pytest",
+                        r"echo $'\x3b' pytest", "echo '&''&' npm test", "echo '\n' pytest"):
+            with self.subTest(command=command):
+                self.assertTrue(shell_split.has_quoted_operator(command))
+        for command in ("pytest", "echo 'a;b'; go test", "echo ok && pytest -k 'a or b'",
+                        "cat <<'EOF'\n';'\nEOF\npytest", "pytest # '|'"):
+            with self.subTest(command=command):
+                self.assertFalse(shell_split.has_quoted_operator(command))
+
     def test_strip_heredocs_all_forms(self):
         cases = (
             ("<<EOF", "EOF"),

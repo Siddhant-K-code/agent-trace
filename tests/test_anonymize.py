@@ -8,6 +8,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import quote, unquote
 
 from agent_trace.anonymize import (
     AnonymizationResult,
@@ -174,6 +175,62 @@ class TestBuiltinRules(unittest.TestCase):
         self.assertNotIn(home, out)
         self.assertIn("~/", out)
 
+    def _rules_for(self, host, home):
+        with patch("agent_trace.anonymize._get_hostname", return_value=host), \
+                patch("agent_trace.anonymize._get_home_dir", return_value=home), \
+                patch("agent_trace.anonymize._get_username", return_value="zz"):
+            return _build_builtin_rules()
+
+    def _anon(self, rules, text):
+        return _apply_rules_to_string(text, rules, AnonymizationResult())
+
+    def test_hostname_is_matched_as_a_whole_word(self):
+        rules = self._rules_for("mail", "/home/zz")
+        self.assertEqual(self._anon(rules, "the mailbox"), "the mailbox")
+        rules = self._rules_for("db1", "/home/zz")
+        self.assertEqual(
+            self._anon(rules, "db1 and db10 and mydb1x"),
+            "<hostname> and db10 and mydb1x",
+        )
+
+    def test_hostname_next_to_punctuation_is_replaced(self):
+        rules = self._rules_for("mail", "/home/zz")
+        self.assertEqual(self._anon(rules, "(mail)"), "(<hostname>)")
+        self.assertEqual(self._anon(rules, "mail: up"), "<hostname>: up")
+
+    def test_home_dir_stops_at_the_end_of_the_last_name(self):
+        rules = self._rules_for("box", "/Users/alice")
+        self.assertEqual(
+            self._anon(rules, "open /Users/alice2/notes.txt"),
+            "open /Users/alice2/notes.txt",
+        )
+        self.assertEqual(self._anon(rules, "/Users/alice"), "~")
+        self.assertEqual(self._anon(rules, "/Users/alice/x"), "~/x")
+        self.assertEqual(self._anon(rules, 'path "/Users/alice"'), 'path "~"')
+
+    def test_home_dir_before_a_sentence_end_is_replaced(self):
+        rules = self._rules_for("box", "/Users/al")
+        self.assertEqual(self._anon(rules, "see /Users/al."), "see ~.")
+        self.assertEqual(self._anon(rules, "see /Users/al..."), "see ~...")
+        self.assertEqual(self._anon(rules, "/Users/al.bak"), "/Users/al.bak")
+        self.assertEqual(self._anon(rules, "/Users/al-old"), "/Users/al-old")
+        rules = self._rules_for("box", "C:\\Users\\al")
+        self.assertEqual(self._anon(rules, "see C:\\Users\\al."), "see ~.")
+
+    def test_hostname_joined_by_underscore_is_replaced(self):
+        rules = self._rules_for("mybox", "/home/zz")
+        self.assertEqual(
+            self._anon(rules, "mybox_backup and build_on_mybox"),
+            "<hostname>_backup and build_on_<hostname>",
+        )
+
+    def test_hostname_is_case_insensitive_and_keeps_email_marker(self):
+        rules = self._rules_for("mail", "/home/zz")
+        self.assertEqual(self._anon(rules, "MAIL: up"), "<hostname>: up")
+        self.assertEqual(
+            self._anon(rules, "email me at bob@example.com"),
+            "email me at <email>",
+        )
     def test_email_that_holds_username_or_hostname_replaced(self):
         with patch("agent_trace.anonymize._get_username", return_value="alice"), \
                 patch("agent_trace.anonymize._get_hostname", return_value="acme"):
@@ -187,6 +244,352 @@ class TestBuiltinRules(unittest.TestCase):
         # The username and hostname are still replaced outside an address.
         out = _apply_rules_to_string("alice on acme", rules, AnonymizationResult())
         self.assertEqual(out, "<user> on <hostname>")
+
+    def _rules_with(self, host="box", home="/home/zz", user="zz"):
+        with patch("agent_trace.anonymize._get_hostname", return_value=host), \
+                patch("agent_trace.anonymize._get_home_dir", return_value=home), \
+                patch("agent_trace.anonymize._get_username", return_value=user):
+            return _build_builtin_rules()
+
+    def assertAnonymized(self, rules, cases):
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(self._anon(rules, text), expected)
+
+    def test_names_after_a_terminal_escape_sequence_are_replaced(self):
+        rules = self._rules_with(host="mybox", user="alice")
+        self.assertAnonymized(rules, [
+            ("\x1b[32mmybox\x1b[0m", "\x1b[32m<hostname>\x1b[0m"),
+            ("\x1b[01;32malice@mybox\x1b[00m:", "\x1b[01;32m<user>@<hostname>\x1b[00m:"),
+            ("\x1b(Bmybox and \x1b7alice", "\x1b(B<hostname> and \x1b7<user>"),
+            ("\x1b[Kmybox \x1b[2Jalice \x1b[2 qmybox", "\x1b[K<hostname> \x1b[2J<user> \x1b[2 q<hostname>"),
+            # Private and ":" parameters, and a final byte that is no letter.
+            ("\x1b[?25hmybox \x1b[38:2:1:2:3malice \x1b[2@alice", "\x1b[?25h<hostname> \x1b[38:2:1:2:3m<user> \x1b[2@<user>"),
+            # SS3, as a cursor or function key sends it.
+            ("\x1bOAalice \x1bOPmybox \x1bO5alice", "\x1bOA<user> \x1bOP<hostname> \x1bO5<user>"),
+            # Each sequence is kept once, between two names and after another.
+            ("mybox\x1b[0mmybox", "<hostname>\x1b[0m<hostname>"),
+            ("\x1b[32m\x1b[1malice", "\x1b[32m\x1b[1m<user>"),
+            # The "m" ends the sequence, so a terminal shows "ybox".
+            ("\x1b[32mybox", "\x1b[32mybox"),
+        ])
+
+    def test_names_after_an_escape_written_as_text_are_replaced(self):
+        rules = self._rules_with(host="mybox", user="alice")
+        self.assertAnonymized(rules, [
+            ("line1\\nmybox", "line1\\n<hostname>"),
+            ("line\\r\\nalice", "line\\r\\n<user>"),
+            ("\\u001b[32mmybox\\u001b[0m", "\\u001b[32m<hostname>\\u001b[0m"),
+            ("\\x1b[32mmybox \\033[32malice", "\\x1b[32m<hostname> \\033[32m<user>"),
+            ("\\33[1mmybox \\e[1malice \\e7mybox", "\\33[1m<hostname> \\e[1m<user> \\e7<hostname>"),
+            ("\\u003calice\\u003e", "\\u003c<user>\\u003e"),
+            ("\\x00alice \\302\\240mybox", "\\x00<user> \\302\\240<hostname>"),
+            ("%20mybox %40alice %2Fmybox", "%20<hostname> %40<user> %2F<hostname>"),
+            # Upper case hex digits and lower case URL-encoded bytes. User
+            # names match in their case only, so these test the escapes.
+            ("\\u001B[32malice \\x1B[1malice", "\\u001B[32m<user> \\x1B[1m<user>"),
+            ("%2falice", "%2f<user>"),
+        ])
+        for letter in "abefnrtvE":
+            self.assertAnonymized(rules, [
+                (f"x\\{letter}mybox", f"x\\{letter}<hostname>"),
+                (f"x\\{letter}alice", f"x\\{letter}<user>"),
+            ])
+
+    def test_names_after_other_spellings_of_an_escape_are_replaced(self):
+        rules = self._rules_with(host="mybox", user="alice")
+        self.assertAnonymized(rules, [
+            # Caret notation, as "cat -v" and "less" show ESC.
+            ("^[[32malice^[[0m and ^[[1mmybox", "^[[32m<user>^[[0m and ^[[1m<hostname>"),
+            ("% ^M ^Malice@mybox ^Gmybox x^Halice", "% ^M ^M<user>@<hostname> ^G<hostname> x^H<user>"),
+            # Rust and JavaScript, terminfo, and Python's long form.
+            ("\\u{1b}[32malice \\u{001B}[1mmybox \\u{1B}[0malice", "\\u{1b}[32m<user> \\u{001B}[1m<hostname> \\u{1B}[0m<user>"),
+            ("\\E[1;32malice \\E7alice", "\\E[1;32m<user> \\E7<user>"),
+            ("\\U0000001b[32malice \\U0000001B[1mmybox", "\\U0000001b[32m<user> \\U0000001B[1m<hostname>"),
+            ("\\U0000001B[1malice", "\\U0000001B[1m<user>"),
+            ("\\U0001f600alice", "\\U0001f600<user>"),
+            # URL-encoded: ESC, the whole sequence, and a backslash.
+            ("%1B[32malice %1b[1mmybox", "%1B[32m<user> %1b[1m<hostname>"),
+            ("%1b%5B32malice %1B%5b1%3B32mmybox %1b%5b0malice", "%1b%5B32m<user> %1B%5b1%3B32m<hostname> %1b%5b0m<user>"),
+            ("%1b%5B%3F25halice", "%1b%5B%3F25h<user>"),
+            ("%1b%5B2%20qalice %1B%5B2+qmybox", "%1b%5B2%20q<user> %1B%5B2+q<hostname>"),
+            ("%5Cnalice %5ctmybox %5C%5Cnalice %5cnalice", "%5Cn<user> %5ct<hostname> %5C%5Cn<user> %5cn<user>"),
+            ("%5Cu001b%5B32malice", "%5Cu001b%5B32m<user>"),
+            # HTML character references.
+            ("&#27;[32malice &#x1b;[1mmybox", "&#27;[32m<user> &#x1b;[1m<hostname>"),
+            ("&#X1B;[1malice &#027;[0malice", "&#X1B;[1m<user> &#027;[0m<user>"),
+            ("&#x001b;[1malice", "&#x001b;[1m<user>"),
+        ])
+
+    def test_names_after_escapes_written_more_than_once_are_replaced(self):
+        rules = self._rules_with(host="mybox", user="alice")
+        self.assertAnonymized(rules, [
+            ("line1\\\\nmybox and \\\\nalice", "line1\\\\n<hostname> and \\\\n<user>"),
+            ("\\\\\\nalice and \\\\\\\\nalice", "\\\\\\n<user> and \\\\\\\\n<user>"),
+            (
+                "\\\\u001b[32mmybox \\\\x1b[1malice \\\\033[0mmybox",
+                "\\\\u001b[32m<hostname> \\\\x1b[1m<user> \\\\033[0m<hostname>",
+            ),
+            ("\\\\talice \\\\\\\\\\\\\\\\tmybox", "\\\\t<user> \\\\\\\\\\\\\\\\t<hostname>"),
+            ("C:\\\\alice", "C:\\\\<user>"),
+        ])
+        # Text escaped again and again, as JSON inside JSON is.
+        text = "line1\nmybox\talice \x1b[32mmybox\x1b[0m: alice"
+        expected = "line1\n<hostname>\t<user> \x1b[32m<hostname>\x1b[0m: <user>"
+        for depth in range(1, 5):
+            text, expected = json.dumps(text), json.dumps(expected)
+            with self.subTest(depth=depth):
+                self.assertEqual(self._anon(rules, text), expected)
+        # A word after a backslash and an escape letter is read the same way.
+        self.assertAnonymized(self._rules_with(user="ick"), [("C:\\\\nick", "C:\\\\n<user>")])
+
+    def test_escapes_are_kept_once_and_each_name_is_counted(self):
+        rules = self._rules_with(host="mybox", user="alice")
+        result = AnonymizationResult()
+        out = _apply_rules_to_string("mybox\\nmybox\\nalice\\talice", rules, result)
+        self.assertEqual(out, "<hostname>\\n<hostname>\\n<user>\\t<user>")
+        self.assertEqual(result.rules_applied, {"hostname": 2, "username": 2})
+
+    def test_user_name_joined_by_underscore_is_kept(self):
+        rules = self._rules_with(user="alice")
+        self.assertAnonymized(rules, [("alice_x and x_alice", "alice_x and x_alice")])
+
+    def test_user_name_that_does_not_end_in_a_letter_is_replaced(self):
+        for user in ("Jose\u0301", "John (Work)"):
+            with self.subTest(user=user):
+                rules = self._rules_with(user=user)
+                self.assertEqual(self._anon(rules, f"{user} wrote it"), "<user> wrote it")
+                self.assertEqual(self._anon(rules, f"x{user}"), f"x{user}")
+
+    def test_every_home_in_a_list_is_replaced(self):
+        rules = self._rules_with(home="/home/al")
+        result = AnonymizationResult()
+        out = _apply_rules_to_string("PATH=/home/al/bin:/home/al:/usr/bin", rules, result)
+        self.assertEqual(out, "PATH=~/bin:~:/usr/bin")
+        self.assertEqual(result.rules_applied, {"home directory paths": 2})
+        self.assertAnonymized(rules, [
+            ("/home/al/a,/home/al/b,/home/al", "~/a,~/b,~"),
+            ("/home/al/x y", "~/x y"),
+        ])
+
+    def test_home_matches_in_any_case_and_with_any_separator(self):
+        rules = self._rules_with(home="/Users/al")
+        self.assertAnonymized(rules, [
+            ("/USERS/AL/x and /users/al", "~/x and ~"),
+            ("\\/Users\\/al\\/x", "~\\/x"),
+            ("%2FUsers%2Fal%2Fx and %5CUsers%5Cal", "~%2Fx and ~"),
+            ("file:///Users/al/x", "file://~/x"),
+            ("/Users/AL2/x", "/Users/AL2/x"),
+        ])
+        rules = self._rules_with(home="C:\\Users\\al")
+        self.assertAnonymized(rules, [
+            ("c:\\users\\al\\x", "~\\x"),
+            ("C:/Users/al/x", "~/x"),
+            ("C:\\\\Users\\\\al\\\\x", "~\\\\x"),
+            ("/c/Users/al/x", "~/x"),
+            ("PATH=/usr/bin:/Users/al/bin", "PATH=/usr/bin:~/bin"),
+            ("line1\\nC:\\Users\\al\\x", "line1\\n~\\x"),
+            ("file:///C:/Users/al/x and file:///c%3A/Users/al/x", "file:///~/x and file:///~/x"),
+            ("D:\\Users\\al.bak", "D:\\Users\\al.bak"),
+        ])
+
+    def test_home_in_text_escaped_more_than_once_stays_decodable(self):
+        for home, raw in (
+            ("C:\\Users\\al", "C:\\Users\\al\\x"),
+            ("C:\\Users\\al", "/c/Users/al/x"),
+            ("/home/al", "/home/al/x"),
+        ):
+            rules = self._rules_with(home=home)
+            for depth in range(1, 4):
+                for slash in ("/", "\\/"):
+                    text = raw
+                    for _ in range(depth):
+                        text = json.dumps(text).replace("/", slash)
+                    with self.subTest(home=home, depth=depth, slash=slash):
+                        out = self._anon(rules, text)
+                        for _ in range(depth):
+                            out = json.loads(out)
+                        # "\x" or "/x": the separator after the home is kept.
+                        self.assertEqual(out, "~" + raw[-2:])
+
+    def test_home_in_url_encoded_json_stays_decodable(self):
+        # JSON in a URL, as a query string carries it, with "/" encoded or
+        # kept, and JSON around that again.
+        for home, raw in (
+            ("C:\\Users\\al", "C:\\Users\\al\\x"),
+            ("C:\\Users\\al", "/c/Users/al/x"),
+            ("/home/al", "/home/al/x"),
+        ):
+            rules = self._rules_with(home=home)
+            for layers in ("jq", "js", "pq", "ps", "jjq", "pps", "jqj", "psp"):
+                text = raw
+                for layer in layers:
+                    if layer in "jp":
+                        text = json.dumps(text)
+                        if layer == "p":
+                            text = text.replace("/", "\\/")
+                    else:
+                        text = quote(text, safe="/" if layer == "s" else "")
+                with self.subTest(home=home, raw=raw, layers=layers):
+                    out = self._anon(rules, text)
+                    for layer in reversed(layers):
+                        out = json.loads(out) if layer in "jp" else unquote(out)
+                    self.assertTrue(out.endswith("~" + raw[-2:]), out)
+                    self.assertNotIn("al", out)
+
+    def test_home_written_with_a_tilde_is_replaced(self):
+        rules = self._rules_with(home="/home/al", user="al")
+        self.assertAnonymized(rules, [
+            ("cd ~al/x and ~AL.", "cd ~/x and ~."),
+            ("http://example.edu/%7Eal/ and %7eal", "http://example.edu/~/ and ~"),
+            ("~al2 and ~alice and ~al.bak", "~al2 and ~alice and ~al.bak"),
+        ])
+
+    def test_home_at_a_root_is_left_alone(self):
+        for home in ("/", "C:\\", "C:", ""):
+            with self.subTest(home=home):
+                rules = self._rules_with(home=home)
+                self.assertNotIn("home directory paths", [rule.description for rule in rules])
+
+    def test_short_host_name_of_a_full_host_name_is_replaced(self):
+        rules = self._rules_with(host="Alices-MacBook-Pro.local")
+        self.assertAnonymized(rules, [
+            ("zz@Alices-MacBook-Pro ~ % ls", "zz@<hostname> ~ % ls"),
+            ("ALICES-MACBOOK-PRO.LOCAL and alices-macbook-pro_2", "<hostname> and <hostname>_2"),
+            ("Alices-MacBook-Pro.lan", "<hostname>.lan"),
+        ])
+        self.assertAnonymized(self._rules_with(host="ws1.corp.example"), [("ssh ws1", "ssh <hostname>")])
+        # A longer user name that starts with the short host name stays whole,
+        # and a user name equal to it becomes the host name, as before.
+        self.assertAnonymized(self._rules_with(host="john.corp.example", user="john.smith"), [
+            ("john.smith on john", "<user> on <hostname>"),
+        ])
+        self.assertAnonymized(self._rules_with(host="john.corp.example", user="John.Smith"), [
+            ("John.Smith on JOHN", "<user> on <hostname>"),
+        ])
+        # "_" does not join a host name, so "john" is a word of "john_smith".
+        self.assertAnonymized(self._rules_with(host="john.corp.example", user="john_smith"), [
+            ("john_smith on john", "<user> on <hostname>"),
+        ])
+        self.assertAnonymized(self._rules_with(host="alice.local", user="alice"), [
+            ("alice on alice.local", "<hostname> on <hostname>"),
+        ])
+        for host, kept in (
+            ("localhost.localdomain", "http://localhost:3000"),
+            ("192.168.1.5", "192.168.1.6"),
+            ("db.corp.example", "db is up"),
+        ):
+            with self.subTest(host=host):
+                self.assertAnonymized(self._rules_with(host=host), [(kept, kept)])
+
+
+class TestRecordedRules(unittest.TestCase):
+    """The rules from the identity a session recorded, on another machine."""
+
+    def _rules(self, **attribution):
+        with patch("agent_trace.anonymize._get_hostname", return_value="ci-host"), \
+                patch("agent_trace.anonymize._get_home_dir", return_value="/home/runner"), \
+                patch("agent_trace.anonymize._get_username", return_value="runner"):
+            return _build_builtin_rules(attribution)
+
+    def assertAnonymized(self, rules, cases):
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(
+                    _apply_rules_to_string(text, rules, AnonymizationResult()), expected
+                )
+
+    def test_host_joined_by_underscore_is_replaced(self):
+        rules = self._rules(os_user="alice", hostname="mybox")
+        self.assertAnonymized(rules, [
+            ("mybox_backup and build_on_mybox", "<hostname>_backup and build_on_<hostname>"),
+            # A user name still joins the next word with "_".
+            ("alice_x and alice-x", "alice_x and <user>-x"),
+        ])
+
+    def test_names_after_escapes_are_replaced(self):
+        rules = self._rules(os_user="alice", hostname="mybox")
+        self.assertAnonymized(rules, [
+            ("\x1b[32mmybox and \x1b[1malice\x1b[0m", "\x1b[32m<hostname> and \x1b[1m<user>\x1b[0m"),
+            ("line1\\nmybox and a\\talice", "line1\\n<hostname> and a\\t<user>"),
+            ("%20mybox and %40alice", "%20<hostname> and %40<user>"),
+            ("\\\\nalice and \\\\\\\\tmybox", "\\\\n<user> and \\\\\\\\t<hostname>"),
+        ])
+        # Text escaped again and again, as JSON inside JSON is.
+        text = "\x1b[1mmybox\x1b[0m\nalice"
+        expected = "\x1b[1m<hostname>\x1b[0m\n<user>"
+        for depth in range(1, 5):
+            text, expected = json.dumps(text), json.dumps(expected)
+            with self.subTest(depth=depth):
+                self.assertAnonymized(rules, [(text, expected)])
+
+    def test_home_before_a_sentence_end_is_replaced(self):
+        rules = self._rules(os_user="al")
+        self.assertAnonymized(rules, [
+            ("see /home/al.", "see ~."),
+            ("see /Users/al...", "see ~..."),
+            ("/home/al.bak /home/al-old /home/al2", "/home/al.bak /home/al-old /home/al2"),
+        ])
+
+    def test_home_matches_in_any_case_and_anywhere_in_a_path(self):
+        rules = self._rules(os_user="al")
+        self.assertAnonymized(rules, [
+            ("/HOME/AL/x and /Users/AL", "~/x and ~"),
+            ("/var/home/al/x and /Volumes/Backup/Users/al", "/var~/x and /Volumes/Backup~"),
+            ("PATH=/Users/al/bin:/Users/al:/usr/bin", "PATH=~/bin:~:/usr/bin"),
+            ("cd ~al/x and http://example.edu/%7Eal/", "cd ~/x and http://example.edu/~/"),
+            ("~al2 and ~alice", "~al2 and ~alice"),
+            ("C:\\Users\\al\\x and c:/users/al", "~\\x and ~"),
+            ("C:\\\\Users\\\\al\\\\x", "~\\\\x"),
+            ("/c/Users/al/x and file:///c%3A/Users/al", "~/x and file:///~"),
+            ("\\/home\\/al\\/x", "~\\/x"),
+            ("\\n/home/al and %22/home/al%22", "\\n~ and %22~%22"),
+            ("\x1b[1m/home/al", "\x1b[1m~"),
+        ])
+
+    def test_short_host_name_is_replaced(self):
+        rules = self._rules(os_user="alice", hostname="Alices-MacBook-Pro.local")
+        self.assertAnonymized(rules, [
+            ("alice@Alices-MacBook-Pro ~ %", "<user>@<hostname> ~ %"),
+            ("ALICES-MACBOOK-PRO.LOCAL", "<hostname>"),
+        ])
+        # A user name as long as the short host name stays a user.
+        rules = self._rules(os_user="alice", hostname="alice.local")
+        self.assertAnonymized(rules, [("alice on alice.local", "<user> on <hostname>")])
+        # The user name of the machine that runs the export, equal to the
+        # recorded short host name, becomes the host name, as with the local
+        # short host name.
+        rules = self._rules_on("zzqhost", "mybox", hostname="mybox.lan")
+        self.assertAnonymized(rules, [("mybox ran it", "<hostname> ran it")])
+
+    def _rules_on(self, host, user, **attribution):
+        with patch("agent_trace.anonymize._get_hostname", return_value=host), \
+                patch("agent_trace.anonymize._get_home_dir", return_value="/home/runner"), \
+                patch("agent_trace.anonymize._get_username", return_value=user):
+            return _build_builtin_rules(attribution)
+
+    def test_short_host_name_leaves_longer_local_names_whole(self):
+        # A longer user name of the machine that runs the export.
+        rules = self._rules_on("ci-host", "john.smith", hostname="john.corp.example")
+        self.assertAnonymized(rules, [("john.smith on john", "<user> on <hostname>")])
+        # A longer host name of that machine, such as the same machine on
+        # another network.
+        rules = self._rules_on("mybox.corp.example", "runner", hostname="mybox.local", os_user="alice")
+        self.assertAnonymized(rules, [
+            ("mybox.corp.example and mybox", "<hostname> and <hostname>"),
+            ("MYBOX.CORP.EXAMPLE and alice", "<hostname> and <user>"),
+        ])
+        rules = self._rules_on("john-smith-mbp.local", "runner", hostname="john.corp.example")
+        self.assertAnonymized(rules, [
+            ("john-smith-mbp.local and john-smith-mbp", "<hostname> and <hostname>"),
+            ("ssh john.corp.example", "ssh <hostname>"),
+            ("john ran it", "<hostname> ran it"),
+        ])
+        # The same machine: the host name still comes before the user name.
+        rules = self._rules_on(
+            "alice-mbp.local", "alice", hostname="alice-mbp.local", os_user="alice",
+        )
+        self.assertAnonymized(rules, [("alice@alice-mbp ~ %", "<user>@<hostname> ~ %")])
 
 
 # ---------------------------------------------------------------------------
@@ -520,6 +923,19 @@ class TestCmdAnonymizeExport(unittest.TestCase):
                 self.assertEqual(exported["meta"]["attribution"]["working_dir"], "~/work/app")
                 self.assertEqual(exported["meta"]["command"], "claude --cwd ~/work/app")
                 self.assertIn("  5 home directory paths\n", self.summary.getvalue())
+
+    def test_recorded_identity_after_escapes_is_replaced_in_the_export(self):
+        twice = json.dumps(json.dumps("\x1b[32malice-mbp\x1b[0m\nalice"))
+        text, exported = self._export_alice(
+            "\x1b[32malice-mbp\x1b[0m: line1\\nalice in /HOME/ALICE. " + twice,
+            local=("/home/runner", "runner", "ci-host"),
+        )
+        self.assertNotIn("alice", text.lower())
+        self.assertEqual(
+            exported["events"][1]["data"]["prompt"],
+            "\x1b[32m<hostname>\x1b[0m: line1\\n<user> in ~. "
+            + json.dumps(json.dumps("\x1b[32m<hostname>\x1b[0m\n<user>")),
+        )
 
     def test_recorded_identity_leaves_other_words_alone(self):
         prompt = "malice alice_x Alicent; al is short; /home/alice2/x"

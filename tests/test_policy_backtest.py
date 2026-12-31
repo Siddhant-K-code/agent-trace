@@ -3,6 +3,7 @@
 import argparse
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,6 +13,8 @@ from agent_trace.cli import _normalise_policy_argv, build_parser
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.policy_backtest import (
     PolicyBacktestError,
+    PolicyFileError,
+    _load_policy,
     backtest_policy,
     cmd_policy_backtest,
     cmd_policy_coverage,
@@ -237,6 +240,138 @@ class TestPolicyBacktest(PolicyBacktestTestCase):
         self.assertIn("Policy backtest", text)
         self.assertIn("Affected sessions", text)
         self.assertIn("blocked-session", text)
+
+    def test_paths_are_matched_with_dots_resolved_as_audit_matches_them(self):
+        policy = self.write_policy("dots.json", {
+            "files": {"read": {"allow": ["src/**"]}, "write": {"deny": ["/etc/**"]}},
+        })
+        self.add_session("dots", NOW, [
+            _tool("Read", file_path="src/../../etc/passwd"),
+            _tool("Read", file_path="./src/../x"),
+            _tool("Read", file_path="src/./a.py"),
+            _tool("Write", file_path="/w/../etc/passwd"),
+            _tool("Write", file_path="/w/etc/passwd"),
+        ])
+        report = backtest_policy(self.store, policy, days=None, now=NOW)
+        self.assertEqual(
+            [(call.verdict, call.rule_key) for call in report.calls],
+            [
+                ("denied", None), ("denied", None), ("allowed", "files.read.allow.0"),
+                ("denied", "files.write.deny.0"), ("allowed", None),
+            ],
+        )
+
+    def test_a_deny_rule_also_matches_the_path_as_written(self):
+        policy = self.write_policy("written.json", {
+            "files": {"read": {"allow": ["../**"], "deny": ["**/.env"]}},
+        })
+        self.add_session("written", NOW, [
+            _tool("Read", file_path="../.env"),
+            _tool("Read", file_path="../a.py"),
+        ])
+        report = backtest_policy(self.store, policy, days=None, now=NOW)
+        self.assertEqual(
+            [(call.verdict, call.rule_key) for call in report.calls],
+            [("denied", "files.read.deny.0"), ("allowed", "files.read.allow.0")],
+        )
+
+
+class TestPolicyFileFlag(PolicyBacktestTestCase):
+    """policy backtest and policy coverage exit 2 for a given --policy file
+    they can't use, and keep exit 1 for the default file."""
+
+    def setUp(self):
+        super().setUp()
+        self.add_session("s1", NOW, [_tool("Read", file_path="src/a.py")])
+        (Path(self.tmp.name) / "dir.json").mkdir()
+        (Path(self.tmp.name) / "bad.json").write_text("{not json")
+        (Path(self.tmp.name) / "list.json").write_text("[]")
+        (Path(self.tmp.name) / "latin1.json").write_bytes(b'{"files": {"read": {"allow": ["\xe9"]}}}')
+        cwd = os.getcwd()
+        os.chdir(self.tmp.name)
+        self.addCleanup(os.chdir, cwd)
+
+    def _run(self, command, *flags):
+        args = build_parser().parse_args(
+            ["--trace-dir", str(self.store.base_dir), "policy", command, *flags],
+        )
+        handler = cmd_policy_backtest if command == "backtest" else cmd_policy_coverage
+        err = io.StringIO()
+        with patch("sys.stdout", io.StringIO()) as out, patch("sys.stderr", err):
+            code = handler(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_a_given_file_that_cannot_be_used_exits_2(self):
+        for command, name in (("backtest", "Policy backtest"), ("coverage", "Policy coverage")):
+            for value, problem in (
+                ("missing.json", "Could not load policy file: missing.json\n"),
+                ("dir.json", "Could not load policy file: dir.json: "),
+                ("bad.json", "Malformed policy file bad.json: "),
+                ("list.json", "Malformed policy file list.json: policy field '<root>' must be an object\n"),
+                ("latin1.json", "Malformed policy file latin1.json: "),
+                # A name that is not printable is shown quoted, as audit shows it.
+                ("esc\x1b[31m.json", "Could not load policy file: 'esc\\x1b[31m.json'\n"),
+                ("", "Could not load policy file: the path is empty\n"),
+            ):
+                with self.subTest(command=command, value=value):
+                    code, out, err = self._run(command, "--policy", value)
+                    self.assertEqual((code, out), (2, ""))
+                    self.assertTrue(err.startswith(f"{name} failed: {problem}"), err)
+
+    def test_a_policy_with_bad_rules_still_exits_1(self):
+        for policy, problem in (
+            ({"files": []}, "policy field 'files' must be an object"),
+            ({"files": {"read": {"allow": "src/**"}}},
+             "policy field 'files.read.allow' must be a list of strings"),
+            ({"network": {"deny_all": 1}}, "policy field 'network.deny_all' must be a boolean"),
+        ):
+            self.write_policy("shape.json", policy)
+            for command, name in (("backtest", "Policy backtest"), ("coverage", "Policy coverage")):
+                with self.subTest(command=command, policy=policy):
+                    self.assertEqual(
+                        self._run(command, "--policy", "shape.json"),
+                        (1, "", f"{name} failed: {problem}\n"),
+                    )
+
+    def test_no_policy_flag_keeps_the_default_file(self):
+        for command, name in (("backtest", "Policy backtest"), ("coverage", "Policy coverage")):
+            with self.subTest(command=command):
+                self.assertEqual(
+                    self._run(command),
+                    (1, "", f"{name} failed: Could not load policy file: .agent-scope.json\n"),
+                )
+        self.write_policy(".agent-scope.json", {"files": {"read": {"allow": ["src/**"]}}})
+        for command in ("backtest", "coverage"):
+            with self.subTest(command=command, default="present"):
+                code, out, err = self._run(command, "--format", "json")
+                self.assertEqual((code, err), (0, ""))
+                self.assertEqual(json.loads(out)["policy"], ".agent-scope.json")
+
+    def test_a_malformed_file_with_a_name_that_is_not_printable_is_quoted(self):
+        for text in ("{not json", "[]"):
+            with self.subTest(text=text):
+                with patch.object(Path, "read_text", return_value=text):
+                    with self.assertRaises(PolicyFileError) as caught:
+                        _load_policy("esc\x1b[31m.json")
+                self.assertTrue(
+                    str(caught.exception).startswith("Malformed policy file 'esc\\x1b[31m.json': "),
+                    str(caught.exception),
+                )
+
+    def test_the_policy_is_read_as_utf8_whatever_the_locale(self):
+        self.write_policy("p.json", {"files": {}})
+        read_text = Path.read_text
+        encodings = []
+
+        def recording(path, *args, **kwargs):
+            if Path(path).name == "p.json":
+                encodings.append(kwargs.get("encoding", args[0] if args else None))
+            return read_text(path, *args, **kwargs)
+
+        with patch.object(Path, "read_text", recording):
+            # format_backtest writes to the stdout it was defined with, so use JSON.
+            self.assertEqual(self._run("backtest", "--policy", "p.json", "--format", "json")[0], 0)
+        self.assertEqual(encodings, ["utf-8"])
 
 
 class TestEveryReadAndShellToolIsAttributed(PolicyBacktestTestCase):

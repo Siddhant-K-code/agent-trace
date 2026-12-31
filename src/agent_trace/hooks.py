@@ -57,7 +57,7 @@ from .capture_settings import (
     ToolOutputLimits,
     load_tool_output_limits,
 )
-from .event_data import CODE_STATE_KEY, app_generated_prompt
+from .event_data import CODE_STATE_KEY, WORKING_TREE_KEY, app_generated_prompt
 from .failures import is_failed_response
 from .fileutil import split_lf_lines
 from .global_scope import (
@@ -110,6 +110,7 @@ _GEMINI_SESSION_ID_ENV = "AGENT_TRACE_GEMINI_SESSION_ID"
 _CURSOR_SESSION_ID_ENV = "AGENT_TRACE_CURSOR_SESSION_ID"
 _COPILOT_SESSION_ID_ENV = "AGENT_TRACE_COPILOT_SESSION_ID"
 _OPENCODE_SESSION_ID_ENV = "AGENT_TRACE_OPENCODE_SESSION_ID"
+_AMP_SESSION_ID_ENV = "AGENT_TRACE_AMP_SESSION_ID"
 _HOOK_STORE_DIR: ContextVar[str | None] = ContextVar(
     "agent_trace_hook_store_dir",
     default=None,
@@ -196,14 +197,35 @@ def _metadata_only_read(read: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
     return result, changed
 
 
-def metadata_only_data(data: dict) -> tuple[dict, bool]:
+# The texts ``config_inventory`` keeps: enough to match a digest with a known
+# file, and to say why one is missing. All but the digests are fixed words.
+_INVENTORY_SAFE_KEYS = frozenset({"kind", "scope", "digest", "reason"})
+
+
+def _metadata_only_inventory(inventory: Mapping[str, Any]) -> dict[str, Any]:
+    """Return ``config_inventory`` with every other text omitted."""
+    def kept(entry: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            key: value if key in _INVENTORY_SAFE_KEYS or value is None or isinstance(value, (bool, int))
+            else OMITTED
+            for key, value in entry.items()
+        }
+
+    lists = {key: [kept(entry) for entry in value if isinstance(entry, Mapping)]
+             for key, value in inventory.items() if isinstance(value, list)}
+    return {**kept(inventory), **lists}
+
+
+def metadata_only_data(data: dict, *, event_type: str = "") -> tuple[dict, bool]:
     """Return (data without content values, whether anything was omitted).
 
     Keys in ``_METADATA_KEYS`` keep their values. A string value becomes
     ``OMITTED``, an object keeps only its key names, and a list becomes
     empty. Numbers, Booleans and nulls are kept. Within ``read``, paths and
     URLs become ``OMITTED`` while line ranges, byte counts, summaries and
-    content hashes are preserved.
+    content hashes are preserved. ``config_inventory`` keeps its lists, with
+    the kind, scope, digest and reason of each entry. Callers supplying an event type
+    can also opt in to fixed Boolean annotations via AGENT_STRACE_METADATA_FACTS.
     """
     result: dict = {}
     changed = False
@@ -212,6 +234,11 @@ def metadata_only_data(data: dict) -> tuple[dict, bool]:
             sanitized_read, read_changed = _metadata_only_read(value)
             result[key] = sanitized_read
             changed = changed or read_changed
+        elif key == "config_inventory" and isinstance(value, Mapping):
+            result[key] = _metadata_only_inventory(value)
+            changed = changed or result[key] != value
+        elif key == "opencode_shell_ref" and isinstance(value, str) and re.fullmatch("[0-9a-f]{24}", value):
+            result[key] = value
         elif key in _METADATA_KEYS or value is None or isinstance(value, (bool, int, float)):
             result[key] = value
         elif isinstance(value, str):
@@ -227,6 +254,10 @@ def metadata_only_data(data: dict) -> tuple[dict, bool]:
             result[key] = OMITTED
             changed = True
     result[CAPTURE_MODE_KEY] = CAPTURE_METADATA_ONLY
+    if event_type and (facts := os.environ.get("AGENT_STRACE_METADATA_FACTS")):
+        from .metadata_facts import annotate_metadata
+
+        annotate_metadata(facts, event_type, data, result)
     return result, changed
 
 _PROVIDER_ENV = {
@@ -236,6 +267,7 @@ _PROVIDER_ENV = {
     "cursor": _CURSOR_SESSION_ID_ENV,
     "copilot": _COPILOT_SESSION_ID_ENV,
     "opencode": _OPENCODE_SESSION_ID_ENV,
+    "amp": _AMP_SESSION_ID_ENV,
 }
 
 _PROVIDER_AGENT = {
@@ -245,6 +277,7 @@ _PROVIDER_AGENT = {
     "cursor": "cursor-agent",
     "copilot": "github-copilot",
     "opencode": "opencode",
+    "amp": "amp",
 }
 
 
@@ -511,7 +544,7 @@ def _write_event(store: TraceStore, session_id: str, event: TraceEvent) -> None:
         _cut_deep_values(event.data, depth=2, limit=MAX_EVENT_DEPTH)
     metadata_only = _HOOK_METADATA_ONLY.get()
     if metadata_only:
-        event.data, omitted = metadata_only_data(event.data)
+        event.data, omitted = metadata_only_data(event.data, event_type=event.event_type.value)
         if omitted:
             event.redacted = True
     endpoint = _get_remote_endpoint()
@@ -524,10 +557,55 @@ def _write_event(store: TraceStore, session_id: str, event: TraceEvent) -> None:
                 if not event.redacted:
                     sys.stderr.write("agent-strace: redacted secrets from trace event\n")
                 event.redacted = True
+        if metadata_only:
+            _stream_metadata_line(store, session_id, event, endpoint)
+            return
         from .server import send_event_to_endpoint
         send_event_to_endpoint(event, endpoint)
     else:
         store.append_event(session_id, event)
+        _queue_local_upload(store, session_id, event)
+
+
+def _queue_local_upload(store: TraceStore, session_id: str, event: TraceEvent) -> None:
+    """Keep the HTTP client off the normal, local-only hook path."""
+    try:
+        if store.workspace_id or os.environ.get(TRACE_DIR_ENV) or os.environ.get("AGENT_STRACE_PUSH") == "0":
+            return
+        from .push_settings import push_file, read_push_file
+
+        path = push_file()
+        if path.parent.is_symlink() or not path.is_file():
+            return
+        from .push_controls import auto_config
+
+        if auto_config(read_push_file(path)):
+            from . import auto_push
+
+            final = event.event_type in (EventType.SESSION_END, EventType.ASSISTANT_RESPONSE)
+            auto_push.note(store, session_id, event, final=final)
+    except Exception:
+        # A queue or worker failure must never turn local recording into a failed hook.
+        pass
+
+
+def _stream_metadata_line(store: TraceStore, session_id: str, event: TraceEvent, endpoint: str) -> None:
+    """Send *event* as ``push`` sends the line the hook would have written for it.
+
+    The event is the one the local store would get. Its line goes through
+    push's metadata tier, so the collector gets what ``push`` sends of it,
+    without ``seq``. One that push would not send is not sent.
+    """
+    # Imported here: push imports this module.
+    from .push import NotSent, stream_line
+    from .server import send_event_line_to_endpoint
+
+    try:
+        line = stream_line(store, session_id, event)
+    except NotSent as exc:
+        sys.stderr.write(f"agent-strace: event not sent to the collector: {exc}\n")
+        return
+    send_event_line_to_endpoint(line, endpoint)
 
 
 # Additive ``session_start`` data field: the secret-redaction mode this hook
@@ -550,22 +628,51 @@ def _redaction_mode(store: TraceStore) -> str:
     return REDACTION_ON if enabled else REDACTION_OFF
 
 
-def _add_hook_config(event_data: dict, input_data: dict, provider: str) -> None:
-    """Add the hook settings the session starts with to its ``session_start`` data."""
-    # Imported here: only a session start needs it.
-    from .hook_config import HOOK_CONFIG_KEY, hook_config
-
+def _start_setup(input_data: dict, provider: str) -> dict:
+    """Return the ``session_start`` fields that say which setup the session starts with."""
+    # Imported here: only a session start needs them. The session start matters
+    # more than either field.
+    fields: dict = {}
+    cwd = _payload_cwd(input_data)
     try:
-        event_data[HOOK_CONFIG_KEY] = hook_config(provider, _payload_cwd(input_data))
+        # hook_config does not read Amp's plugin files, and health would call them unchanged.
+        if provider != "amp":
+            from .hook_config import HOOK_CONFIG_KEY, hook_config
+
+            fields[HOOK_CONFIG_KEY] = hook_config(provider, cwd)
     except Exception as exc:
-        # The session start matters more than this field.
         sys.stderr.write(f"agent-strace: hook config not recorded: {exc}\n")
+    try:
+        from .config_inventory import CONFIG_INVENTORY_KEY, config_inventory
+
+        inventory = config_inventory(provider, input_data, cwd, fields.get("hook_config", ()))
+        if inventory is not None:
+            fields[CONFIG_INVENTORY_KEY] = inventory
+    except Exception as exc:
+        sys.stderr.write(f"agent-strace: config inventory not recorded: {exc}\n")
+    return fields
 
 
-def _write_session_meta(meta: SessionMeta) -> None:
-    """Best-effort metadata propagation to a configured remote collector."""
+def _write_session_meta(store: TraceStore, meta: SessionMeta) -> None:
+    """Best-effort metadata propagation to a configured remote collector.
+
+    Under ``--metadata-only`` the body is the one ``push`` sends for the
+    session's meta.json in *store*.
+    """
     endpoint = _get_remote_endpoint()
     if not endpoint:
+        return
+    if _HOOK_METADATA_ONLY.get():
+        # Imported here: push imports this module.
+        from .push import NotSent, stream_session
+        from .server import send_session_body_to_endpoint
+
+        try:
+            body, _tenant_id = stream_session(store, meta.session_id)
+        except NotSent as exc:
+            sys.stderr.write(f"agent-strace: session metadata not sent to the collector: {exc}\n")
+            return
+        send_session_body_to_endpoint(body, endpoint)
         return
     from .server import send_session_meta_to_endpoint
     send_session_meta_to_endpoint(meta, endpoint)
@@ -577,11 +684,20 @@ IMPLICIT_SESSION_SOURCE = "no session-start"
 _MAX_CONVERSATION_ID_LEN = 256
 
 
+def _local_session_id(raw: str, provider: str) -> str:
+    """Return the session ID for the agent's own ID: its first 16 characters.
+
+    Amp's is kept whole. Its first 16 characters are only the time the thread
+    was created, which two threads can share.
+    """
+    return raw if provider == "amp" else raw[:16]
+
+
 def _native_conversation_id(input_data: dict | None, session_id: str) -> str:
     """Return the agent's own session ID from a hook payload, or "".
 
     The value is only trusted when it is the ID the local session ID was
-    derived from (its first 16 characters), so a payload can never attach
+    derived from (see :func:`_local_session_id`), so a payload can never attach
     another session's ID. agent-trace never invents a fallback: the GenAI
     semantic conventions say ``gen_ai.conversation.id`` SHOULD NOT be a
     generated UUID or similar.
@@ -593,7 +709,7 @@ def _native_conversation_id(input_data: dict | None, session_id: str) -> str:
         return ""
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
         return ""
-    if raw[:16] != session_id:
+    if session_id not in (raw, raw[:16]):
         return ""
     return raw
 
@@ -635,7 +751,7 @@ def _ensure_session_meta(
             tickets=start_tickets(attr.working_dir, attr.git_branch),
         )
         if store.create_session(meta, if_missing=True) is not None:
-            _write_session_meta(meta)
+            _write_session_meta(store, meta)
     except (OSError, ValueError):
         # Invalid or erased sessions keep the previous behaviour: the event
         # write below decides whether the hook can record anything.
@@ -677,7 +793,7 @@ def _state_suffix(provider: str = "claude") -> str:
     if not sid:
         return ""
     provider_key = provider if provider in _PROVIDER_ENV else "claude"
-    local_session_hex = sid[:16].encode("utf-8").hex()
+    local_session_hex = _local_session_id(sid, provider).encode("utf-8").hex()
     digest = hashlib.sha256(f"{provider_key}\0{sid}".encode()).hexdigest()
     return f".v2.{provider_key}.{local_session_hex}.{digest}"
 
@@ -746,6 +862,48 @@ def _clear_run_start(session_id: str) -> None:
         pass
 
 
+_WORKING_TREE_OFF = {"0", "false", "no", "off", "disabled"}
+
+
+def _working_tree_path(session_id: str) -> Path:
+    """Return where the state of the working tree at *session_id*'s start is kept until its end."""
+    return _get_state_dir() / f".working-tree.{session_id.encode('utf-8').hex()}.json"
+
+
+def _add_working_tree(event_data: dict, store: TraceStore, session_id: str, input_data: dict, *, end: bool) -> None:
+    """Add the state of the working tree to a session's start or end. See working_tree.py.
+
+    A compact start is in the middle of a run, so the run keeps its first
+    state. So does a resume after a run that never ended: an end removes the
+    state file.
+    """
+    if not _keeps_code_state() or os.environ.get("AGENT_STRACE_WORKING_TREE", "").strip().lower() in _WORKING_TREE_OFF:
+        return
+    try:
+        from .working_tree import record_end, record_start
+
+        path = _working_tree_path(session_id)
+        kept = path.exists()
+        if end and not kept:
+            return  # nothing to compare the end with
+        keep = not end and kept and input_data.get("source") in ("compact", "resume")
+        cwd = _payload_cwd(input_data)
+        if cwd is None and input_data.get("cwd") and not end:
+            return  # the session's directory is gone, and this process can be in another repository
+        state = (record_end if end else record_start)(cwd, store.storage_root, None if keep else path)
+        if state is not None:
+            event_data[WORKING_TREE_KEY] = state
+    except Exception as exc:  # the start or end of the session matters more
+        sys.stderr.write(f"agent-strace: working tree not recorded: {exc}\n")
+
+
+def _clear_working_tree(session_id: str) -> None:
+    try:
+        _working_tree_path(session_id).unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass
+
+
 def _resolve_session_id(input_data: dict, provider: str = "claude") -> str | None:
     """Return the agent-trace session ID for this hook invocation.
 
@@ -765,10 +923,10 @@ def _resolve_session_id(input_data: dict, provider: str = "claude") -> str | Non
         # state suffix from every payload rather than relying on SessionStart's
         # process-local environment mutation.
         os.environ[_provider_env(provider)] = raw
-        return raw[:16]
-    if provider == "opencode":
-        # The OpenCode plugin sends session_id with every hook, and several
-        # OpenCode sessions can run at once, so a payload without one (for
+        return _local_session_id(raw, provider)
+    if provider in ("opencode", "amp"):
+        # These plugins send session_id with every hook, and several of their
+        # sessions can run at once, so a payload without one (for
         # example, unreadable JSON) must not land in whichever session is active.
         return None
     return _read_active_session(provider)
@@ -807,7 +965,7 @@ def _clear_active_session(provider: str = "claude") -> None:
 
     if not session_id:
         raw = os.environ.get(_provider_env(provider), "")
-        session_id = raw[:16]
+        session_id = _local_session_id(raw, provider)
     if canonical.exists() and _read_marker(canonical) == session_id:
         canonical.unlink(missing_ok=True)
 
@@ -1083,15 +1241,20 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
     session_id = input_data.get("session_id", "")
     agent_name = _PROVIDER_AGENT.get(provider, "agent-cli")
     attr = collect_attribution(cwd=_payload_cwd(input_data), hook_provider=provider)
+    setup = _start_setup(input_data, provider)
+    inventory = setup.get("config_inventory", {})
+    if inventory.get("agent_version", "unknown") != "unknown":
+        attr.agent_version = inventory["agent_version"]
     meta = SessionMeta(
         agent_name=agent_name,
         command=f"{agent_name} ({input_data.get('source', 'startup')})",
         attribution=attr.to_dict(),
         tickets=start_tickets(attr.working_dir, attr.git_branch),
+        inventory_digest=inventory.get("digest", ""),
     )
     # Use Claude Code's session ID as part of our session ID for correlation
     if session_id:
-        meta.session_id = session_id[:16]
+        meta.session_id = _local_session_id(session_id, provider)
     conversation_id = _native_conversation_id(input_data, meta.session_id)
     meta.conversation_id = conversation_id
 
@@ -1102,6 +1265,7 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
         # The store redacts what it writes, so a redacted ID it already has
         # only matches the new one after the same redaction.
         started_tickets = redact_data(meta.tickets) if store.redact else meta.tickets
+        inventory_digest = meta.inventory_digest
 
         def _resume(existing_meta: SessionMeta) -> None:
             existing_meta.ended_at = None
@@ -1109,6 +1273,8 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
                 existing_meta.conversation_id = conversation_id
             if started_tickets:
                 existing_meta.tickets = merge_tickets(existing_meta.tickets, started_tickets)
+            # The setup of the latest start. Each session_start keeps its own.
+            existing_meta.inventory_digest = inventory_digest
 
         try:
             meta = store.mutate_meta(
@@ -1120,7 +1286,7 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
         # A subagent's metadata may already carry the link recorded by its
         # parent's subagent hooks; a real SessionStart must not drop it.
         store.create_session(meta, preserve_parent_link=True)
-    _write_session_meta(meta)
+    _write_session_meta(store, meta)
 
     if session_id:
         os.environ[_provider_env(provider)] = session_id
@@ -1147,7 +1313,8 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
         if input_data.get(key) not in (None, ""):
             event_data[key] = input_data.get(key)
     event_data[REDACTION_MODE_KEY] = _redaction_mode(store)
-    _add_hook_config(event_data, input_data, provider)
+    event_data.update(setup)
+    _add_working_tree(event_data, store, meta.session_id, input_data, end=False)
     if redact:
         event_data = redact_data(event_data)
 
@@ -1178,8 +1345,13 @@ def handle_session_end(input_data: dict, provider: str = "claude") -> None:
     run_duration_ms: float | None = None
     run_started = _read_run_start(session_id)
     meta = _load_meta_or_none(store, session_id)
+    working_tree: dict = {}
     if meta:
         ended_at = time.time()
+        if meta.ended_at is None:
+            # Before the claim: when the agent stops this hook during the
+            # capture, the session is still open and a retry can end it.
+            _add_working_tree(working_tree, store, session_id, input_data, end=True)
 
         # Claim the end under the store lock. A session that already ended,
         # and was not resumed since, keeps its first end: a retried or second
@@ -1227,6 +1399,7 @@ def handle_session_end(input_data: dict, provider: str = "claude") -> None:
 
             if locations := codex_patch_lines(store, session_id, input_data):
                 event_data["codex_patch_lines"] = locations
+        event_data.update(working_tree)
 
         _write_event(
             store,
@@ -1237,7 +1410,7 @@ def handle_session_end(input_data: dict, provider: str = "claude") -> None:
                 data=event_data,
             ),
         )
-        _write_session_meta(meta)
+        _write_session_meta(store, meta)
         properties = {
             "provider": provider,
             "capture_method": "hooks",
@@ -1250,6 +1423,7 @@ def handle_session_end(input_data: dict, provider: str = "claude") -> None:
     _clear_active_session(provider=provider)
     _clear_pending_calls(store, session_id, provider=provider)
     _clear_run_start(session_id)
+    _clear_working_tree(session_id)
 
 
 def _codex_review_only(provider: str, input_data: dict) -> bool:
@@ -1280,6 +1454,11 @@ def handle_pre_tool(input_data: dict, provider: str = "claude") -> None:
         "tool_name": tool_name,
         "arguments": tool_input,
     }
+    if provider == "opencode" and tool_name == "shell":
+        from .opencode_shell import shell_time
+
+        if (launched := shell_time(input_data.get("shell_launch_ms"))) is not None:
+            event_data["shell_launched_at"] = launched
     for key in ("tool_use_id", "turn_id", "permission_mode"):
         if input_data.get(key) not in (None, ""):
             event_data[key] = input_data.get(key)
@@ -1809,7 +1988,7 @@ def _link_subagent_session(
     except (OSError, ValueError):
         return "link_failed"
     if linked is not None:
-        _write_session_meta(linked)
+        _write_session_meta(store, linked)
     return "already_linked" if already else "linked"
 
 
@@ -2002,6 +2181,40 @@ def _redact_tool_output_with_status(tool_output: object) -> tuple[object, bool]:
         return redact_data_with_status(_tool_output_text(tool_output))
 
 
+def handle_shell_completion(input_data: dict, provider: str) -> None:
+    """Record OpenCode's terminal metadata separately from its launch acknowledgement."""
+    if provider != "opencode":
+        return
+    from .opencode_shell import completion_data
+
+    data = completion_data(input_data)
+    session_id = _resolve_session_id(input_data, provider=provider)
+    if not data or not session_id:
+        return
+    store = _get_store()
+    parent = ""
+    # Plugin hooks for a session are serialized. Consult the original stream
+    # rather than pending calls, which are cleared when the first run ends.
+    # Streaming stores have no local events. The reader joins by reference.
+    if not _get_remote_endpoint():
+        ref = data["opencode_shell_ref"]
+        matches = []
+        for row in _events_containing(store, session_id, ref):
+            payload = row.get("data")
+            if not isinstance(payload, dict) or payload.get("opencode_shell_ref") != ref:
+                continue
+            if row.get("event_type") == EventType.SHELL_COMPLETION and payload == data:
+                return
+            if row.get("event_type") == EventType.TOOL_RESULT and payload.get("background_shell") is True:
+                matches.append(row.get("parent_id"))
+        if len(matches) != 1 or not isinstance(matches[0], str) or not matches[0]:
+            return
+        parent = matches[0]
+    _write_event(store, session_id, TraceEvent(
+        event_type=EventType.SHELL_COMPLETION, session_id=session_id, parent_id=parent, data=data,
+    ))
+
+
 def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "claude") -> None:
     """Handle PostToolUse / PostToolUseFailure hook event."""
     store = _get_store()
@@ -2102,6 +2315,19 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
         }
         if read_meta is not None:
             event_data["read"] = read_meta
+        if provider == "opencode" and tool_name == "shell" and input_data.get("background_shell") is True:
+            from .opencode_shell import shell_ref
+
+            event_data.update(provider=provider, background_shell=True)
+            if ref := shell_ref(input_data):
+                event_data["opencode_shell_ref"] = ref
+    # The Amp plugin sends a command's exit code beside its output, so it
+    # survives the output cut and metadata-only capture. A command that went on
+    # in the background has none, and what it printed must not stand in for one.
+    if provider == "amp" and type(input_data.get("exit_code")) is int:
+        event_data["exit_code"] = input_data["exit_code"]
+    elif provider == "amp" and not failed and tool_name in ("shell_command", "mac_shell"):
+        event_data["background_shell"] = True
     for key in ("tool_use_id", "turn_id", "permission_mode"):
         if input_data.get(key) not in (None, ""):
             event_data[key] = input_data.get(key)
@@ -2135,7 +2361,8 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
             before = call_info.get(CODE_STATE_KEY)
 
     # Outside the lock: a capture can take up to its time limit.
-    if before is not None and _keeps_code_state():
+    # A launch acknowledgement cannot establish the tree after the check.
+    if before is not None and not event_data.get("background_shell") and _keeps_code_state():
         from .code_state import after_check
 
         after = after_check(before, store.storage_root)
@@ -2287,7 +2514,7 @@ def hook_main(args: list[str]) -> None:
 
     if not args:
         sys.stderr.write("Usage: agent-strace hook <event>\n")
-        sys.stderr.write("Events: session-start, session-end, pre-tool, post-tool, post-tool-failure, user-prompt, stop, subagent-start, subagent-stop, post-model-request\n")
+        sys.stderr.write("Events: session-start, session-end, pre-tool, post-tool, post-tool-failure, shell-completion, user-prompt, stop, subagent-start, subagent-stop, post-model-request\n")
         sys.exit(1)
 
     if provider not in _PROVIDER_AGENT:
@@ -2299,7 +2526,7 @@ def hook_main(args: list[str]) -> None:
         sys.exit(1)
 
     if not rest:
-        sys.stderr.write("Usage: agent-strace hook [--provider claude|codex|gemini|cursor|copilot|opencode] [--metadata-only] [--code-state] [--scope user] <event>\n")
+        sys.stderr.write("Usage: agent-strace hook [--provider claude|codex|gemini|cursor|copilot|opencode|amp] [--metadata-only] [--code-state] [--scope user] <event>\n")
         sys.exit(1)
 
     aliases = {
@@ -2351,6 +2578,7 @@ def hook_main(args: list[str]) -> None:
         "pre-tool": lambda d: handle_pre_tool(d, provider=provider),
         "post-tool": lambda d: handle_post_tool(d, failed=False, provider=provider),
         "post-tool-failure": lambda d: handle_post_tool(d, failed=True, provider=provider),
+        "shell-completion": lambda d: handle_shell_completion(d, provider=provider),
         "user-prompt": lambda d: handle_user_prompt(d, provider=provider),
         "file-write": lambda d: handle_file_write(d, provider=provider),
         "stop": lambda d: handle_stop(d, provider=provider),

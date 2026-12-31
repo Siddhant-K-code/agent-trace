@@ -1,5 +1,12 @@
 # Production tracing (OTLP export)
 
+For an [agent-strace collector](collector-contract.md), see
+[Upload sessions across repositories](setup.md#upload-sessions-across-repositories).
+That workflow supports automatic metadata uploads for new hook sessions
+and manual review of saved recordings. For opt-in test outcomes and retry
+comparisons on a batch, see [`push --verification`](commands.md#push). OTLP export below uses its own
+endpoint and credentials.
+
 ## Quick demo (no signup required)
 
 Spin up Jaeger locally with one Docker command and a browser trace UI:
@@ -430,7 +437,7 @@ omit the attribute.
 | Claude Code OTel (`session.id`) | `gen_ai.conversation.id` = `session.id` |
 
 Do not join on `session.id` from agent-strace: it is the local agent-strace
-session ID, which is truncated to 16 characters for hook sessions.
+session ID, which is truncated to 16 characters for hook sessions of every agent but Amp.
 
 #### Version skew
 
@@ -558,8 +565,11 @@ input.
 runs OpenTelemetry's
 [GenAI conformance runner](https://github.com/open-telemetry/semantic-conventions-conformance),
 which checks a payload with Weaver live-check against the GenAI registry. Its
-README has the commands to run it again. It exports three scenarios: the
-synthetic parent and subagent sessions of
+README has the commands to run it again, and
+[a workflow](https://github.com/Siddhant-K-code/agent-trace/blob/main/.github/workflows/conformance.yml)
+runs it on pull requests that change `src/agent_trace/` and fails when the
+findings change. It exports three scenarios: the synthetic parent and subagent
+sessions of
 [`experiments/telemetry-dev`](https://github.com/Siddhant-K-code/agent-trace/tree/main/experiments/telemetry-dev), once as two
 traces and once as one trace with `--include-subagents`, and a session
 recorded by the OpenAI and Anthropic SDK integrations against the runner's

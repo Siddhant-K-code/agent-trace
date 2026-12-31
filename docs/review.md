@@ -38,7 +38,7 @@ Each finding has a status, a confidence, and the source of its evidence.
 | Rationale | Whether the original request was captured | `user_prompt` events. Counts only. Prompt text is never printed. |
 | Scope | Files written vs files a prompt named or the session read; [numeric and time-zone warnings](#numeric-and-time-zone-changes) | File and edit tool events, shell redirection targets, prompt path mentions, file reads, shell read targets |
 | Validation | Tests and checks run inside the session, with exit codes or the test runner's own summary, and the agent's claims that tests passed | Shell tool calls and their linked results, and the agent's replies. CI is read only with [`--ci-checks`](#check-test-claims-against-ci), and a coverage report only with [`--coverage`](#find-changed-files-no-test-ran). |
-| Stewardship | Human turns, interventions after the agent started, approval decisions | `user_prompt` events, approval requests, recorded permission modes |
+| Stewardship | Human turns, interventions after the agent started, approval decisions, pull requests the session approved or merged | `user_prompt` events, approval requests, recorded permission modes, shell and MCP tool calls |
 | Evidence health | Capture gaps, redaction state, provider limits, and how the session was linked | [`health`](evidence-health.md), [capture matrix](capture-matrix.md), session link |
 
 Review skips recognized Codex app suggestion prompts when counting captured
@@ -49,8 +49,8 @@ With `--commits RANGE` or `--otel-logs FILE`, the evidence health finding also
 lists [external evidence](evidence-health.md#external-evidence): Entire
 checkpoints, including a trailer present but not pushed, Copilot cloud agent
 commits (the `Agent-Logs-Url` trailer, or the agent as commit author or
-co-author when the trailer is absent), Claude Code `Claude-Session` links,
-declared assistance (`Assisted-by`, `Generated-by` and `Made-with` trailers,
+co-author when the trailer is absent), Claude Code `Claude-Session` and Amp
+`Amp-Thread-ID` links, declared assistance (`Assisted-by`, `Generated-by` and `Made-with` trailers,
 agent `Co-authored-by` lines, a Google Jules author or committer, and aider's
 ` (aider)` name suffix), and Claude Code `safety_event` records. Each signal
 has a source, a status and a confidence. They are reported, not graded.
@@ -87,7 +87,8 @@ as writes, so they never raise confidence: when shell redirection is the only
 write evidence, scope is low confidence, the detail says so, and
 `facts.shell_writes` counts the files seen only that way. Only paths are
 shown, never the command. Writes made by `sed -i`, `cp`, `mv`, or an
-interpreter such as `python -c` are not detected. A redirect target also
+interpreter such as `python -c` are not read from the command, but the file can
+be listed as [changed with no recorded write](#files-changed-with-no-recorded-write). A redirect target also
 counts as a file change for validation staleness.
 
 Commands are split into words the way a POSIX shell quotes them, after
@@ -109,7 +110,11 @@ tools are not read.
 The session summary in the PR comment counts files read and modified from the
 same evidence: file and edit tool events plus the shell read and write targets
 described here. Its paths are relative to the session working directory, as in
-Scope. Its cost row shows an estimate only when the trace records a model name
+Scope. A text editor call (`str_replace_editor` or
+`str_replace_based_edit_tool`, also after an `mcp__<server>__` prefix) whose
+`command` is `view` is a read in Scope and in the summary: it can ground a
+written file, and it is never a written file or a change after the last test
+run. Its cost row shows an estimate only when the trace records a model name
 or token usage. In the review comment, the summary sits in a collapsed
 **Session details** block below the findings, and the Cost and Model rows are
 left out when no linked session captured them. See
@@ -197,7 +202,13 @@ same-extension code in the corresponding package. Matching does not trace import
 
 When a session runs below the repository root, a recorded path such as
 `src/x.test.ts` counts as `packages/api/src/x.test.ts` if that is the only
-changed path with that suffix. Ambiguous suffixes keep their recorded paths.
+changed path with that suffix. If several packages have the same suffix,
+the session's working directory inside the checkout selects the changed file.
+For example, a run from `packages/api` counts the API test once and leaves
+the corresponding test in `packages/web` unknown. If the resolved path is
+absent from the change, the ambiguous record adds no file. With no known
+checkout or working directory, or a directory outside this checkout, the
+recorded path is kept.
 
 Run evidence comes from pytest result lines, a single explicit
 successful pytest file target, or Jest/Vitest file results. A broad command
@@ -303,6 +314,144 @@ the check owns.
 
 Stewardship counts turns and decisions. It does not rank or score people.
 
+### Approvals and merges the session submitted
+
+An agent with `gh` or an API token can approve or merge a pull request, and the
+forge then shows it as done by the person whose token it used. Stewardship lists
+these calls under `Approvals and merges the session submitted`, with
+`auto-merge`, `as an administrator`, and `failed` when every such call failed.
+Each one is in `facts.forge_actions`:
+
+| Field | Holds |
+|---|---|
+| `action`, `forge` | `approve` or `merge`, and `github` or `gitlab` |
+| `repository` | the repository, when the call names it: with `-R`, a URL, an API path or `GH_REPO=` before `gh`. Else empty, as for a shell variable, a GraphQL node ID or a numeric GitLab project ID. |
+| `number` | the number, when the call has it. Else empty, as for the pull request of the current branch, a branch name, a shell variable, a GraphQL node ID or a number that `xargs` reads. |
+| `auto` | whether the merge waits for the checks: `--auto`, `--when-pipeline-succeeds`, `--auto-merge`, `enablePullRequestAutoMerge`, or `merge_when_pipeline_succeeds` or `auto_merge` in a GitLab request |
+| `admin` | whether it skips the requirements of the branch, with `--admin` |
+| `timestamp`, `result_timestamp` | when the call was made and when its result came, `null` when there is none. For an OpenCode background shell, when its job ended. |
+| `turn` | how many prompts came before the call. `null` in a subagent. |
+| `result` | `passed`, `failed` or `unknown`. A shell call that also runs other commands gives `unknown`, unless it is an `&&` chain that passed. So does one with `xargs` or `watch`. |
+| `session_id`, `event_id` | the tool call |
+
+It does not change Stewardship's status, so no check result changes. Whether a
+person asked for the approval or merge is not known from the call: read the
+prompt of that turn. The text of the review is never written. With
+[`--approvals`](#approvals), the change record marks the approval on GitHub that
+such a call submitted.
+
+Read are `gh pr review --approve`, `gh pr merge`, `glab mr approve` and
+`glab mr merge`, the same through the REST API with `gh api` and `glab api`,
+GitHub's review, merge and auto-merge mutations with `gh api graphql`, and the
+review and merge tools of the GitHub and GitLab MCP servers. `sudo`, `timeout`,
+`exec`, `nice`, `xargs`, `watch` and `bash -c` in front of them are read too.
+
+Not detected:
+
+- a request sent another way, such as `curl`, a script file or a `gh` alias
+- a script that a shell reads from stdin, as in `bash <<'EOF'`, and a command in
+  backquotes
+- a review in a file that another call wrote, and a GraphQL query read from a
+  file with `-F query=@q.graphql`
+- a review whose event is only in a request body, when the call sends more than
+  one body with `--input`: which request a body belongs to is not known. The same
+  goes for a call that also holds another event, such as `REQUEST_CHANGES`, and
+  for a file from `--input` that the call does not name before the request
+- GitLab's mutations with `glab api graphql`
+- an approval given with a comment such as `/approve`
+
+A request body that names no event can still be read as an approval when the call
+also writes one that it does not send, as in
+`gh api … --input - <<< '{"body": "x"}'; echo '{"event": "APPROVE"}' > next.json`.
+
+### Investigate a GitHub PR
+
+A release engineer has a URL. The author worked in one repository and a
+second agent ran `gh pr merge` from a tools checkout. Select the trace stores
+for both. The lookup works offline, including outside a git repository.
+
+```bash
+pr=https://github.com/acme/widget/pull/42
+agent-strace review --pr "$pr" \
+  --pr-store /evidence/author --pr-store /evidence/tools
+```
+
+1. Check that both stores were read. An empty result can mean the acting
+   agent recorded elsewhere, capture was off or the target was unavailable.
+2. Read `actions` for recorded calls naming this repository and PR. Look at
+   every attempt, including failures. A passing tool result can mean GitHub
+   accepted an auto-merge request. Verify the final merge separately.
+3. Check `leads`. An unresolved `-R "$R"` stays unresolved. A simple literal
+   assignment immediately before the command can narrow the search
+   (`same_script_assignment`). A numbered `#42 MERGED` line from a script is
+   an output lead only. It could also come from a later status check. A
+   compound shell command can leave the individual action's result unknown.
+4. If you have GitHub read access, use the same URL to add the PR head,
+   merge commit and merge time. Only `gh` contacts GitHub. For an offline
+   investigation a teammate can save this JSON and pass it as a file.
+
+```bash
+gh pr view "$pr" --json url,headRefOid,mergedAt,mergeCommit |
+  agent-strace review --pr "$pr" --pr-metadata - \
+    --pr-store /evidence/author --pr-store /evidence/tools --format json
+```
+
+Compare `timing` and `signals`. A call that `overlaps_merge` is worth
+inspecting first. A call that `started_after_merge` may report the right
+commit and time while merely reading status. Allow for clock skew.
+`merge_prefix` and `merge_time` compare a recorded status line with the
+merge commit and time. Neither establishes the actor. For a squash, the
+reviewer checked the PR head, which can differ from the merge commit.
+
+5. Open `head_mentions` to find child replies mentioning the head or a
+   prefix of at least seven hexadecimal characters. Read each relevant
+   response. It could be a test summary, objection, or discussion of another
+   PR. Only explicit [reviewer decisions](#recommendations-from-delegated-reviewers)
+   appear under `delegated_reviews`. Check the revision and whether the
+   decision came before the merge.
+6. Use the numbered store, session ID and exact event ID to inspect a
+   single record locally. For a merge compare the call with its
+   `result_event_id`. For a delegated review, use `reviewer_session_id` and
+   `response_event_id`. Keep raw event contents out of shared tickets.
+
+```bash
+agent-strace --trace-dir /evidence/tools inspect SESSION_ID --event EVENT_ID
+```
+
+Record what the trace supports, who had authority to merge, and which
+policy exceptions still need an owner. A reviewer agent's recommendation
+cannot establish independent human approval.
+
+### Recommendations from delegated reviewers
+
+Ask a reviewer agent to return this JSON object as its complete answer, using
+the GitHub repository, PR number and commit it actually checked.
+
+```json
+{"delegated_review":{"repository":"acme/widget","number":42,"revision":"abc1234","verdict":"request_changes"}}
+```
+
+Run `agent-strace review PARENT_SESSION --format json` and look for
+`delegated_reviews`. Each reply names its reviewer and parent sessions, the
+response event and decision time. A resumed reviewer can produce several rows.
+The delegation link uses the latest preceding `subagent_start` for that child
+(`by_time`). A matching `delegation_event_id` in the result makes it
+`explicit`. Ties without an ID or conflicting IDs leave the link ambiguous.
+
+Use `recommend_merge`, `request_changes`, `conditional` or `abstain` as the
+verdict. Adapters can set `assistant_response.data.delegated_review` directly
+or report `unavailable`. For a linked child with no reply, an explicit
+`subagent_start.data.delegated_review_request` with `repository` and `number`
+records `unavailable` without a decision time. Ordinary task completions and
+free text supply no verdict.
+
+A GitHub change record includes only rows for its repository and PR. A prefix
+stays a prefix. Only a recorded full commit ID can match a known head exactly.
+Default redaction can mask a full ID, leaving the revision ambiguous. A
+different head makes the earlier recommendation stale. Summaries omit the
+prompt and review body. Recommendations never change GitHub approval counts
+or gate results.
+
 ### Scripts the session wrote and ran
 
 `bash cleanup.sh` does not show what `cleanup.sh` does. When the session wrote
@@ -318,6 +467,22 @@ literal-path rules above apply. `bash -n` and `node --check` only check a
 script and do not count. A script run through another command, such as
 `uv run x.py` or `xargs`, or read from stdin is not detected. An edit whose
 result says it failed does not count as a write.
+
+### Files changed with no recorded write
+
+Hooks record the [git working tree](commands.md#recorded-working-tree) when a
+session starts and ends. Scope lists the files whose content changed in between
+and that no linked session has a write for, such as a file `sed -i` or a script
+wrote, under `Changed during the session with no recorded write`. Each one is in
+`facts.unrecorded_change`: `path`, relative to the repository's root, and
+`session_id`.
+
+It does not change the status, so no check result changes. A shell redirect
+target is not listed, since Scope counts it as written, and neither is a file
+that a subagent's session wrote. With `--commits RANGE`, only files that the
+range changes and files that were deleted are listed. A person or another
+program can also have made the change. A session that has not ended is not
+compared.
 
 ### Packages the session installed
 
@@ -349,6 +514,54 @@ that does not end in a file name, a dry run, a name from a shell variable,
 one-off runs such as `npx` and `uvx`, and an install made by a script file. A
 registry set in a config file is not read either. A prompt that uses a package's
 name as an ordinary word, such as `is`, counts as naming it.
+
+### Dependency changes
+
+When review knows the change's commits, from `--commits` or the pull request's
+target branch in CI, Scope lists what the change does to its dependencies. It
+reads the manifests at the merge base and at the head, so what the target branch
+did in the meantime is not listed:
+
+```
+Dependencies changed: left-pad 1.3.0 added (not named in a prompt), lodash ^4.17.0 to ^4.17.21, moment removed
+Lockfiles changed without a manifest: api/uv.lock
+New kind of lockfile: pnpm-lock.yaml (the base has package-lock.json)
+New package sources: npm.corp.example in .npmrc
+```
+
+`facts.dependencies` holds these lists, each with at most 200 items:
+
+| Field | Holds |
+|---|---|
+| `packages` | one item for each package whose entry in a manifest was added, removed or changed. `packages_count` is the full number. |
+| `lockfiles` | each changed lockfile: `path`, `ecosystem`, `manager`, `change`, `manifest_changed`, which is whether a manifest of the same ecosystem in its folder or below changed too, and `replaces`, the lockfiles of other package managers that the base has in the same folder |
+| `sources` | each host of an index or registry that a file did not name before and that is not the default: `path`, `ecosystem` and `host` |
+| `unread` | each manifest that was not compared, with the `reason`, such as a file larger than 1 MB, one that is not valid, or TOML on Python 3.10. Of all manifests together, the first 10 MB are read. `unread_count` is the full number. |
+
+Each item in `packages` has:
+
+| Field | Holds |
+|---|---|
+| `name`, `ecosystem`, `manifest` | the package, `pypi`, `npm`, `cargo`, `go`, `rubygems` or `maven`, and the path of the manifest. A Maven package is `group:artifact`. |
+| `change` | `added`, `removed` or `changed`. A new extra, marker or git tag is a change too, and so is a move to another section or group. |
+| `old_version`, `new_version` | as written in the manifest, so usually a range. Empty when the entry has none, and `null` on the side without the entry. Two entries for one package are joined with `or`, up to five. |
+| `old_section`, `new_section` | the part of the manifest that lists the package, such as `dependencies`, `devDependencies`, `project.optional-dependencies` or `workspace.dependencies`, or more than one with commas. For Maven it is `parent`, `dependencyManagement`, `plugin` or a scope other than the default `compile`, and for a Gemfile `group`. Empty when there is none, and `null` on the side without the entry. The name of an extra, group or target is compared and not shown. |
+| `source`, `host` | `registry`, `git`, `url` or `path`, and the host when it is not the default registry. `unknown` for a registry that is only named, as in Cargo. Never a path, user name or token from the URL. |
+| `purl` | the [package URL](https://github.com/package-url/purl-spec), with the version when the manifest pins one release. `null` when the package does not come from the default registry. |
+| `named_in_prompt` | whether a prompt from a person has the name as a whole word. `null` without a linked session. |
+| `installed` | the first install of the package that did not fail, from [`installed_packages`](#packages-the-session-installed): `turn`, `session_id` and `event_id`. `null` when there is none. |
+
+It does not change Scope's status, so no check result changes.
+
+Read are `pyproject.toml` (also the tables of Poetry, uv and PDM), any
+`*requirements*.txt` and any `.txt` file in a `requirements` folder,
+`Pipfile`, `package.json`, `.npmrc`, `Cargo.toml`, `go.mod`, `Gemfile` and
+`pom.xml`, in any folder but `node_modules`, `site-packages` and `vendor`.
+Lockfiles are not opened, so a package that only another package needs is not
+listed, and neither is an `// indirect` line of `go.mod`. Not read either are
+`replace` in `go.mod`, `overrides` and `resolutions` in `package.json`,
+`[patch]` in `Cargo.toml`, and Maven plugins, though the dependencies of a
+plugin are listed.
 
 ### Changes to the files that control capture
 
@@ -689,7 +902,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.150.0
+      - uses: Siddhant-K-code/agent-trace@v0.160.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-ci-checks: "true"
@@ -899,7 +1112,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: coverage
-      - uses: Siddhant-K-code/agent-trace@v0.150.0
+      - uses: Siddhant-K-code/agent-trace@v0.160.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-coverage: coverage.json
@@ -1011,9 +1224,11 @@ are compared with the repository paths. The patch text can be the whole
 arguments, or a `command`, `input`, `patch` or `patchText` argument, as a
 string or a list of strings. An `apply_patch` or `patch` call whose result
 says it failed or was declined wrote nothing, and does not count as a write
-after the last test run either. `.` and `..` are resolved first, and a path
-that leaves the working directory, such as `../README.md`, is made absolute
-against it.
+after the last test run either. A text editor call (`str_replace_editor` or
+`str_replace_based_edit_tool`, also after an `mcp__<server>__` prefix) whose
+`command` is `view` is a read, not a write. `.` and `..` are resolved first,
+and a path that leaves the working directory, such as `../README.md`, is made
+absolute against it.
 
 An absolute path counts only when it is inside a working tree of this
 repository, so a file with the same name in another repository never
@@ -1167,7 +1382,7 @@ threshold and fail on the `review-evidence` output, which is `linked` only
 when every reviewed session, checkpoint or note has a strong link:
 
 ```yaml
-      - uses: Siddhant-K-code/agent-trace@v0.150.0
+      - uses: Siddhant-K-code/agent-trace@v0.160.0
         id: agent-review
         with:
           review-strict-links: "true"
@@ -1233,7 +1448,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.150.0
+      - uses: Siddhant-K-code/agent-trace@v0.160.0
         with:
           # Empty on merge_group, where the Action reads the range from the event.
           review-commits: ${{ github.base_ref && format('origin/{0}..HEAD', github.base_ref) || '' }}
@@ -1325,8 +1540,8 @@ Two sources are read, set by `disclosure_sources`:
   when its author or trailers name an agent: an `Assisted-by`,
   `Generated-by` or `Made-with` trailer, an agent `Co-authored-by` line, a
   Copilot cloud agent or Google Jules author (Jules also as committer), an
-  author name ending in ` (aider)`, or a `Claude-Session`, `Agent-Logs-Url`
-  or `Entire-Checkpoint` trailer. Agent co-authors are known by their
+  author name ending in ` (aider)`, or a `Claude-Session`, `Amp-Thread-ID`,
+  `Agent-Logs-Url` or `Entire-Checkpoint` trailer. Agent co-authors are known by their
   [fixed address](evidence-health.md#claude-code-sessions-and-declared-assistance),
   never by name. A committer name ending in ` (aider)` alone does not declare:
   aider adds it when it commits a user's uncommitted changes. Without
@@ -1377,7 +1592,7 @@ evidence: the `assisted_by`, `generated_by`, `made_with`, `agent_coauthor` and
 `aider_name` signals, and the Copilot signal that rests only on a co-author
 line. A commit that carries its own evidence is both: a Copilot cloud agent
 author, a Google Jules author or committer, or a `Claude-Session`,
-`Agent-Logs-Url` or `Entire-Checkpoint` trailer is evidence, and a
+`Amp-Thread-ID`, `Agent-Logs-Url` or `Entire-Checkpoint` trailer is evidence, and a
 declaration for that commit. When only `pr_body` is a source, commit lines are
 not read as declarations, so those signals count as observed. If they are all
 that was observed, the finding says the commits declare agent assistance and
@@ -1457,7 +1672,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.150.0
+      - uses: Siddhant-K-code/agent-trace@v0.160.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           cognitive-debt: auto                   # off on pull_request; false, report, or check
@@ -1591,7 +1806,7 @@ on:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.150.0
+      - uses: Siddhant-K-code/agent-trace@v0.160.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-disclosure: check
@@ -1641,7 +1856,7 @@ permissions:
   pull-requests: write
 
 # ...
-      - uses: Siddhant-K-code/agent-trace@v0.150.0
+      - uses: Siddhant-K-code/agent-trace@v0.160.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           publish-pr-artifact: "true"
@@ -1779,7 +1994,7 @@ workflow:
     - if: $CI_COMMIT_BRANCH
 
 include:
-  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.150.0/templates/agent-review.yml'
+  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.160.0/templates/agent-review.yml'
 ```
 
 Azure Pipelines:
@@ -1871,7 +2086,7 @@ workflow:
     - if: $CI_COMMIT_BRANCH
 
 include:
-  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.150.0/templates/agent-review.yml'
+  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.160.0/templates/agent-review.yml'
     inputs:
       fail-on: missing,partial
 ```
@@ -1932,6 +2147,7 @@ artifact's lifetime, [save a copy during the run](#keeping-the-change-record).
 | `change` | forge, CI system, repository, pull or merge request ID and URL, source and target branch, head SHA, event and pipeline URL. Read from GitHub Actions, GitLab CI, Bitbucket Pipelines, Azure Pipelines or a Jenkins Gerrit Trigger job. The repository is named as its host names it: `owner/repo` on GitHub, the project path on GitLab, `workspace/repo` on Bitbucket, and on Azure Repos the path before `/_git/` in `BUILD_REPOSITORY_URI` (organization and project) and the repository name. A merge queue run names its pull request but no head SHA, because the queue tests a temporary merge commit. Its source branch is the pull request's head branch that review read to link sessions (see [merge queues](#merge-queues)). When review did not read it, because the API call failed or `--branch` was given, it is the queue's branch, and `limits` says so. A GitLab merge request from a fork is named in the target project, which owns its ID. The branches and head SHA come from the variables in [how sessions are linked](#how-sessions-are-linked), so they match what the review linked: an abbreviated Bitbucket head is expanded, and an Azure pull request build without `SYSTEM_PULLREQUEST_SOURCECOMMITID` names no head SHA rather than its merge commit. Outside CI, only the head SHA. |
 | `agent_involvement` | the linked branch, the evidence state and each linked session: how it was linked and whether that link is strong, where its evidence came from (`trace`, `review_note` or `entire_checkpoint`), the agent, start and end, `driven_by`, its [`tickets`](#tickets), and `source_trace_sha256`. A session from a review note gives the note's commit, match, event count and digests instead; one from Entire gives its checkpoint IDs. With [`--strict-links`](#strict-links), `strict_links` is `true` and `refused_sessions` lists each refused session and its link. |
 | `evidence` | `request`, `scope`, `testing`, `human_oversight` and `evidence_health`, each from one review finding with its status, confidence, source, facts and whether it fails the gate. With [`--ci-checks`](#check-test-claims-against-ci), `testing` holds the CI read on the head commit, and `limits` says CI was read. |
+| `dependencies` | the [dependency changes](#dependency-changes) of the change, moved here from the facts of `evidence.scope`. `null` when review did not know the change's commits. `name`, `new_version` and `purl` fit a CycloneDX component. Take the exact version from the lockfile when the manifest has a range. |
 | `approval` | `recorded: false` and the keys to join the forge's approval on. The forge holds the approval. With `--approvals`, the GitHub pull request's approvals as they were when the record was written: see [approvals](#approvals). |
 | `gate` | result, exit code, threshold and failing findings, plus the cognitive debt and disclosure results when those checks are on |
 | `maps_to` | the criteria the record is evidence toward. It is not an attestation that they are met. |
@@ -2044,7 +2260,7 @@ jobs:
       attestations: write
     steps:
       # ...
-      - uses: Siddhant-K-code/agent-trace@v0.150.0
+      - uses: Siddhant-K-code/agent-trace@v0.160.0
         with:
           review-attest: "true"
 ```
@@ -2186,10 +2402,10 @@ The `approval` block then holds:
 | `recorded`, `source` | `true` and `github`. `source` names the API the approvals were read from, not the forge. |
 | `author` | the pull request author's login |
 | `head_sha` | the head approvals are compared with: `change.head_sha`, the head the findings describe. A merge queue record has no `change.head_sha`, so it is the pull request's head as GitHub reports it. |
-| `approvals` | each reviewer whose deciding review approved: `reviewer`, `reviewer_type` (`User` or `Bot`), the `commit_id` it approved, `on_head` (that commit is `head_sha`), `is_author`, `authored_commits` (the reviewer authored or committed a commit of the pull request) and `matches_operator`. When a `Bot` opened the pull request, also `is_assignee` and `is_coauthor`; see [bot-opened pull requests](#bot-opened-pull-requests) |
+| `approvals` | each reviewer whose deciding review approved: `reviewer`, `reviewer_type` (`User` or `Bot`), the `commit_id` it approved, `on_head` (that commit is `head_sha`), `is_author`, `authored_commits` (the reviewer authored or committed a commit of the pull request), `matches_operator` and, when a session is linked, [`submitted_by_session`](#approvals-a-session-submitted). When a `Bot` opened the pull request, also `is_assignee` and `is_coauthor`; see [bot-opened pull requests](#bot-opened-pull-requests) |
 | `changes_requested` | each reviewer whose deciding review requested changes, with its `commit_id` and `on_head` |
 | `commit_authors` | the logins GitHub links to the authors and committers of the pull request's commits, without `web-flow`, the committer of changes made in GitHub's web UI. No email or name is written. |
-| `independent` | `none` when no approval is on the head; `no` when every approval of the head is from a bot, the author, a commit author, a session operator or, on a bot-opened pull request, an assignee or co-author; `unknown` when a bot opened the pull request, an approval of the head would otherwise qualify, and nothing names who asked for the change (see [bot-opened pull requests](#bot-opened-pull-requests)); `yes` when an approval of the head qualifies |
+| `independent` | `none` when no approval is on the head; `no` when every approval of the head is from a bot, the author, a commit author, a session operator, a session's tool call or, on a bot-opened pull request, an assignee or co-author; `unknown` when a bot opened the pull request, an approval of the head would otherwise qualify, and nothing names who asked for the change (see [bot-opened pull requests](#bot-opened-pull-requests)); `yes` when an approval of the head qualifies |
 | `truncated` | `true` when GitHub may list more reviews or commits than were read: the first 1,000 reviews are read, and GitHub lists at most 250 commits |
 | `join_on` | the same keys as without `--approvals` |
 
@@ -2271,6 +2487,38 @@ gives an HTTP error's status and reason or a network error's reason. Any other
 error is named only by its type, so the warning never holds the token.
 Approvals never change the printed review, its exit code, `gate` or the JUnit
 file.
+
+##### Approvals a session submitted
+
+An agent that approves a pull request with `gh` or an API token does so in the
+name of the token's owner, so GitHub shows a person's approval.
+`submitted_by_session` is `true` when a linked session's tool call submitted the
+approval. It is not independent, and `limits` says how many there are. Without
+a linked session, the field is left out.
+
+The calls are the `approve` ones in
+[`facts.forge_actions`](#approvals-and-merges-the-session-submitted) that did
+not fail. A call does not say whose token it used or which commit it approved,
+so it is matched by time to one of the pull request's approvals and dismissed
+reviews, which may have been approvals or change requests. Of those submitted
+between the call and its result, with 30 seconds on each side for clocks that
+differ, it is the one closest to the result. A call without a result only
+matches within 30 seconds of the call itself. A call that names another
+repository or number does not match, and one that names none can.
+
+When there was more than one to choose from, the marked approval may be
+another one, and the approval of a session can then count as independent.
+`limits` says for how many calls this is so.
+
+`false` is not proof that a person submitted the approval. It is `false` for a
+call that is [not detected](#approvals-and-merges-the-session-submitted), one in
+a session that is not linked, comes from a review note or is an Entire
+checkpoint without timestamps, one whose approval came more than 30 seconds
+after its result, as with a command in the background, and one with another
+review closer to its result. It can also be `true` for a person's approval: when
+it is closer to the result than the session's own, or when the result of the
+call is `unknown`, the call submitted nothing and the person approved in that
+time.
 
 ##### Bot-opened pull requests
 
@@ -2678,7 +2926,8 @@ Tools used: `Bash` 9, `Read` 4, `Edit` 4.
 - Shell file writes are found only through redirection and `tee`, and shell
   reads only through the viewers listed above and `<`. Other shell commands
   that write or read files (`sed -i`, `cp`, `mv`, `grep`, scripts) are not
-  seen, and a redirect in a command that failed still counts.
+  seen in the command. A file they changed is listed only when the
+  [working tree](#files-changed-with-no-recorded-write) was recorded, and a redirect in a command that failed still counts.
 - Cognitive debt measures review coverage, not code quality.
 - A review note's findings are reported by the author's machine. CI does not
   derive them, and the note is not signed.

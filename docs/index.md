@@ -66,7 +66,7 @@ A review can only use what the agent's session recorded.
   recorded-evidence verification for Claude Code and Codex.
 - [Evidence health](evidence-health.md): what a trace could not prove, and
   [external evidence](evidence-health.md#external-evidence) from Entire,
-  Copilot cloud agent commits, Claude Code session links, `Assisted-by`,
+  Copilot cloud agent commits, Claude Code session and Amp thread links, `Assisted-by`,
   `Generated-by` and `Made-with` trailers, agent co-authors, Google Jules and
   aider commits, and Claude Code OpenTelemetry.
 - [git-ai notes and Agent Trace records](git-ai-and-agent-trace.md): line
