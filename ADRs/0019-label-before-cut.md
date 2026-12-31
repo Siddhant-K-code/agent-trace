@@ -1,6 +1,6 @@
 # ADR-0019: Make the Label Before Cutting the Output
 
-**Status:** Proposed
+**Status:** Proposed (RFC, comments welcome)
 **Date:** 2026-12
 **Deciders:** Siddhant Khare
 
@@ -24,7 +24,7 @@ flowchart LR
     C --> F[Automatic upload, no label]
 ```
 
-## Decision
+## Proposed decision
 
 Make the label first, while the full output is still there. Then cut.
 
@@ -45,7 +45,13 @@ flowchart LR
 | `git push --force` | no label | `force_pushed` |
 | Tool `mcp__jane_doe__open` | `mcp__jane_doe__open` | `custom_tool` |
 
-Build it in four small pull requests, one per step.
+If accepted, build it in four small pull requests, one per step.
+
+## Alternatives
+
+- **Keep more output.** Longer output would still be cut, more private text
+  would sit on the laptop, and the other three gaps would stay.
+- **Send the full text.** It closes the gaps but gives up the privacy promise.
 
 ## Consequences
 
@@ -57,3 +63,10 @@ Build it in four small pull requests, one per step.
   Load that code only for commands that need it.
 - Uploads gain new fields, so the contract in
   [ADR-0018](0018-collector-wire-contract.md) needs an update.
+
+## Open questions
+
+1. Should unknown tool names be hidden by default, or only when a team asks?
+2. Which risky actions come first? Suggested: deletes, force pushes, database
+   changes, uploads and deploys.
+3. Is 0.3 seconds more on test commands acceptable?
