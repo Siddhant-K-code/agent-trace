@@ -464,6 +464,32 @@ batch. If that happens, raise the limit or send smaller `watch` batches with
 rules, with its own `--max-body-bytes`. `AGENT_STRACE_MAX_BODY_BYTES` sets only the
 collector's limit.
 
+### Redaction of stored data
+
+The collector redacts each event's `data` and four session metadata
+fields before it stores them, with the same patterns as local capture,
+whatever the client did before sending. In `data`, secrets become typed
+markers such as `[REDACTED:github-token]`, and a run of 40 or more
+lowercase hex characters, such as a commit ID, becomes
+`[REDACTED:hex-token]`. An event whose `data` then holds a marker is
+stored with `"redacted": true`. `POST /sessions`, on create and on update,
+redacts `agent_name`, `command`, `attribution` and `tickets` the same way
+and marks the session `redacted`. Other event and session fields, including
+ones the collector does not know, are stored as sent. For each event or
+session that it marks `redacted` and that was not marked already, the
+collector prints one of these lines to stderr, without the value:
+
+```
+agent-strace: redacted secrets from trace event
+agent-strace: redacted secrets from session metadata
+```
+
+[Secret redaction](security.md#secret-redaction) lists the patterns and
+their exceptions, and the
+[collector contract](collector-contract.md#optional-revision-evidence) says what
+this does to `push --revision` IDs. Start the collector with
+`AGENT_TRACE_NO_REDACT=1` to store data as clients send it.
+
 ---
 
 ## Multi-agent correlation

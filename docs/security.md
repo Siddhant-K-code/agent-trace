@@ -115,7 +115,7 @@ project, and a public commit ID names its repository, which is why
 A `matched` report also adds the GitHub repository ID, run ID, attempt,
 event and CI outcome.
 `--github-run` sends one `GET` to `https://api.github.com`, even with
-`--dry-run`. It sends `GITHUB_TOKEN`, or `GH_TOKEN` when that is unset,
+`--dry-run`. It sends `GITHUB_TOKEN`, or `GH_TOKEN` when that is unset or empty,
 and never reads the credentials `gh` stores. It follows a redirect only on
 that origin, so the token goes nowhere else. The run URL, repository name
 and token are not uploaded, printed or written to the ledger.
