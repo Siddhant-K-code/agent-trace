@@ -62,6 +62,11 @@ class RevisionEvidenceTests(unittest.TestCase):
                 read_github_run(URL)
             fetch.assert_called_once_with("GET", "https://api.github.com/repos/Acme/Widget/actions/runs/345",
                                           "abc", platform="github", max_bytes=1 << 20)
+            # An empty GITHUB_TOKEN counts as unset, as commands.md says.
+            fetch.reset_mock()
+            with patch.dict(os.environ, GITHUB_TOKEN="", GH_TOKEN="other"), self.assertRaises(ValueError):
+                read_github_run(URL)
+            self.assertEqual(fetch.call_args.args[2], "other")
             fetch.side_effect = pr_comment.PRCommentError("private diagnostic")
             with self.assertRaises(ValueError) as cm:
                 read_github_run(URL)

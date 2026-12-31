@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import os
 from unittest import mock
 
 try:
@@ -101,7 +102,12 @@ class TestPushRevision(PushCase):
         # docs/collector-contract.md says so. Its secret redaction reads a
         # 40-digit hex ID as a token, as it does on every earlier version.
         meta, _ = self.record()
-        _proxy, port, _storage = self.proxied(forward)
+        # The collector's store reads these when it is made, and a shell
+        # that exports one for the hooks must not change this result.
+        with mock.patch.dict(os.environ):
+            for name in ("AGENT_TRACE_NO_REDACT", "AGENT_STRACE_NO_REDACT"):
+                os.environ.pop(name, None)
+            _proxy, port, _storage = self.proxied(forward)
         with mock.patch.object(revision_evidence, "read_github_run", return_value=RUN):
             self.assertEqual(self.run_push(*CHECK)[0], 0)
         stored = [e for e in stored_events(port, meta.session_id) if "verification_revision" in e["data"]]
