@@ -4325,6 +4325,8 @@ def build_parser() -> argparse.ArgumentParser:
     scope = p_push.add_mutually_exclusive_group()
     scope.add_argument("--all", dest="all_stores", action="store_true",
                        help="push from reviewed stores, or apply on/off to automatic uploads on this machine")
+    scope.add_argument("--evidence-only", metavar="SESSION_ID",
+                       help="send one check summary with a fresh case code and no event rows or source identifiers")
     scope.add_argument("--discover", metavar="DIR", action="append",
                        help="review saved projects under DIR without uploading (repeat for more roots)")
     p_push.add_argument(

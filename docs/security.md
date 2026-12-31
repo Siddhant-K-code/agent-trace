@@ -178,6 +178,23 @@ Enrichment never stores content less redacted than the session already holds. A 
 
 ---
 
+## Standalone reports
+
+`push --evidence-only SESSION_ID` sends a random case code and fixed
+counts and flags. The request body excludes source identifiers, timestamps,
+commands, prompts, outputs, file paths, Git IDs and workflow IDs. The
+collector still sees the authenticated connection. A distinctive combination
+of counters may identify a case to someone with other records. Treat the
+summary and case code as sensitive. The receiver validates structure and
+consistency. It cannot independently check the original or confer approval.
+
+The built-in collector applies its normal authentication policy. Protect
+it with `--auth-key`. It publishes a private `.ev1_<32 lowercase hex>.json`
+file under the active store using an atomic hard link. Use a filesystem
+that supports hard links. These files are separate from trace listings,
+exports, session retention and deletion. Include them explicitly in the
+collector operator's access, backup and deletion procedures.
+
 ## PII masking
 
 Masks personally identifiable information. Separate from secret redaction. There is no CLI flag for it, and `record` and `record-http` do not mask PII by default.

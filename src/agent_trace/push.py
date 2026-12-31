@@ -1,6 +1,9 @@
 """``agent-strace push``: upload this machine's sessions to its collector.
 
-``push`` sends the sessions of the trace store to the collector that
+``push --evidence-only SESSION_ID`` has a separate path. It posts just
+one local check summary to /evidence and never updates the event ledger.
+
+Ordinary ``push`` sends the sessions of the trace store to the collector that
 ``agent-strace login`` saved a key for in ``~/.agent-strace/push.json``, over
 the collector contract (docs/collector-contract.md):
 
@@ -898,26 +901,11 @@ def _verified_lines(records: list[tuple[int, dict]], meta: SessionMeta, tenant_i
     ]
 
 
-def plan_session(store: TraceStore, meta: SessionMeta, project: str, *,
-                 verification: bool = False, revision: bool = False,
-                 github_run: GitHubRun | None = None) -> SessionPlan:
-    """Read one session and prepare what the metadata tier sends of it.
-
-    Only full lines count: the bytes after the last LF can be a line a hook
-    is still writing. The file is read one line at a time, up to its size
-    when it was opened. Only --verification retains the original events
-    during planning, bounded to one session of at most 64 MiB / 50k events.
-    A blank line keeps its number, so ``seq`` stays the line number. Raises
-    _Unreadable when a line is not an event this version can read, names
-    another session, or has no usable timestamp or ``event_id``, or when the
-    session's tenant_id is one a receiver may refuse: the collector contract
-    says a client does not send those, and the counts could never match.
-    """
+def _read_prefix(store: TraceStore, session_id: str, tenant_id: str, omitted: Counter, *,
+                 verification: bool, require_complete_lines: bool = False):
+    """Use the same bounded read and chain check for both upload formats."""
     from .audit import ChainVerifier
 
-    session_id = meta.session_id
-    omitted: Counter = Counter()
-    body, tenant_id = _session_body(store, meta, omitted)
     lines: list[Line] = []
     originals: list[tuple[int, dict]] = []
     chain = ChainVerifier()
@@ -933,6 +921,8 @@ def plan_session(store: TraceStore, meta: SessionMeta, project: str, *,
             while size < end:
                 chunk = handle.readline(end - size)
                 if not chunk.endswith(b"\n"):
+                    if require_complete_lines:
+                        raise _Unreadable("incomplete last event")
                     break
                 size += len(chunk)
                 number += 1
@@ -953,7 +943,28 @@ def plan_session(store: TraceStore, meta: SessionMeta, project: str, *,
                     lines.append(Line(number, _project_line(record, number, session_id, tenant_id, omitted)))
     except (OSError, ValueError) as exc:
         raise _Unreadable(f"events.ndjson cannot be read: {inert(exc)}") from None
-    chain = chain.result()
+    return lines, originals, size, chain.result()
+
+
+def plan_session(store: TraceStore, meta: SessionMeta, project: str, *,
+                 verification: bool = False, revision: bool = False,
+                 github_run: GitHubRun | None = None) -> SessionPlan:
+    """Read one session and prepare what the metadata tier sends of it.
+
+    Only full lines count: the bytes after the last LF can be a line a hook
+    is still writing. The file is read one line at a time, up to its size
+    when it was opened. Only --verification retains the original events
+    during planning, bounded to one session of at most 64 MiB / 50k events.
+    A blank line keeps its number, so ``seq`` stays the line number. Raises
+    _Unreadable when a line is not an event this version can read, names
+    another session, or has no usable timestamp or ``event_id``, or when the
+    session's tenant_id is one a receiver may refuse: the collector contract
+    says a client does not send those, and the counts could never match.
+    """
+    session_id = meta.session_id
+    omitted: Counter = Counter()
+    body, tenant_id = _session_body(store, meta, omitted)
+    lines, originals, size, chain = _read_prefix(store, session_id, tenant_id, omitted, verification=verification)
     if verification:
         lines = _verified_lines(originals, meta, tenant_id, omitted, chain_ok=chain.ok,
                                 revision=revision, github_run=github_run)
@@ -2380,6 +2391,74 @@ def push_store(store: TraceStore, settings: Settings, out, err, done: list[str],
         return 0 if failed + not_sent == 0 else 1
 
 
+def evidence_body(store: TraceStore, meta: SessionMeta) -> dict:
+    """Build a report directly from a frozen prefix. Skip the session metadata projection."""
+    from .evidence_only import envelope, project
+    from .evidence_contract import valid_envelope
+    from .store import validate_optional_tenant_id
+
+    session_id = meta.session_id
+    try:
+        tenant = validate_optional_tenant_id(meta.tenant_id)
+        _, records, _, chain = _read_prefix(store, session_id, "", Counter(), verification=True,
+                                            require_complete_lines=True)
+        events = [
+            TraceEvent.from_record({
+                **record, "session_id": session_id,
+                "data": record["data"] if isinstance(record.get("data"), dict) else {},
+            })
+            for _, record in records
+        ]
+        if any(validate_optional_tenant_id(event.tenant_id) not in ("", tenant) for event in events):
+            raise _Unreadable("inconsistent tenant")
+        body = envelope(project(events, [seq for seq, _ in records], chain_ok=chain.ok))
+        if valid_envelope(body) and body["session_id"] != session_id:
+            return body
+    except (_Unreadable, OSError, ValueError, TypeError, KeyError, RecursionError, OverflowError):
+        # Neither the parser's input nor the path belongs in the diagnostic.
+        pass
+    raise PushError("cannot summarize this recording, check the local event file and size limits")
+
+
+def _send_evidence(store, sid, settings, out, err, *, dry_run, show, clock, opener):
+    from .login import project_fallback, session_project
+
+    try:
+        meta = store.load_meta(sid)
+        root = session_project(meta, project_fallback(store))
+    except (OSError, ValueError, TypeError, RecursionError):
+        raise PushError("cannot read the requested local session") from None
+    if settings.auto_push:
+        message = "automatic metadata uploads are enabled separately, stop them with agent-strace push off --all"
+        if not dry_run:
+            raise PushError(message)
+        out.write(f"An upload would stop because {message}.\n")
+    if not dry_run:
+        if not settings.key or not settings.endpoint:
+            raise PushError("sign in to a compatible collector before uploading")
+        if _choice(settings.projects, root) is not True or not project_allows_upload(Path(root), settings.endpoint):
+            raise PushError("the recorded project is not enabled for this collector")
+    body = evidence_body(store, meta)
+    raw = json.dumps(body, allow_nan=False)
+    if dry_run:
+        out.write("Dry run: one evidence summary, zero events. A real upload generates a new case code.\n")
+        if show:
+            out.write(raw + "\n")
+        return 0
+    client = Client(settings.endpoint, settings.key, opener, clock)
+    uploader = Uploader(client, clock or Clock(), err)
+    case = body["session_id"]
+    try:
+        answer = uploader.call("POST", "/evidence", body=raw.encode(), content_type="application/json")
+    except _Network:
+        raise PushError(f"collector did not confirm evidence case {case}") from None
+    if (answer.status != 200 or not isinstance(answer.document, dict)
+            or answer.document.get("session_id") != case or answer.document.get("status") != "ok"):
+        raise PushError(f"evidence case {case} was not confirmed, check receiver support for POST /evidence")
+    out.write(f"Evidence case {case} uploaded. Zero trace events sent by this command.\n")
+    return 0
+
+
 def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=None) -> int:
     """Run ``agent-strace push``. Tests pass their own *clock* and *opener*."""
     out, err = _Redacting(sys.stdout), _Redacting(sys.stderr)
@@ -2390,6 +2469,10 @@ def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=Non
     revision = bool(getattr(args, "revision", False)) or run_url is not None
     done: list[str] = []
     try:
+        evidence_id = getattr(args, "evidence_only", None)
+        if evidence_id is not None and (verification or revision or getattr(args, "push_action", None)
+                                        or getattr(args, "all_stores", False) or getattr(args, "discover", None)):
+            raise PushError("--evidence-only takes one session and cannot be combined with other modes", EXIT_USAGE)
         if revision and not verification:
             raise PushError("--revision and --github-run require --verification", EXIT_USAGE)
         if run_url is not None:
@@ -2432,6 +2515,9 @@ def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=Non
                 raise PushError(f"could not read the trace store {inert(trace_dir)}: {inert(exc)}") from None
             if not dry_run and not project_allows_upload(Path.cwd(), ""):
                 raise PushError("uploads are disabled by project configuration")
+            if evidence_id is not None:
+                return _send_evidence(store, evidence_id, settings, out, err, dry_run=dry_run, show=show,
+                                      clock=clock, opener=opener)
             stores = [(store, None)]
 
         github_run = None
@@ -2451,6 +2537,9 @@ def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=Non
         return 0
     except KeyboardInterrupt:
         out.write("\n")
+        if getattr(args, "evidence_only", None) is not None:
+            err.write("Stopped. Check the collector before submitting again. A new run uses a new case code.\n")
+            return EXIT_INTERRUPTED
         err.write("Stopped. Sessions confirmed before the stop are in the upload ledger.\n")
         return EXIT_INTERRUPTED
     except PushError as exc:
