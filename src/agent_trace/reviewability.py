@@ -189,6 +189,7 @@ from .tickets import (
     merge_tickets,
     recorded_tickets,
 )
+from .working_tree import session_working_tree
 
 SCHEMA_VERSION = 1
 
@@ -2835,6 +2836,31 @@ def _with_pr_files(
     return replace(finding, facts=facts)
 
 
+def _with_unrecorded(
+    finding: Finding, sessions: Sequence[_Session], store: TraceStore, changed_files: Sequence[str] | None,
+) -> Finding:
+    """List the files git says a session changed that no linked session has a write for.
+
+    A shell redirect target is left out: Scope already counts it as written.
+    With the PR's *changed_files*, only those are listed, so a comment on the
+    PR does not name a file that is not in it. They leave out deleted files,
+    so a deleted one is always listed: git tracked it, so it is no scratch file.
+    """
+    listed = None if changed_files is None else set(changed_files)
+    unrecorded = []
+    for session in sessions:
+        others = [other.events for other in sessions if other is not session]
+        report = session_working_tree(store, session.session_id, session.events, others)
+        unrecorded.extend(
+            {"path": _display_path(change.path), "session_id": session.session_id}
+            for change in (report.unrecorded if report else ())
+            if not change.shell_target and (listed is None or change.path in listed or change.deleted)
+        )
+    if not unrecorded:
+        return finding
+    return replace(finding, facts={**finding.facts, "unrecorded_change": unrecorded})
+
+
 def _capped(findings: Sequence[Finding]) -> tuple[Finding, ...]:
     """Lower every confidence to low, for a weak link, with the cross-check's."""
     capped = []
@@ -2863,7 +2889,8 @@ def build_report(
     """Grade the linked sessions. *ci* is the head commit's CI from --ci-checks."""
     matrix = matrix or load_capture_matrix()
     sessions = _load_sessions(store, linked, matrix)
-    scope = _with_external_scope(assess_scope(sessions), sessions, external)
+    scope = _with_unrecorded(assess_scope(sessions), sessions, store, changed_files)
+    scope = _with_external_scope(scope, sessions, external)
     findings = (
         _with_tickets(
             assess_rationale(sessions), [session.meta.tickets for session in sessions], external,
@@ -2944,6 +2971,14 @@ _OWN_SCRIPTS = "Written, then run in the session"
 def _own_scripts(finding: Finding) -> list[str]:
     runs = finding.facts.get("executed_own_script") or []
     return list(dict.fromkeys(str(run["path"]) for run in runs))
+
+
+_UNRECORDED = "Changed during the session with no recorded write"
+
+
+def _unrecorded_paths(finding: Finding) -> list[str]:
+    changes = finding.facts.get("unrecorded_change") or []
+    return list(dict.fromkeys(str(change["path"]) for change in changes))
 
 
 _INSTALLED = "Packages the session installed"
@@ -3263,6 +3298,11 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
             shown = paths[:_PATH_PREVIEW]
             more = f" (+{len(paths) - len(shown)} more)" if len(paths) > len(shown) else ""
             w(f"  {_OWN_SCRIPTS}: {', '.join(inert(path) for path in shown)}{more}\n")
+        paths = _unrecorded_paths(finding)
+        if paths:
+            shown = paths[:_PATH_PREVIEW]
+            more = f" (+{len(paths) - len(shown)} more)" if len(paths) > len(shown) else ""
+            w(f"  {_UNRECORDED}: {', '.join(inert(path) for path in shown)}{more}\n")
         packages = _installed(finding, inert)
         if packages:
             shown = packages[:_PATH_PREVIEW]
@@ -3465,6 +3505,11 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
             shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
             more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
             detail += f" {_OWN_SCRIPTS}: {shown}{more}"
+        paths = _unrecorded_paths(finding)
+        if paths:
+            shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
+            more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
+            detail += f" {_UNRECORDED}: {shown}{more}"
         packages = _installed(finding, lambda text: f"`{_code_cell(text)}`")
         if packages:
             shown = ", ".join(packages[:_PATH_PREVIEW])

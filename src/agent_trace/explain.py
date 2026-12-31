@@ -25,6 +25,7 @@ from .review_hint import maybe_print_review_hint
 from .stated_purpose import display_text, is_intent_marker, session_goal, stated_purpose
 from .store import TraceStore
 from .subagent import describe_subagent, in_session_subagents
+from .working_tree import UnrecordedChange, session_working_tree
 
 
 # ---------------------------------------------------------------------------
@@ -66,6 +67,8 @@ class ExplainResult:
     wasted_seconds: float       # time spent in failed phases
     # The session goal the agent stated, as it may be shown, or "".
     goal: str = ""
+    # Files that git says changed during the session and no file event names.
+    unrecorded: tuple[UnrecordedChange, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -290,6 +293,10 @@ def format_explain(result: ExplainResult, out: TextIO = sys.stdout) -> None:
     files_read_total = sum(len(p.files_read) for p in result.phases)
     files_written_total = sum(len(p.files_written) for p in result.phases)
     w(f"Files touched: {files_read_total} read, {files_written_total} written\n")
+    if result.unrecorded:
+        shown = ", ".join(inert(change.path) + change.describe() for change in result.unrecorded[:5])
+        more = f" (+{len(result.unrecorded) - 5} more)" if len(result.unrecorded) > 5 else ""
+        w(f"Changed with no file event ({len(result.unrecorded)}): {shown}{more}\n")
 
     if result.total_retries > 0:
         pct = (result.wasted_seconds / result.total_duration * 100) if result.total_duration else 0
@@ -318,6 +325,7 @@ def explain_session(
 
     total_retries = sum(p.retry_count for p in phases)
     wasted_seconds = sum(p.duration for p in phases if p.failed)
+    working_tree = session_working_tree(store, meta.session_id, events)
 
     return ExplainResult(
         session_id=meta.session_id,
@@ -327,6 +335,7 @@ def explain_session(
         total_retries=total_retries,
         wasted_seconds=wasted_seconds,
         goal=session_goal(events),
+        unrecorded=working_tree.unrecorded if working_tree else (),
     )
 
 

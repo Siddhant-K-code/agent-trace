@@ -57,7 +57,7 @@ from .capture_settings import (
     ToolOutputLimits,
     load_tool_output_limits,
 )
-from .event_data import CODE_STATE_KEY, app_generated_prompt
+from .event_data import CODE_STATE_KEY, WORKING_TREE_KEY, app_generated_prompt
 from .failures import is_failed_response
 from .fileutil import split_lf_lines
 from .global_scope import (
@@ -862,6 +862,48 @@ def _clear_run_start(session_id: str) -> None:
         pass
 
 
+_WORKING_TREE_OFF = {"0", "false", "no", "off", "disabled"}
+
+
+def _working_tree_path(session_id: str) -> Path:
+    """Return where the state of the working tree at *session_id*'s start is kept until its end."""
+    return _get_state_dir() / f".working-tree.{session_id.encode('utf-8').hex()}.json"
+
+
+def _add_working_tree(event_data: dict, store: TraceStore, session_id: str, input_data: dict, *, end: bool) -> None:
+    """Add the state of the working tree to a session's start or end. See working_tree.py.
+
+    A compact start is in the middle of a run, so the run keeps its first
+    state. So does a resume after a run that never ended: an end removes the
+    state file.
+    """
+    if not _keeps_code_state() or os.environ.get("AGENT_STRACE_WORKING_TREE", "").strip().lower() in _WORKING_TREE_OFF:
+        return
+    try:
+        from .working_tree import record_end, record_start
+
+        path = _working_tree_path(session_id)
+        kept = path.exists()
+        if end and not kept:
+            return  # nothing to compare the end with
+        keep = not end and kept and input_data.get("source") in ("compact", "resume")
+        cwd = _payload_cwd(input_data)
+        if cwd is None and input_data.get("cwd") and not end:
+            return  # the session's directory is gone, and this process can be in another repository
+        state = (record_end if end else record_start)(cwd, store.storage_root, None if keep else path)
+        if state is not None:
+            event_data[WORKING_TREE_KEY] = state
+    except Exception as exc:  # the start or end of the session matters more
+        sys.stderr.write(f"agent-strace: working tree not recorded: {exc}\n")
+
+
+def _clear_working_tree(session_id: str) -> None:
+    try:
+        _working_tree_path(session_id).unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass
+
+
 def _resolve_session_id(input_data: dict, provider: str = "claude") -> str | None:
     """Return the agent-trace session ID for this hook invocation.
 
@@ -1272,6 +1314,7 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
             event_data[key] = input_data.get(key)
     event_data[REDACTION_MODE_KEY] = _redaction_mode(store)
     event_data.update(setup)
+    _add_working_tree(event_data, store, meta.session_id, input_data, end=False)
     if redact:
         event_data = redact_data(event_data)
 
@@ -1302,8 +1345,13 @@ def handle_session_end(input_data: dict, provider: str = "claude") -> None:
     run_duration_ms: float | None = None
     run_started = _read_run_start(session_id)
     meta = _load_meta_or_none(store, session_id)
+    working_tree: dict = {}
     if meta:
         ended_at = time.time()
+        if meta.ended_at is None:
+            # Before the claim: when the agent stops this hook during the
+            # capture, the session is still open and a retry can end it.
+            _add_working_tree(working_tree, store, session_id, input_data, end=True)
 
         # Claim the end under the store lock. A session that already ended,
         # and was not resumed since, keeps its first end: a retried or second
@@ -1351,6 +1399,7 @@ def handle_session_end(input_data: dict, provider: str = "claude") -> None:
 
             if locations := codex_patch_lines(store, session_id, input_data):
                 event_data["codex_patch_lines"] = locations
+        event_data.update(working_tree)
 
         _write_event(
             store,
@@ -1374,6 +1423,7 @@ def handle_session_end(input_data: dict, provider: str = "claude") -> None:
     _clear_active_session(provider=provider)
     _clear_pending_calls(store, session_id, provider=provider)
     _clear_run_start(session_id)
+    _clear_working_tree(session_id)
 
 
 def _codex_review_only(provider: str, input_data: dict) -> bool:
