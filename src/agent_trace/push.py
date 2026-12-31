@@ -2500,7 +2500,13 @@ def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=Non
             raise PushError("use --show with --all --dry-run after discovery", EXIT_USAGE)
         if show and not dry_run:
             raise PushError("--show needs --dry-run", EXIT_USAGE)
-        settings = load_settings(args, Path.cwd())
+        try:
+            settings = load_settings(args, Path.cwd())
+        except PushError as exc:
+            if explain:
+                # Ordinary diagnostics can include a local path or a value from push.json.
+                raise PushError("cannot read push settings, check the local configuration", exc.code) from None
+            raise
         out.secrets = err.secrets = settings.secrets
         if settings.problem and not dry_run:
             raise PushError(settings.problem)
@@ -2520,6 +2526,8 @@ def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=Non
             try:
                 store = TraceStore(trace_dir, read_only=True)
             except (OSError, ValueError) as exc:
+                if explain:
+                    raise PushError("cannot read the local trace store, check the workspace and trace directory") from None
                 raise PushError(f"could not read the trace store {inert(trace_dir)}: {inert(exc)}") from None
             if not dry_run and not project_allows_upload(Path.cwd(), ""):
                 raise PushError("uploads are disabled by project configuration")
@@ -2546,7 +2554,10 @@ def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=Non
     except KeyboardInterrupt:
         out.write("\n")
         if getattr(args, "evidence_only", None) is not None:
-            err.write("Stopped. Check the collector before submitting again. A new run uses a new case code.\n")
+            if dry_run:
+                err.write("Stopped the local preview. No report sent.\n")
+            else:
+                err.write("Stopped. Check the collector before submitting again. A new run uses a new case code.\n")
             return EXIT_INTERRUPTED
         err.write("Stopped. Sessions confirmed before the stop are in the upload ledger.\n")
         return EXIT_INTERRUPTED

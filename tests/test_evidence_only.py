@@ -77,6 +77,23 @@ class TestSummary(unittest.TestCase):
                 project(events, [3, 5], chain_ok=False, review=untrusted)
                 self.assertNotIn(reason, untrusted)
 
+    def test_explain_preserves_hook_error_and_retry_rules(self):
+        for command, matched in (("pytest private.py", True), ("ruff check . ; pytest private.py", False)):
+            with self.subTest(command=command):
+                events = (pair(command=command, result="Exit code 1\n1 failed in 0.1s", failure=True)
+                          + pair(1, command=command, result="1 passed in 0.1s", exit_code=0))
+                lines = {}
+                report = project(events, [1, 2, 3, 4], chain_ok=True, review=lines)
+                self.assertEqual(report, summarize(events))
+                self.assertEqual(report["matched_retries"], int(matched))
+                self.assertEqual(lines["Recorded error"], [2])
+                self.assertNotIn("Missing or ambiguous reply", lines)
+                if matched:
+                    self.assertNotIn("Outstanding failure", lines)
+                    self.assertNotIn("Incomplete check", lines)
+                else:
+                    self.assertEqual(lines["Incomplete check"], [2, 4])
+
     def test_fixture_and_no_transitive_credit(self):
         events = cases() + [edit(), ending()]
         fixture = Path(__file__).parent / "fixtures" / "evidence-only.json"
@@ -229,6 +246,24 @@ class TestEvidenceOnlyPush(PushCase):
             self.assertEqual(stop.exception.code, 0)
             self.assertFalse(telemetry.mock_calls)
 
+    def test_explain_does_not_print_config_values_or_paths_on_refusal(self):
+        self.record()
+        self.save_login("http://127.0.0.1:9")
+        self.push_json.write_text('{"version":"private-version"}')
+        with no_network():
+            code, out, err = self.run_push(*FLAG, "--dry-run", "--explain")
+            self.assertNotEqual(code, 0)
+            self.assertNotIn(str(self.home), out + err)
+            self.assertNotIn("private-version", out + err)
+            self.assertIn("push settings", err)
+            self.save_login("http://127.0.0.1:9")
+            with mock.patch.dict(os.environ, AGENT_STRACE_WORKSPACE="../private-workspace"):
+                code, out, err = self.run_push(*FLAG, "--dry-run", "--explain")
+            self.assertNotEqual(code, 0)
+            self.assertNotIn(str(self.traces), out + err)
+            self.assertNotIn("private-workspace", out + err)
+            self.assertIn("trace store", err)
+
     def test_explain_uses_physical_lines_and_keeps_the_same_json_preview(self):
         self.make_session(SID)
         events = pair(exit_code=1) + pair(1, exit_code=1) + pair(2, exit_code=0) + [edit(), ending()]
@@ -261,7 +296,7 @@ class TestEvidenceOnlyPush(PushCase):
             code, out, review = self.run_push(*FLAG, "--dry-run", "--explain")
         self.assertEqual(code, 0)
         self.assertNotIn("ev1_", out + review)
-        # Both the unclassified exit status and the hooked error lack a known outcome.
+        # The ordinary result and the hooked error both lack an exit status.
         for reason in ("Unknown outcome (lines 2, 8)", "Missing or ambiguous reply (line 3)",
                        "Unpaired result (line 4)", "Incomplete check (line 6)", "Recorded error (line 8)",
                        "No session end"):
@@ -320,7 +355,14 @@ class TestEvidenceOnlyPush(PushCase):
     def test_interrupt_has_no_ordinary_ledger_claim(self):
         self.record()
         with mock.patch.object(push, "evidence_body", side_effect=KeyboardInterrupt):
-            code, out, err = self.run_push(*FLAG, "--dry-run")
+            for flags in (["--dry-run"], ["--dry-run", "--explain"]):
+                code, out, err = self.run_push(*FLAG, *flags)
+                self.assertEqual(code, push.EXIT_INTERRUPTED)
+                self.assertNotIn("ledger", out + err)
+                self.assertNotIn("collector", err)
+                self.assertIn("local preview", err)
+            self.save_login("http://127.0.0.1:9")
+            code, out, err = self.run_push(*FLAG)
             self.assertEqual(code, push.EXIT_INTERRUPTED)
             self.assertNotIn("ledger", out + err)
             self.assertIn("case code", err)
