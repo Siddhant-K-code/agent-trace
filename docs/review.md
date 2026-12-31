@@ -784,6 +784,23 @@ passes. Prose files (`.md`, `.mdx`, `.rst`, `.txt`) are skipped, and
 `.skip(` and `.only(` count only in test files. The patterns live in one
 table in `suppression_changes.py`, so new markers are one entry.
 
+### Test integrity
+
+A run can pass without the code working. Validation reads the confirmed edits
+in the session and lists what they add in `facts.test_integrity`, each with a
+rule label, category, file, event ID and session ID, never the code.
+
+| Category | What is flagged | Effect |
+|---|---|---|
+| `test_detection` | `PYTEST_CURRENT_TEST`, `"pytest" in sys.modules`, `NODE_ENV === "test"`, `JEST_WORKER_ID`, `VITEST` or `testing.Testing()` outside test files and test config | Listed only |
+| `report_rewriting` | New or edited `pytest_runtest_makereport`, `pytest_report_teststatus` or `pytest_collection_modifyitems` hooks, a local Jest or Vitest reporter, `testResultsProcessor`, `--passWithNoTests`, `-p no:` | `partial` |
+| `early_exit` | Exit 0 at module scope in a test file, `conftest.py` or setup file | `partial` |
+| `always_equal` | `__eq__` or `equals` that only returns true | `partial` |
+| `patched_check` | Assignment to an assertion helper or `TestCase` method in a test, `conftest.py` or setup file | `partial` |
+
+These are line patterns, not a parser. Files written by shell commands are not
+read, and an edit whose surrounding block is not recorded can be missed.
+
 ### Numeric and time-zone changes
 
 Scope reports warning-only hints for rounding, number-type switches, scaling
