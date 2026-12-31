@@ -171,6 +171,10 @@ from .assertion_changes import assertion_notice
 from . import test_transitions
 from .runner_summary import NoPass, output_text, retry_notice, summary_evidence
 from .suppression_changes import suppression_evidence
+from .network_activity import (
+    analyse_sessions as _analyse_network,
+    normalize_allow_host as _normalize_allow_host,
+)
 from .numeric_changes import confirmed_diffs, numeric_changes
 from .session_outcome import retry_evidence, tool_result_status as _result_status
 from .validation_commands import (
@@ -181,6 +185,7 @@ from .validation_commands import (
 )
 from .stated_purpose import describes_test, is_intent_marker, session_goal
 from .store import TraceStore, validate_stored_id
+from .style import pad, style_for
 from .tickets import (
     MAX_CHANGE_TICKETS,
     MAX_SUBJECT_CHARS,
@@ -299,6 +304,7 @@ class Threshold:
     findings: tuple[str, ...] = FINDINGS
     source: str = "default"
     numeric_paths: tuple[str, ...] = field(default=(), repr=False, compare=False)
+    network_allow: tuple[str, ...] = field(default=(), repr=False, compare=False)
 
     def fails(self, finding: Finding) -> bool:
         return (
@@ -744,11 +750,17 @@ def _parse_review_yaml(text: str, path: Path) -> dict[str, Any]:
     return _parse_review_yaml_block(block, path)
 
 
+_NESTED_REVIEW_KEYS: Mapping[str, frozenset[str]] = {
+    "numeric": frozenset({"paths"}),
+    "network": frozenset({"allow"}),
+}
+
+
 def _parse_review_yaml_block(
-    block: list[tuple[int, str]], path: Path, *, nested: bool = False,
+    block: list[tuple[int, str]], path: Path, *, section: str = "",
 ) -> dict[str, Any]:
     result: dict[str, Any] = {}
-    numeric_lines: list[tuple[int, str]] = []
+    nested_lines: dict[str, list[tuple[int, str]]] = {}
     key_indent: int | None = None
     open_key: str | None = None
     for number, line in block:
@@ -762,14 +774,14 @@ def _parse_review_yaml_block(
             if not match:
                 raise ReviewConfigError(f"{where}: expected 'key: value' in the review block")
             key, raw = match.group(1), match.group(2)
-            if nested and key != "paths":
-                raise ReviewConfigError(f"{where}: unknown review.numeric setting {key!r}")
+            if section and key not in _NESTED_REVIEW_KEYS[section]:
+                raise ReviewConfigError(f"{where}: unknown review.{section} setting {key!r}")
             if key in result:
                 raise ReviewConfigError(f"{where}: duplicate review setting {key!r}")
             result[key] = _yaml_scalar(raw, where)
             open_key = key if not raw.strip() else None
-        elif indent > key_indent and open_key == "numeric":
-            numeric_lines.append((number, line))
+        elif indent > key_indent and not section and open_key in _NESTED_REVIEW_KEYS:
+            nested_lines.setdefault(open_key, []).append((number, line))
         elif indent > key_indent and open_key and body.startswith("- "):
             item = _yaml_scalar(body[2:], where)
             if not isinstance(item, str):
@@ -778,8 +790,8 @@ def _parse_review_yaml_block(
             result[open_key] = (current or []) + [item]
         else:
             raise ReviewConfigError(f"{where}: unsupported structure in the review block")
-    if numeric_lines:
-        result["numeric"] = _parse_review_yaml_block(numeric_lines, path, nested=True)
+    for key, lines in nested_lines.items():
+        result[key] = _parse_review_yaml_block(lines, path, section=key)
     return result
 
 
@@ -819,13 +831,36 @@ def _review_values(config_path: str | None) -> tuple[dict[str, Any], str]:
             raise ReviewConfigError(f"could not read {path}: {exc}") from exc
         if values:
             source = str(path)
-    unknown = set(values) - {"fail_on", "min_confidence", "findings", "numeric", *DISCLOSURE_KEYS}
+    unknown = set(values) - {
+        "fail_on", "min_confidence", "findings", "numeric", "network", *DISCLOSURE_KEYS,
+    }
     if unknown:
         raise ReviewConfigError(
             f"unknown review setting {sorted(unknown)[0]!r}; use fail_on, min_confidence, "
-            "findings, numeric, disclosure, disclosure_patterns, or disclosure_sources"
+            "findings, numeric, network, disclosure, disclosure_patterns, or disclosure_sources"
         )
     return values, source
+
+
+def _parse_network_allow(value: Any) -> tuple[str, ...]:
+    if not isinstance(value, dict) or set(value) - {"allow"}:
+        raise ReviewConfigError("review.network must be a mapping containing only allow")
+    allow = value.get("allow", [])
+    if not isinstance(allow, list):
+        raise ReviewConfigError("review.network.allow must be a list of host or wildcard strings")
+    normalised: list[str] = []
+    seen: set[str] = set()
+    for item in allow:
+        if not isinstance(item, str):
+            raise ReviewConfigError("review.network.allow must be a list of host or wildcard strings")
+        try:
+            host = _normalize_allow_host(item)
+        except ValueError as exc:
+            raise ReviewConfigError(f"invalid review.network.allow entry {item!r}: {exc}") from exc
+        if host not in seen:
+            seen.add(host)
+            normalised.append(host)
+    return tuple(normalised)
 
 
 def load_threshold(
@@ -858,9 +893,11 @@ def load_threshold(
     paths = numeric.get("paths", [])
     if not isinstance(paths, list) or any(not isinstance(path, str) or not path.strip() for path in paths):
         raise ReviewConfigError("review.numeric.paths must be a list of nonempty glob strings")
+    network_allow = _parse_network_allow(values.get("network", {}))
 
     return Threshold(
         numeric_paths=tuple(paths),
+        network_allow=network_allow,
         fail_on=_parse_fail_on(values["fail_on"]) if "fail_on" in values else threshold.fail_on,
         min_confidence=(
             _parse_confidence(values["min_confidence"])
@@ -1393,6 +1430,48 @@ def _with_numeric(
         finding, facts={**finding.facts, "numeric": facts, "numeric_count": len(seen)},
         numeric_sources=tuple(sources),
     )
+
+
+def _with_network(
+    finding: Finding,
+    sessions: Sequence[_Session],
+    allow_hosts: Sequence[str] = (),
+    *,
+    checkout: _Checkout | None = None,
+) -> Finding:
+    """Attach session network activity as ``facts["network"]`` (warning only).
+
+    Never modifies status, confidence, or detail.
+    """
+    if not sessions:
+        return finding
+    if checkout is not None:
+        network = _analyse_network(
+            sessions,
+            allow=allow_hosts,
+            checkout_root=checkout.root,
+            git_remotes=dict(checkout.remote_urls),
+        )
+    else:
+        loaded: list[_Checkout] = []
+
+        def _load() -> _Checkout:
+            if not loaded:
+                loaded.append(_checkout("."))
+            return loaded[0]
+
+        def _root() -> str:
+            return _load().root
+
+        def _remotes() -> dict[str, str]:
+            return dict(_load().remote_urls)
+
+        network = _analyse_network(
+            sessions, allow=allow_hosts, checkout_root=_root, git_remotes=_remotes,
+        )
+    if network is None:
+        return finding
+    return replace(finding, facts={**finding.facts, "network": network})
 
 
 def _ordered(sessions: Sequence[_Session]) -> list[_Session]:
@@ -2228,14 +2307,15 @@ class _TrackedDirectories:
 @dataclass(frozen=True)
 class _Checkout:
     """The repository the review runs in: its root, its remotes as
-    ``host/owner/repo``, ``(path, branch)`` of each worktree git lists, and
+    ``host/owner/repo``, ``(path, branch)`` of each worktree git lists,
     a function that returns each directory that holds a tracked file, from
-    the root."""
+    the root, and ``(name, url)`` of each configured remote."""
 
     root: str
     remotes: frozenset[str]
     worktrees: tuple[tuple[str, str | None], ...] = ()
     tracked: Callable[[], frozenset[str]] = frozenset
+    remote_urls: tuple[tuple[str, str], ...] = ()
 
 
 def _checkout(cwd: str | Path, *, tracked: bool = False) -> _Checkout:
@@ -2244,15 +2324,23 @@ def _checkout(cwd: str | Path, *, tracked: bool = False) -> _Checkout:
     root = (_git_output(["rev-parse", "--show-toplevel"], str(cwd)) or "").strip()
     raw = _git_output(["config", "--get-regexp", r"^remote\..*\.url$"], str(cwd)) or ""
     remotes = set()
+    remote_urls: dict[str, str] = {}
     for line in raw.splitlines():
         parts = line.split(None, 1)
-        identity = _remote_identity(parts[1]) if len(parts) == 2 else ""
+        if len(parts) != 2:
+            continue
+        key, url = parts
+        if key.startswith("remote.") and key.endswith(".url") and len(key) > 11:
+            remote_urls[key[7:-4]] = url.strip()
+        identity = _remote_identity(url)
         if identity:
             remotes.add(identity)
     worktrees = tuple(listed_worktrees(str(cwd))) if root else ()
     if root and tracked:
-        return _Checkout(root, frozenset(remotes), worktrees, _TrackedDirectories(root))
-    return _Checkout(root, frozenset(remotes), worktrees)
+        return _Checkout(
+            root, frozenset(remotes), worktrees, _TrackedDirectories(root), tuple(remote_urls.items()),
+        )
+    return _Checkout(root, frozenset(remotes), worktrees, remote_urls=tuple(remote_urls.items()))
 
 
 def _real(path: str) -> str:
@@ -2891,19 +2979,19 @@ def build_report(
     sessions = _load_sessions(store, linked, matrix)
     scope = _with_unrecorded(assess_scope(sessions), sessions, store, changed_files)
     scope = _with_external_scope(scope, sessions, external)
+    scope = _with_pr_files(scope, sessions, changed_files, linked, branch)
+    scope = _with_dependencies(scope, sessions, changed_files)
+    scope = _with_numeric(scope, sessions, threshold.numeric_paths)
+    checkout = _checkout_for(changed_files, ".") if changed_files else None
+    scope = _with_network(scope, sessions, threshold.network_allow, checkout=checkout)
     findings = (
         _with_tickets(
             assess_rationale(sessions), [session.meta.tickets for session in sessions], external,
         ),
-        _with_numeric(
-            _with_dependencies(
-                _with_pr_files(scope, sessions, changed_files, linked, branch), sessions, changed_files,
-            ),
-            sessions, threshold.numeric_paths,
-        ),
+        scope,
         assess_validation(
             sessions, ci, changed_files=changed_files, external=external,
-            root=_checkout_for(changed_files, ".").root if changed_files else "",
+            root=checkout.root if checkout is not None else "",
         ),
         assess_stewardship(sessions, store),
         assess_evidence(sessions, store, matrix, external),
@@ -3045,6 +3133,137 @@ def _dependency_lines(finding: Finding, code: Callable[[str], str]) -> list[tupl
         ], 0),
         ("Manifests not compared", [f"{code(item['path'])} ({item['reason']})" for item in facts["unread"]], cut["unread"]),
     ) if items]
+
+
+def _network_lines(
+    finding: Finding,
+    code: Callable[[str], str],
+    plain: Callable[[str], str] = inert,
+) -> list[tuple[str, str, int]]:
+    """Return ``(label, first items, how many more)`` for session network activity.
+
+    *code* renders a host, tool, sensitive-file label, or event ID.
+    *plain* escapes inline text such as tool categories and upload kinds.
+    """
+    facts = finding.facts.get("network")
+    if not isinstance(facts, Mapping):
+        return []
+
+    def safe_plain(value: Any) -> str:
+        return plain(str(value).replace("|", "/"))
+
+    lines: list[tuple[str, str, int]] = []
+
+    alerts = facts.get("alerts") or []
+    if isinstance(alerts, list) and alerts:
+        alert_items = []
+        for item in alerts[:_PATH_PREVIEW]:
+            if not isinstance(item, Mapping):
+                continue
+            calls = usable_count(item.get("calls_between"))
+            read_eid = str(item.get("read_event_id") or "")
+            req_eid = str(item.get("request_event_id") or "")
+            if calls == 0 and read_eid == req_eid:
+                timing = f"same call, event {code(req_eid)}" if req_eid else "same call"
+            elif read_eid and req_eid:
+                timing = f"{_plural(calls, 'call')} later, events {code(read_eid)} -> {code(req_eid)}"
+            else:
+                timing = f"{_plural(calls, 'call')} later"
+            alert_items.append(
+                f"read {code(str(item['sensitive_label']))} then new host {code(str(item['host']))} "
+                f"via {code(str(item['tool']))} ({timing})"
+            )
+        if alert_items:
+            total = max(usable_count(facts.get("alerts_count")), len(alerts))
+            lines.append((
+                "High-severity network alerts (warning only)",
+                ", ".join(alert_items),
+                max(total - len(alert_items), 0),
+            ))
+
+    destinations = facts.get("destinations") or []
+    allow = facts.get("allow") or []
+    unexpected_hosts = facts.get("unexpected_hosts") or []
+    if isinstance(destinations, list) and (destinations or unexpected_hosts):
+        def format_dest(item: Mapping[str, Any]) -> str:
+            tools = [safe_plain(tool) for tool in (item.get("tools") or ()) if tool]
+            host = code(str(item["host"]))
+            return f"{host} ({', '.join(tools)})" if tools else host
+
+        unexpected_dests = [
+            item for item in destinations
+            if isinstance(item, Mapping) and not item.get("expected", True)
+        ]
+        allowed_dests = [
+            item for item in destinations
+            if isinstance(item, Mapping) and item.get("expected", True)
+        ]
+        total_dests = max(usable_count(facts.get("destinations_count")), len(destinations))
+        has_allow = isinstance(allow, list) and bool(allow)
+        has_unexpected = bool(unexpected_dests) or (
+            isinstance(unexpected_hosts, list) and bool(unexpected_hosts)
+        )
+        if has_allow and has_unexpected:
+            unexpected_total = max(
+                usable_count(facts.get("unexpected_hosts_count")),
+                len(unexpected_dests),
+                len(unexpected_hosts) if isinstance(unexpected_hosts, list) else 0,
+            )
+            if unexpected_dests:
+                shown_unexpected = [format_dest(item) for item in unexpected_dests[:_PATH_PREVIEW]]
+            else:
+                shown_unexpected = [code(str(host)) for host in unexpected_hosts[:_PATH_PREVIEW]]
+            if shown_unexpected:
+                lines.append((
+                    "Network hosts outside allowlist",
+                    ", ".join(shown_unexpected),
+                    max(unexpected_total - len(shown_unexpected), 0),
+                ))
+            if allowed_dests:
+                shown_allowed = [format_dest(item) for item in allowed_dests[:_PATH_PREVIEW]]
+                allowed_total = max(total_dests - unexpected_total, len(allowed_dests))
+                lines.append((
+                    "Network hosts (allowed)",
+                    ", ".join(shown_allowed),
+                    max(allowed_total - len(shown_allowed), 0),
+                ))
+        elif destinations:
+            shown_dests = [
+                format_dest(item) for item in destinations[:_PATH_PREVIEW]
+                if isinstance(item, Mapping)
+            ]
+            if shown_dests:
+                lines.append((
+                    "Network hosts",
+                    ", ".join(shown_dests),
+                    max(total_dests - len(shown_dests), 0),
+                ))
+
+    uploads = facts.get("uploads") or []
+    if isinstance(uploads, list) and uploads:
+        upload_items = []
+        for item in uploads[:_PATH_PREVIEW]:
+            if not isinstance(item, Mapping):
+                continue
+            host = code(str(item["host"]))
+            kind = safe_plain(item.get("kind") or "upload")
+            raw_eid = str(item.get("event_id") or "")
+            label = item.get("sensitive_label")
+            parts = [kind]
+            if label:
+                parts.append(f"sensitive: {code(str(label))}")
+            if raw_eid:
+                parts.append(f"event {code(raw_eid)}")
+            upload_items.append(f"{host} ({', '.join(parts)})")
+        if upload_items:
+            total = max(usable_count(facts.get("uploads_count")), len(uploads))
+            lines.append((
+                "Network uploads",
+                ", ".join(upload_items),
+                max(total - len(upload_items), 0),
+            ))
+
+    return lines
 
 
 _FORGE_ACTIONS = "Approvals and merges the session submitted"
@@ -3244,22 +3463,30 @@ def _signature_lines(signatures: Sequence[CheckpointSignature]) -> list[str]:
     return lines
 
 
+_TEXT_STATUS_COLOURS = {
+    "present": "green", "partial": "yellow", "missing": "red", "inconclusive": "gray",
+}
+
+
 def format_text(report: ReviewReport, out: TextIO) -> None:
+    """Write the text report. Colour only when *out* is a terminal."""
+    s = style_for(out)
     w = out.write
     headline, detail = _headline(report)
     if headline:
         w(f"{headline}. {detail}\n\n")
-    w(f"Reviewability: {'pass' if report.passed else 'fail'}\n")
+    verdict = s.paint("pass", "bold", "green") if report.passed else s.paint("fail", "bold", "red")
+    w(f"Reviewability: {verdict}\n")
     w(f"Branch:    {inert(report.branch or 'unknown')}\n")
     if report.sessions:
         for linked in report.sessions:
-            w(f"Session:   {inert(linked.session_id)} ({LINK_LABELS[linked.link]})\n")
+            w(f"Session:   {s.dim(inert(linked.session_id))} ({LINK_LABELS[linked.link]})\n")
             _write_goal(report, linked.session_id, w)
     else:
         w(f"Session:   none ({LINK_LABELS['none']})\n")
     for linked in report.refused:
         label = LINK_LABELS.get(linked.link, linked.link)
-        w(f"Refused:   {inert(linked.session_id)} ({inert(label)}; --strict-links)\n")
+        w(f"{s.red('Refused:')}   {inert(linked.session_id)} ({inert(label)}; --strict-links)\n")
     w(f"Evidence:  {report.evidence}\n")
     w(f"Threshold: {report.threshold.describe().replace('`', '')} ({report.threshold.source})\n\n")
     if detail and not headline:
@@ -3278,8 +3505,10 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
             w(f"  {line}\n")
         w("\n")
     for finding in report.findings:
-        mark = "  FAIL" if report.threshold.fails(finding) else ""
-        w(f"{finding.label:<16} {finding.status:<13} {finding.confidence:<7}{mark}\n")
+        mark = f"  {s.paint('FAIL', 'bold', 'red')}" if report.threshold.fails(finding) else ""
+        colour = _TEXT_STATUS_COLOURS.get(finding.status)
+        status = pad(finding.status, 13, s.paint(finding.status, colour) if colour else finding.status)
+        w(f"{finding.label:<16} {status} {finding.confidence:<7}{mark}\n")
         w(f"  {inert(finding.detail)}\n")
         paths = _scope_paths(finding)
         if paths:
@@ -3309,6 +3538,8 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
             more = f" (+{len(packages) - len(shown)} more)" if len(packages) > len(shown) else ""
             w(f"  {_INSTALLED}: {', '.join(shown)}{more}\n")
         for label, items, more in _dependency_lines(finding, inert):
+            w(f"  {label}: {items}{f' (+{more} more)' if more else ''}\n")
+        for label, items, more in _network_lines(finding, inert):
             w(f"  {label}: {items}{f' (+{more} more)' if more else ''}\n")
         submitted = _submitted(finding, inert)
         if submitted:
@@ -3516,6 +3747,10 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
             more = f" +{len(packages) - _PATH_PREVIEW} more" if len(packages) > _PATH_PREVIEW else ""
             detail += f" {_INSTALLED}: {shown}{more}"
         for label, items, more in _dependency_lines(finding, lambda text: f"`{_code_cell(text)}`"):
+            detail += f" {label}: {items}{f' +{more} more' if more else ''}"
+        for label, items, more in _network_lines(
+            finding, lambda text: f"`{_code_cell(text)}`", plain=_table_text,
+        ):
             detail += f" {label}: {items}{f' +{more} more' if more else ''}"
         submitted = _submitted(finding, lambda text: f"`{_code_cell(text)}`")
         if submitted:

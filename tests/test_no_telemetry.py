@@ -118,6 +118,14 @@ class TestNoTelemetryFromTests(unittest.TestCase):
         )
         self.assertEqual(proc.stdout.strip(), _no_telemetry.CLOSED_HOST)
 
+    def test_forced_colour_is_off_for_tests_and_their_children(self):
+        # FORCE_COLOR in a developer's shell would colour output that tests compare.
+        self.assertNotIn("FORCE_COLOR", os.environ)
+        self.assertNotIn("FORCE_COLOR", _no_telemetry.without_telemetry({"FORCE_COLOR": "1", "PATH": "/bin"}))
+        with patch.dict(os.environ, {"FORCE_COLOR": "1"}):
+            _no_telemetry.install()
+            self.assertNotIn("FORCE_COLOR", os.environ)
+
     def test_in_process_capture_cannot_reach_posthog(self):
         guard = urllib.request.urlopen
         self.assertTrue(getattr(guard, _no_telemetry._MARK, False))

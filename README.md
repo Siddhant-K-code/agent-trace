@@ -100,7 +100,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.161.0
+      - uses: Siddhant-K-code/agent-trace@v0.163.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
 ```
@@ -161,6 +161,8 @@ from agent_trace import trace_tool, start_session, end_session
 ## Privacy and telemetry
 
 Traces stay local by default in `.agent-traces/`, with secret redaction on ([security](docs/security.md)). Anonymous CLI telemetry is on after a [one-time notice](docs/telemetry.md#when-sending-starts) and off in CI and test environments. It never sends prompts, arguments, paths, repository data, or trace contents. Turn it off with `agent-strace telemetry disable` or `DO_NOT_TRACK=1`.
+
+[`agent-strace update`](docs/commands.md#update) shows what changed in a newer release and upgrades. Interactive commands ask PyPI once a day and print a one-line notice; this is not telemetry, and `agent-strace update --disable-check` turns it off ([update check](docs/security.md#update-check)).
 
 Use [`export --anonymize --relative-tags`](docs/security.md#number-repeated-identifiers) to follow the same invoice or receipt across a prompt, tool result and recommendation in a local JSON export.
 

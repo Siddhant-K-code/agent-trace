@@ -27,6 +27,18 @@ The store is chosen in this order:
 
 An empty `AGENT_TRACE_DIR` is treated as unset. Relative paths resolve against the current working directory.
 
+### Colour
+
+On a terminal, `--help`, `labs`, the [`update`](#update) screens, the [new version notice](#new-version-notice) and the text output of `setup`, `health`, `list` and `review` use colour: status words such as pass, partial and fail, session IDs and section headings. Output to a pipe or a file gets none of that colour and is byte for byte the output of earlier releases. JSON, markdown, CSV, SARIF and every file a command writes never have colour.
+
+| Variable | Effect |
+|---|---|
+| `NO_COLOR` | Any non-empty value turns that colour off |
+| `TERM=dumb` | Turns it off |
+| `FORCE_COLOR` | A non-empty value other than `0` or `false` turns it on, even in a pipe. `NO_COLOR` and `TERM=dumb` still win |
+
+On Windows, agent-strace turns on virtual terminal processing for the console and prints no colour where it cannot. On Python 3.14, help uses these rules instead of Python's own help colour, so help looks the same on Python 3.10 to 3.14. `replay` and the `list` table print the colours they always printed, also in a pipe and with `NO_COLOR`; only the session IDs that `list` now colours follow the rules above.
+
 ---
 
 ## Help and labs
@@ -563,7 +575,7 @@ permissions:
   pull-requests: write
 
 steps:
-  - uses: Siddhant-K-code/agent-trace@v0.161.0
+  - uses: Siddhant-K-code/agent-trace@v0.163.0
     with:
       config: .agent-evals.yaml
       baseline: .agent-evals-baseline.json
@@ -607,7 +619,7 @@ workflow.
 | `review-strict-links` | `false` | With `review`: `true` passes `--strict-links`, so a session linked only by time, on another branch, on the PR branch without writing its files (`branch_unverified`), or in a repository not known to be this one is refused, not reviewed. See [strict links](review.md#strict-links). Any other value than `true` or `false` fails the step. |
 | `review-ci-checks` | `false` | With `review`: `true` passes `--ci-checks` to the check, so it also reads the check runs and commit statuses on the pull request's head commit. Give the job `checks: read` and `statuses: read`, and run it after the test jobs with `needs:`; otherwise CI reads as pending. See [check test claims against CI](review.md#check-test-claims-against-ci). Any other value than `true` or `false` fails the step. |
 | `review-coverage` | none | With `review`: coverage report in the workspace, passed as `--coverage` to the check and its pull request comment, so changed source files with zero executed lines make validation `partial`. Write it in the same job or download it from the test job. See [find changed files no test ran](review.md#find-changed-files-no-test-ran). |
-| `review-approvals` | `false` | With `review`: `true` passes `--approvals` to the review run that writes `change-record.json`, so the record's `approval` block holds the pull request's GitHub approvals and whether one of the head is independent. An approval that a tool call of a linked session submitted is marked and never counts as independent. Give the job `pull-requests: read`. Approvals usually come after the pull request opens, so run it on `merge_group` or on `pull_request_review` with `types: [submitted]`. Never changes the check result. See [approvals](review.md#approvals). Any other value than `true` or `false` fails the step. |
+| `review-approvals` | `false` | With `review`: `true` passes `--approvals` to the review run that writes `change-record.json`, so the record's `approval` block holds the pull request's GitHub approvals and whether one of the head is independent. An approval that a tool call of a linked session submitted is marked and never counts as independent. The review comment shows elapsed minutes, diff size and feedback for approvals on that head. Give the job `pull-requests: read` and `contents: read` for comparisons of earlier commits. Approvals usually come after the pull request opens, so run it on `merge_group` or on `pull_request_review` with `types: [submitted]`. Never changes the check result. See [approvals](review.md#approvals). Any other value than `true` or `false` fails the step. |
 | `review-attest` | `false` | With `review`: `true` signs `change-record.json` with [`actions/attest`](https://github.com/actions/attest) after the check writes it, so an auditor can check that the file is the one a workflow run in this repository wrote. The subject is the record file; the predicate holds only the record's schema and digest, the change it covers and the gate's result, threshold and failing checks. Give the job `id-token: write` and `attestations: write`. Not on GitHub Enterprise Server, and private or internal repositories need GitHub Enterprise Cloud. On a public repository the attestation is public. Pull requests from forks are skipped with a notice on every event. Runs when the check fails too. A failed attestation fails the step, and so the job, and never changes `review-result`. See [sign the change record](review.md#sign-the-change-record). Any other value than `true` or `false` fails the step. |
 | `publish-pr-artifact` | `false` | With `review`: `true` passes `--pr-artifact` to the Markdown review run, so `review.md` is also published to the pull request's Artifacts tab (GitHub public preview) as `agent-trace review`, tied to the head commit the run reviewed, with the recorded checks and the files changed after them. Next to it, `agent-trace evidence packet` is the interactive, privacy-minimized evidence packet of the first linked session, as HTML. Neither holds a prompt, command string or tool output. When the head moved on before the run published, it publishes nothing and adds a notice. Needs `pull-requests: write`. Runs on `pull_request`, `pull_request_target`, `pull_request_review` and `pull_request_review_comment` events and skips forks, with a notice. A report it cannot publish is a warning and never changes the check result; the PR comment and workflow artifacts are unchanged. See [Artifacts tab](review.md#artifacts-tab). Any other value than `true` or `false` fails the step. |
 | `cognitive-debt` | `auto` | With `review`: `false` skips the report, `report` adds it, `check` also fails unless the result is a pass. `unknown` is never a pass. `auto` is `false` on `pull_request`, `pull_request_target` and `merge_group` and `report` on other events: cognitive debt reads GitHub reviews of merged pull requests only, so before merge it cannot see the review. Run it on the default branch after merge, or use `cognitive-debt-team` on a schedule. |
@@ -1654,11 +1666,20 @@ and replies. Keep the preview private.
 agent-strace push --verification --dry-run --show
 ```
 
-Look for `data.verification` on the **result**. Read `outcome` with
+Look for `data.verification` on the **result**, or on the **error** line
+that hooks record for a failed call. Read `outcome` with
 `source` and `reply`. A zero exit code and a runner's final summary are
 different observations. A conflict or incomplete reply leaves the outcome
 unknown. When a command runs a test and a separate check, only a unique
 test summary can supply evidence about that test.
+Hooks cut a long reply, so a failure with long output often reads unknown.
+A request for help, a listing, an option that skips every test or an
+exit-zero option gets no object. A pytest, unittest, `go test -json`,
+Cargo, Jest, Vitest, Mocha, RSpec, Deno or Bun run that reports no passing
+test, because all were skipped or none matched, reads unknown. Other
+runners can read passed after running no test. Where
+[`review`](#review) reports the exit status, push can report nothing or
+unknown.
 
 For a retry, `prior_seq` identifies the preceding call of that runner.
 Check `invocation` and `selection` separately. Running `pytest -q a.py`
@@ -1676,6 +1697,19 @@ can run the tests in the original directory.
 Output redirection and a following `| tail` do not change the runner's
 arguments. A multiline script can identify a single runner even when its
 exit code cannot establish that runner's outcome.
+`invocation` is unknown when the directory the runner ran in is unknown.
+The same arguments read `unknown`, not `same`, in another directory or
+after other commands in the call, such as `export`, `source` or
+`conda activate`. The same commands run first both times can still read
+`same`. Another variable, wrapper or program in front of the arguments,
+such as `python -m pytest` for `pytest`, reads `different`. Any of these
+differences, or a command such as `export` or `source` even when
+repeated, leaves `selection` unknown. After `eval`, `source` or `.`, as
+after `cd`, each later call's directory is unknown unless that call or
+its tool names an absolute one. A call between the two runs that sets a
+variable, alias or function leaves both unknown, unless the tool records
+a directory for each call and so starts each in a fresh shell. A shell
+function in a call of its own, such as `conda activate`, goes undetected.
 The runner arguments alone cannot prove which tests ran on which revision.
 
 Remove `--dry-run --show` only after reviewing what would be sent and
@@ -1693,12 +1727,14 @@ before recording. For a manual batch, first inspect the local evidence offline.
 agent-strace push --verification --revision --dry-run --show
 ```
 
-Look for `data.verification_revision` beside `data.verification` on the result.
+Look for `data.verification_revision` beside `data.verification` on the result or error line.
 A `local` state includes the commit and tree IDs from matching clean snapshots
 at the start and end of the check. Missing snapshots cannot be reconstructed
 from the current checkout. [Other states](collector-contract.md#optional-revision-evidence)
 explain gaps and mismatches. Git IDs can identify a project. Inspect them
-before sharing.
+before sharing. The bundled [`agent-strace server`](server.md) keeps the
+object but stores both IDs as `[REDACTED:hex-token]`, because its secret
+redaction treats any long hex string as a secret.
 
 The snapshots are taken just before and just after the whole shell call.
 A call that edits a file, runs the check and restores the file, such as
@@ -1715,7 +1751,7 @@ agent-strace push --verification --github-run https://github.com/OWNER/REPO/acti
 
 **This preview contacts GitHub.** `--github-run` implies `--revision` and
 looks up the run once per command, even with `--all`. The lookup uses
-`GITHUB_TOKEN` or, if absent, `GH_TOKEN` when available, and never reads
+`GITHUB_TOKEN` or, if it is unset or empty, `GH_TOKEN`, and never reads
 the credentials `gh` stores. Any other URL shape, such as a job page,
 exits 2 before any lookup. If the lookup fails, the batch stops before
 upload. Use a run whose head and base repositories are the same. A
@@ -2529,6 +2565,64 @@ opt-out and deletes the local anonymous installation ID. `DO_NOT_TRACK=1` or
 environments. See
 [telemetry.md](telemetry.md) for the exact event schema and maintainer setup.
 
+### `update`
+```
+agent-strace update [--check] [--yes] [--disable-check | --enable-check]
+```
+Ask PyPI for the latest agent-strace, show what changed since the installed version, and upgrade with the tool that installed it. When a newer release exists, `update` lists its changes from the GitHub release notes, newest first: **Upgrade notes** in red, then **Features**, **Bug fixes**, **Docs** and **Other changes**, one line each, such as `- #1054 [hooks] record working-tree changes at session start and end`. Release pull requests and Dependabot dependency bumps are left out. Then it asks `Update agent-strace X to Y? [Y/n]` (Enter means yes), runs the upgrade, and confirms it.
+
+| Flag | Description |
+|---|---|
+| `--check` | Report only: say whether a newer release exists and what changed, and upgrade nothing |
+| `--yes`, `-y` | Upgrade without asking |
+| `--disable-check` | Turn off the automatic check and the [new version notice](#new-version-notice) on other commands. `update` still checks when you run it. Contacts nothing |
+| `--enable-check` | Turn them on again (the default). Contacts nothing |
+
+The prompt shows only when stdin and stdout are terminals. Without a terminal and without `--yes`, `update` prints the command it would run and changes nothing.
+
+`update` finds the installer from where agent-strace runs:
+
+| Installed with | How it is recognised | What `update` does |
+|---|---|---|
+| `uv tool install` | Its environment is `uv/tools/agent-strace`, or holds `uv-receipt.toml` | Runs `uv tool upgrade agent-strace` |
+| `pipx install` | Its environment is `pipx/venvs/agent-strace`, or holds `pipx_metadata.json` | Runs `pipx upgrade agent-strace` |
+| pip in a virtual environment | A virtual environment's `site-packages` | Runs `python -m pip install --upgrade agent-strace` with the Python that runs agent-strace |
+| `pip install --user` | The user `site-packages` | Runs the same with `--user` |
+| `uvx` | An environment in uv's cache | Nothing; says to run `uvx agent-strace@latest` |
+| A source checkout or an editable install | The package is not in a `site-packages` directory | Nothing; says to `git pull` |
+| Anything else, such as a system Python or a virtual environment without pip | | Nothing; prints the commands for uv, pipx and pip |
+
+The upgrade runs without a shell, with its output on your terminal. This process still holds the old version, so `update` then runs the installed `agent-strace --version` in a new process, and prints the banner and `agent-strace has been updated to Y.` only when that reports the new version. If an upgrade on Windows fails because `agent-strace.exe` is in use, run the printed command from a new terminal.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Up to date, updated, declined at the prompt, or no terminal and no `--yes` (nothing changed). With `--check`: up to date |
+| 1 | The upgrade failed or reported another version, or this install cannot be upgraded from here. With `--check`: a newer release exists |
+| 2 | PyPI could not be reached or gave no version, or `--disable-check` or `--enable-check` was combined with `--check` or `--yes` |
+
+`update` sends `GET https://pypi.org/pypi/agent-strace/json` and, only when a newer release exists, `GET https://api.github.com/repos/Siddhant-K-code/agent-trace/releases?per_page=100`. Neither carries a token; GitHub allows 60 such requests an hour from one address, and past that, or when GitHub cannot be reached, `update` prints the [releases page](https://github.com/Siddhant-K-code/agent-trace/releases) instead and the update still works. Text from the release notes loses escape sequences and control characters before it is printed. See [Update check](security.md#update-check).
+
+#### New version notice
+
+When a newer release is out, an interactive command ends with one line on stderr:
+
+```text
+agent-strace 0.162.0 is available (you have 0.161.0). Run 'agent-strace update' to see what changed.
+```
+
+The first notice ever adds a line on how to turn it off. The line comes from a cached answer, so the command never waits for the network: once a day at most, a command starts a background request to PyPI (3-second timeout) and waits at most 0.3 seconds for it at exit; a later run shows the result. A notice for one version shows at most once a day.
+
+It never shows, and nothing is requested, when:
+
+- stdout or stderr is not a terminal;
+- the command is `hook`, `mcp`, `telemetry`, `update` or a [plumbing](#plumbing) command, or prints JSON, CSV, markdown or another format for programs;
+- it runs in CI or another [throwaway environment](telemetry.md#throwaway-environments);
+- `DO_NOT_TRACK=1` or `AGENT_STRACE_NO_UPDATE_CHECK=1` is set, or after `agent-strace update --disable-check`.
+
+It also stays quiet in a run that showed the telemetry notice or the research invite. After the first successful interactive `setup` that configures hooks, agent-strace prints one line, once ever, asking for a star on the repository; `setup --verify`, `--managed`, `--disable-here` and `--enable-here` never show it.
+
+The cache is `~/.agent-strace/update.json`, beside the telemetry config (the directory of `AGENT_STRACE_TELEMETRY_CONFIG` when that is set), with mode `0600`. It holds the latest version, when it was checked, whether the check is on, and which one-time lines were shown.
+
 `labs` is under [Help and labs](#help-and-labs).
 
 ---
@@ -2823,7 +2917,9 @@ compare it with the file events.
   capture: on a temporary copy of the index and the config, never with a
   command that the repository's own config names, and with the same
   unsupported repositories. Its limits are 1 second at the start, 0.8 seconds
-  at the end and 1,000 changed files.
+  at the end and 1,000 changed files. On Linux and macOS, git and the temporary
+  copies do not outlive a hook that the agent stops, and are gone about a
+  second after one that it kills with SIGKILL.
 - Set `AGENT_STRACE_WORKING_TREE=0` in the environment of the hooks to turn it
   off, such as in a very large repository.
 - Nothing is recorded outside a git repository, for a directory that no longer
@@ -5333,6 +5429,15 @@ Scan recorded sessions for runtime MCP tool poisoning indicators. Checks include
 | `--project-root DIR` | Root used to detect writes outside the project (default: `.`) |
 | `--format text\|json` | Output format (default: `text`) |
 
+`--since` is a duration as `N`, `Nd` or `Nh`, such as `7d` or `24h`, or an ISO
+date or time, such as `2026-06-01` or `2026-06-01T09:00:00Z`. N alone is days,
+and N is ASCII digits with at most one `.` between digits. A time with no zone
+is UTC. `0d` and a time in the future select nothing. Any other value, an empty
+one too, prints
+`invalid --since value: use a duration such as 7d or 24h, or an ISO date such as 2026-06-01`
+on stderr and exits 1. That check runs before the store is read. With
+`--session` or `--watch`, `--since` is not read.
+
 Custom patterns are read from `~/.agent-strace/mcp-patterns.txt` by default. Add one case-insensitive regex per line; blank lines and `#` comments are ignored.
 
 ### `policy`
@@ -5829,7 +5934,7 @@ Assignments are stored in `rbac.json` in the global trace store (`--trace-dir`, 
 ```
 agent-strace apply [--config FILE] [--server URL] [--auth-key KEY] [--dry-run] [--dir DIR]
 ```
-Apply `.agent-strace.yaml` to the local store, or to a hosted collector with `--server URL` (authenticated with `--auth-key KEY`). A `--auth-key` with a character that is not printable ASCII, such as a newline, is refused before any request, also with `--dry-run`: `apply` prints `--auth-key holds a character that is not printable ASCII, such as a newline` on stderr and exits 1. The POSTs to `--server` do not follow redirects, so pass the final URL. The GET that lists the server's workspaces follows a redirect only to the same scheme, host and port. `apply` makes that GET only when the config declares a workspace with a name. If it fails, or its reply is not a list of workspaces with names, `apply` prints one `!` line, sends nothing else and exits 1, also with `--dry-run`. In the config, `workspaces`, `identities`, `team_budgets` and `rbac` each hold a list of `- key: value` items. The dashes of a list share one column, which may be indented or level with the section key, and the other keys of an item start in the column of its first key. Any other line in these sections, such as a nested map or list, a key in another column or a tab indent, is refused, and so is a section key in quotes or with a value on its line, such as `rbac: []`: `apply` and `config-diff` print its line number on stderr, change nothing and exit 1. A config that is not UTF-8 is refused too. Other sections are skipped. A `#` starts a comment only at the start of a line or after a space; to keep such a `#`, quote the whole value. Escaped quotes are not supported. Use `--dry-run` to preview changes without writing. The local store is `--dir DIR` when given, else the global trace store (`--trace-dir`, else `$AGENT_TRACE_DIR`, else `.agent-traces`).
+Apply `.agent-strace.yaml` to the local store, or to a hosted collector with `--server URL` (authenticated with `--auth-key KEY`). A `--auth-key` with a character that is not printable ASCII, such as a newline, is refused before any request, also with `--dry-run`: `apply` prints `--auth-key holds a character that is not printable ASCII, such as a newline` on stderr and exits 1. The POSTs to `--server` do not follow redirects, so pass the final URL. The GET that lists the server's workspaces follows a redirect only to the same scheme, host and port. `apply` makes that GET only when the config declares a workspace with a name. If it fails, or its reply is not a list of workspaces with names, `apply` prints one `!` line, sends nothing else and exits 1, also with `--dry-run`. In the config, `workspaces`, `identities`, `team_budgets` and `rbac` each hold a list of `- key: value` items. The dashes of a list share one column, which may be indented or level with the section key, and the other keys of an item start in the column of its first key. Any other line in these sections, such as a nested map or list, a key in another column or a tab indent, is refused, and so is a section key in quotes, with an anchor or a tag, or with a value on its line, such as `rbac: []`: `apply` and `config-diff` print its line number on stderr, change nothing and exit 1. They also refuse a `<<` key, and a value that opens with a quote but does not end with the matching one, or that starts with `&`, `*` or `!` (an anchor, alias or tag); to start a value with one of these three, quote it. A config that is not UTF-8 is refused too. Other sections are skipped. A `#` starts a comment only at the start of a line or after a space; to keep such a `#`, quote the whole value. Escaped quotes are not supported, and one with a ` #` after it is refused. Use `--dry-run` to preview changes without writing. The local store is `--dir DIR` when given, else the global trace store (`--trace-dir`, else `$AGENT_TRACE_DIR`, else `.agent-traces`).
 
 ### `config-diff`
 ```

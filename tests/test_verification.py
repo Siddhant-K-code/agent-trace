@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
+import sys
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent_trace import push
+from agent_trace import hooks, push
 from agent_trace.models import EventType, TraceEvent
 from agent_trace.verification import verification_for
 
@@ -18,15 +21,18 @@ except ImportError:
     from tests.test_push import PushCase, forward, no_network
 
 
-def pair(index=0, command="pytest private.py", result="private output", **extra):
+def pair(index=0, command="pytest private.py", result="private output", *, call_extra=None,
+         failure=False, **extra):
     call_id = f"{index * 2 + 1:012}"
+    reply = {"error": result} if failure else {"result": result}
     return [
         TraceEvent(event_type=EventType.TOOL_CALL, timestamp=1700000001 + index * 2,
                    session_id="example-0001", event_id=call_id,
-                   data={"tool_name": "Bash", "command": command}),
-        TraceEvent(event_type=EventType.TOOL_RESULT, timestamp=1700000002 + index * 2,
+                   data={"tool_name": "Bash", "command": command, **(call_extra or {})}),
+        TraceEvent(event_type=EventType.ERROR if failure else EventType.TOOL_RESULT,
+                   timestamp=1700000002 + index * 2,
                    session_id="example-0001", event_id=f"{index * 2 + 2:012}", parent_id=call_id,
-                   data={"tool_name": "Bash", "result": result, **extra}),
+                   data={"tool_name": "Bash", **reply, **extra}),
     ]
 
 
@@ -58,6 +64,8 @@ class VerificationTests(unittest.TestCase):
     def test_cannot_recover_missing_output_or_assign_a_background_exit(self):
         for events, state in [
             (pair(result="", exit_code=0), "absent"),
+            # Only an error event keeps its reply in error.
+            (pair(result="", error="Exit code 0", exit_code=0), "absent"),
             (pair(result="[OMITTED]", exit_code=0), "omitted"),
             (pair(result="private... (truncated)", exit_code=0), "truncated"),
             (pair(truncated=True, exit_code=0), "truncated"),
@@ -105,6 +113,9 @@ class VerificationTests(unittest.TestCase):
             "nox --list-sessions", "swift test list", "golangci-lint version", "jest --clearCache",
             "mvn test -DskipTests", "mvn verify -Dmaven.test.skip=true", "tsc --listFilesOnly",
             "cargo test --no-run", "vitest list", "ruff check --help", "ruff version", "make -n test",
+            "ruff check --exit-zero .", "flake8 --exit-zero", "pylint --exit-zero a", "gradle test -m",
+            "eslint --print-config a.js", "eslint --init", "eslint --env-info", "jest --init", "tox -a",
+            "tox --listenvs-all", "mvn test -Dmaven.test.skip.exec=true", "mvn test -v", "pytest -V",
         ):
             with self.subTest(command=command):
                 self.assertFalse(reports(pair(command=command, exit_code=0)))
@@ -112,7 +123,8 @@ class VerificationTests(unittest.TestCase):
 
     def test_similarly_named_flags_and_positive_controls_still_run_checks(self):
         for command in ("pytest -v", "pytest -l", "tsc --noEmit", "mvn test -DskipTests=false",
-                        "golangci-lint run", "tox run", "nox -s tests"):
+                        "golangci-lint run", "tox run", "nox -s tests", "pytest -m slow", "gradle test",
+                        "eslint .", "ruff check .", "go test -C sub ./...", "mvn test -B -V"):
             with self.subTest(command=command):
                 self.assertEqual(reports(pair(command=command, exit_code=0))[1]["outcome"], "passed")
 
@@ -121,9 +133,13 @@ class VerificationTests(unittest.TestCase):
         go_empty = '{"Action":"output","Package":"pkg","Output":"ok pkg [no tests to run]\\n"}'
         go_empty += '\n{"Action":"pass","Package":"pkg"}'
         go_pass = '{"Action":"pass","Package":"pkg2","Test":"TestOne"}'
+        go_skipped = '{"Action":"skip","Package":"pkg","Test":"TestOne"}\n{"Action":"pass","Package":"pkg"}'
         empty = "test result: ok. 0 passed; 0 failed; 0 ignored"
         for command, output, status in (
             ("jest --passWithNoTests", "No tests found, exiting with code 0", "unknown"),
+            ("jest -o", "No tests found related to files changed since last commit.", "unknown"),
+            ("go test -json ./...", go_skipped, "unknown"),
+            ("go test -json ./...", go_skipped + "\n" + go_pass, "passed"),
             ("vitest run --passWithNoTests", "No test files found, exiting with code 0", "unknown"),
             ("npm test", "No tests found, exiting with code 0", "unknown"),
             ("pnpm test", "No test files found, exiting with code 0", "unknown"),
@@ -134,8 +150,17 @@ class VerificationTests(unittest.TestCase):
             ("cargo test", empty + "\ntest result: ok. 1 passed; 0 failed", "passed"),
             ("go test -json ./...", go_skip, "unknown"),
             ("go test -json ./...", go_skip + "\n" + go_pass, "passed"),
+            ("mocha", "\n  0 passing (1ms)\n", "unknown"),
+            ("mocha", "\n  10 passing (1ms)\n", "passed"),
+            ("rspec", "0 examples, 0 failures", "unknown"),
+            ("rspec", "2 examples, 0 failures, 2 pending", "unknown"),
+            ("rspec", "3 examples, 0 failures, 1 pending", "passed"),
+            ("deno test", "ok | 0 passed | 0 failed | 3 filtered out (2ms)", "unknown"),
+            ("deno test", "ok | 10 passed | 0 failed (2ms)", "passed"),
+            ("bun test", " 0 pass\n 3 skip\n 0 fail\nRan 3 tests across 1 file.", "unknown"),
+            ("bun test", " 10 pass\n 0 fail\nRan 10 tests across 1 file.", "passed"),
         ):
-            with self.subTest(command=command):
+            with self.subTest(command=command, output=output):
                 self.assertEqual(reports(pair(command=command, result=output, exit_code=0))[1]["outcome"], status)
 
     def test_go_package_without_tests_does_not_establish_a_pass(self):
@@ -149,7 +174,8 @@ class VerificationTests(unittest.TestCase):
         events[4].data["cwd"] = "/other"
         changed_flags, changed_cwd = (reports(events)[i] for i in (3, 5))
         self.assertEqual((changed_flags["invocation"], changed_flags["selection"]), ("different", "same"))
-        self.assertEqual((changed_cwd["invocation"], changed_cwd["selection"]), ("same", "different"))
+        # The same arguments in another directory are not the same run.
+        self.assertEqual((changed_cwd["invocation"], changed_cwd["selection"]), ("unknown", "different"))
         events = pair(command="go test ./...") + pair(1, "go test ./...")
         self.assertEqual(reports(events)[3]["selection"], "unknown")
 
@@ -158,7 +184,8 @@ class VerificationTests(unittest.TestCase):
             ("pytest one.py 2>&1 | tail", "pytest one.py >out.log", "same", "same"),
             ("pytest one.py 2 | tail", "pytest one.py 2>&1 | tail", "different", "different"),
             ("pytest one.py | head", "pytest -q one.py | tail", "different", "same"),
-            ("A=1 pytest one.py | tail", "A=2 pytest one.py | tail", "different", "same"),
+            # A variable can decide which tests run.
+            ("A=1 pytest one.py | tail", "A=2 pytest one.py | tail", "different", "unknown"),
         ]
         for first, second, invocation, selection in examples:
             with self.subTest(first=first, second=second):
@@ -211,7 +238,7 @@ class VerificationTests(unittest.TestCase):
                 events = pair(command="cd /work && " + run)
                 events += pair(1, f"cd /work && {change} /other && {run}")
                 fact = reports(events)[3]
-                self.assertEqual((fact["invocation"], fact["selection"]), ("same", "unknown"))
+                self.assertEqual((fact["invocation"], fact["selection"]), ("unknown", "unknown"))
 
     def test_literal_unittest_discovery_comparison(self):
         first = "cd /work && python -m unittest discover -s tests -p test_cart.py"
@@ -219,7 +246,7 @@ class VerificationTests(unittest.TestCase):
             (first + " 2>&1 | tail\necho end", "same", "same"),
             (first + " -v", "different", "same"),
             (first.replace("-s tests -p test_cart.py", "-p test_cart.py -s tests"), "different", "same"),
-            (first.replace("/work", "/elsewhere"), "same", "different"),
+            (first.replace("/work", "/elsewhere"), "unknown", "different"),
             (first.replace("-s tests", "-s other"), "different", "different"),
             (first.replace("test_cart.py", "test_order.py"), "different", "different"),
             (first + " -t root", "different", "different"),
@@ -250,6 +277,186 @@ class VerificationTests(unittest.TestCase):
         for call in events[::2]:
             call.data["cwd"] = "/work"
         self.assertEqual(reports(events)[3]["selection"], "same")
+
+    def test_a_failure_recorded_as_an_error_event(self):
+        for events, expected in [
+            (pair(result="Exit code 1\n1 failed in 0.01s", failure=True), ("recorded", "failed", "exit_code")),
+            (pair(result="tool call failed", failure=True), ("absent", "unknown", "none")),
+            (pair(result="[OMITTED]", failure=True), ("omitted", "unknown", "none")),
+            (pair(result="", failure=True, content_omitted=True), ("omitted", "unknown", "none")),
+            (pair(result="Exit code 1", failure=True, capture="metadata-only"), ("omitted", "unknown", "none")),
+            (pair(result="Exit code 1\nFF... (truncated)", failure=True), ("truncated", "unknown", "none")),
+            (pair(result="Exit code 1", failure=True, truncated=True), ("truncated", "unknown", "none")),
+            (pair(result="Exit code 1", failure=True, output_truncated=True), ("truncated", "unknown", "none")),
+            (pair(result="Exit code 1", failure=True, content_preview="[OMITTED]"), ("omitted", "unknown", "none")),
+            (pair(result="Exit code 5\nno tests ran", failure=True), ("recorded", "unknown", "none")),
+            (pair(command="cd src && pytest", result="Exit code 1", failure=True), ("recorded", "unknown", "none")),
+        ]:
+            with self.subTest(data=events[1].data):
+                fact = reports(events)[1]
+                self.assertEqual((fact["reply"], fact["outcome"], fact["source"]), expected)
+        events = pair(result="Exit code 1", failure=True) + pair(1, exit_code=0)
+        fact = reports(events)[3]
+        self.assertEqual((fact["prior_seq"], fact["invocation"], fact["selection"]), (1, "same", "same"))
+
+    def comparison(self, first, second, *between):
+        events, index = pair(command=first[0], call_extra=first[1]), 1
+        for command in between:
+            events += pair(index, command)
+            index += 1
+        events += pair(index, second[0], call_extra=second[1])
+        fact = reports(events)[len(events) - 1]
+        return fact["invocation"], fact["selection"]
+
+    def test_the_same_arguments_elsewhere_or_under_other_settings_are_not_the_same_run(self):
+        plain = {}
+        for first, second, between in [
+            (("cd a && go test ./...", plain), ("cd b && go test ./...", plain), ()),
+            (("go test ./...", {"workdir": "/a"}), ("go test ./...", {"workdir": "/b"}), ()),
+            (("go test ./...", plain), ("go test ./...", plain), ("cd sub",)),
+            (("go test ./...", plain), ("export GOFLAGS=-run=TestX && go test ./...", plain), ()),
+            (("pytest private.py", plain), ("cd sub && pytest private.py", plain), ()),
+            (("export X=1; pytest private.py", plain), ("export X=2; pytest private.py", plain), ()),
+            (("cd /work && pytest private.py", plain), ("cd /work; pytest private.py", plain), ()),
+            # A fresh shell in a given directory: only the expanded setup is unknown.
+            (('eval "$SETUP"; pytest private.py', {"workdir": "/work"}),
+             ('eval "$SETUP"; pytest private.py', {"workdir": "/work"}), ()),
+        ]:
+            with self.subTest(first=first, second=second, between=between):
+                self.assertEqual(self.comparison(first, second, *between)[0], "unknown")
+        # A shell that keeps its directory keeps a cd that these ran.
+        for between in ("eval 'cd sub'", "source ./env.sh", ". ./env.sh", "builtin source ./env.sh",
+                        "A=1 command . ./env.sh"):
+            with self.subTest(between=between):
+                self.assertEqual(self.comparison(("pytest private.py", plain), ("pytest private.py", plain), between),
+                                 ("unknown", "unknown"))
+        repeated = ('eval "$SETUP"; pytest private.py', {"workdir": "/work"})
+        self.assertEqual(self.comparison(repeated, repeated), ("unknown", "unknown"))
+        repeated = ("export X=1; pytest private.py", {"workdir": "/work"})
+        self.assertEqual(self.comparison(repeated, repeated), ("same", "unknown"))
+        # Where the runner ran is unknown after a cd call, so even other arguments read unknown.
+        self.assertEqual(self.comparison(("pytest a.py", plain), ("pytest -q a.py", plain), "cd sub"),
+                         ("unknown", "unknown"))
+        for first, second, expected in [
+            ("cd /work && pytest private.py", "cd /work && pytest private.py", ("same", "same")),
+            ("pytest private.py", "pytest private.py | tail", ("same", "same")),
+            ("pytest private.py", "pytest private.py || true", ("same", "same")),
+            ("cd /work && source .venv/bin/activate && pytest private.py",
+             "cd /work && source .venv/bin/activate && pytest private.py", ("same", "unknown")),
+            # The first source could have moved the shell the second starts in.
+            ("source .venv/bin/activate && pytest private.py", "source .venv/bin/activate && pytest private.py",
+             ("unknown", "unknown")),
+            ("set -e; pytest private.py", "set -e; pytest private.py", ("same", "same")),
+            ("python -m pytest private.py", "python -m pytest private.py", ("same", "same")),
+        ]:
+            with self.subTest(first=first, second=second):
+                self.assertEqual(self.comparison((first, plain), (second, plain)), expected)
+        same = ("go test ./...", {"workdir": "/a"})
+        self.assertEqual(self.comparison(same, same), ("same", "unknown"))
+
+    def test_another_environment_leaves_the_selection_unknown(self):
+        plain = {}
+        for first, second in [
+            ("pytest private.py", "SKIP_SLOW=1 pytest private.py"),
+            ("SKIP_SLOW=1 pytest private.py", "SKIP_SLOW=0 pytest private.py"),
+            ("pytest private.py", "export SKIP_SLOW=1; pytest private.py"),
+            ("pytest private.py", "SKIP_SLOW=1; pytest private.py"),
+            ("pytest private.py", "source .venv/bin/activate && pytest private.py"),
+            ("pytest private.py", "uv run pytest private.py"),
+            ("uv run pytest private.py", "poetry run pytest private.py"),
+            ("pytest private.py", ".venv/bin/pytest private.py"),
+            ("pytest private.py", "python -m pytest private.py"),
+            ("python -m pytest private.py", "python3 -m pytest private.py"),
+            ("pytest private.py", "unset SKIP_SLOW; pytest private.py"),
+            ("pytest private.py", "readonly SKIP_SLOW=1; pytest private.py"),
+            ("pytest private.py", "builtin source env.sh; pytest private.py"),
+            ("pytest private.py", "command export SKIP_SLOW=1; pytest private.py"),
+            ("pytest private.py", "A=1 export SKIP_SLOW=1; pytest private.py"),
+            ("pytest private.py", "printf -v SKIP_SLOW 1; pytest private.py"),
+            ("pytest private.py", "shopt -s expand_aliases\nalias pytest='pytest -k slow'\npytest private.py"),
+            ("pytest private.py", "alias pytest='pytest -k slow'\npytest private.py"),
+        ]:
+            with self.subTest(first=first, second=second):
+                self.assertEqual(self.comparison((first, plain), (second, plain))[1], "unknown")
+        for repeated in ("SKIP_SLOW=1 pytest private.py", "uv run pytest private.py"):
+            self.assertEqual(self.comparison((repeated, plain), (repeated, plain)), ("same", "same"))
+
+    def test_other_commands_before_the_runner_must_match(self):
+        plain = {}
+        # A shell function such as conda activate can change the environment.
+        for first, second in [
+            ("conda activate a && pytest private.py", "conda activate b && pytest private.py"),
+            ("pytest private.py", "conda activate a && pytest private.py"),
+            ("pyenv shell 3.11 && pytest private.py", "pyenv shell 3.12 && pytest private.py"),
+            ("deactivate; pytest private.py", "pytest private.py"),
+            ("use_env a; pytest private.py", "use_env b; pytest private.py"),
+            ('conda activate "$ENV" && pytest private.py', 'conda activate "$ENV" && pytest private.py'),
+            ("pytest private.py", "printf -vSKIP_SLOW 1; pytest private.py"),
+            ("pytest private.py", "time source env.sh; pytest private.py"),
+        ]:
+            with self.subTest(first=first, second=second):
+                self.assertEqual(self.comparison((first, plain), (second, plain)), ("unknown", "unknown"))
+        for first, second in [
+            ("conda activate a && pytest private.py", "conda activate a && pytest private.py"),
+            ("ls && pytest private.py", "ls && pytest private.py"),
+            ("pytest private.py && git status", "pytest private.py"),
+        ]:
+            with self.subTest(first=first, second=second):
+                self.assertEqual(self.comparison((first, plain), (second, plain)), ("same", "same"))
+        # The place covers a cd, so the same cd is not compared again.
+        with self.subTest(after="cd"):
+            self.assertEqual(self.comparison(("cd /work && pytest private.py", plain),
+                                             ("cd /work && ls && pytest private.py", plain)), ("unknown", "unknown"))
+            self.assertEqual(self.comparison(("cd /work/ && pytest private.py", plain),
+                                             ("cd /work && pytest private.py", plain)), ("same", "same"))
+        # These set shell state, like export, so even repeated they leave the selection unknown.
+        for setup in ("time source env.sh", "printf -vSKIP_SLOW 1", "time export SKIP_SLOW=1", "readonly SKIP_SLOW=1",
+                      "builtin source env.sh", "command export SKIP_SLOW=1"):
+            repeated = (setup + "; pytest private.py", {"workdir": "/work"})
+            with self.subTest(setup=setup):
+                self.assertEqual(self.comparison(repeated, repeated), ("same", "unknown"))
+
+    def test_a_call_between_that_a_kept_shell_remembers_leaves_the_retry_unknown(self):
+        plain = ("pytest private.py", {})
+        for between in ("export SKIP_SLOW=1", "SKIP_SLOW=1", "alias pytest='pytest -k slow'", "unset SKIP_SLOW",
+                        "printf -vSKIP_SLOW 1", "if [ -f env.sh ]; then export SKIP_SLOW=1; fi",
+                        "if true; then SKIP_SLOW=1; fi", "if true; then printf -v SKIP_SLOW 1; fi",
+                        "case $a in b) export SKIP_SLOW=1;; esac", 'run() { command "$@" -k slow; }',
+                        'function run { command "$@" -k slow; }'):
+            with self.subTest(between=between):
+                self.assertEqual(self.comparison(plain, plain, between), ("unknown", "unknown"))
+                # A failed call can still have changed the shell.
+                events = pair(command=plain[0]) + pair(1, between, failure=True) + pair(2, plain[0])
+                fact = reports(events)[5]
+                self.assertEqual((fact["prior_seq"], fact["invocation"], fact["selection"]), (1, "unknown", "unknown"))
+        for between in ("ls", "git diff", "echo export", "if [ -f x ]; then echo ok; fi", "set -e"):
+            with self.subTest(between=between):
+                self.assertEqual(self.comparison(plain, plain, between), ("same", "same"))
+        # A tool that names each call's directory starts it in a fresh shell.
+        fresh = {"workdir": "/work"}
+        for between in ("export SKIP_SLOW=1", "source env.sh", "{ source env.sh; }"):
+            with self.subTest(fresh=between):
+                events = (pair(command=plain[0], call_extra=fresh) + pair(1, between, call_extra=fresh)
+                          + pair(2, plain[0], call_extra=fresh))
+                fact = reports(events)[5]
+                self.assertEqual((fact["prior_seq"], fact["invocation"], fact["selection"]), (1, "same", "same"))
+        # But a fresh call cannot vouch for a kept shell that follows it.
+        events = (pair(command=plain[0], call_extra=fresh) + pair(1, "export SKIP_SLOW=1")
+                  + pair(2, "cd /work && pytest private.py"))
+        self.assertEqual(reports(events)[5]["invocation"], "unknown")
+
+    def test_a_session_start_or_background_shell_breaks_the_chain(self):
+        start = TraceEvent(event_type=EventType.SESSION_START, timestamp=1700000003, session_id="example-0001",
+                           event_id="00000000000s", data={"cwd": "/other"})
+        events = pair(exit_code=1) + [start] + pair(2, exit_code=0)
+        self.assertEqual(reports(events)[4]["prior_seq"], 0)
+        events = pair(command="pytest", exit_code=0) + pair(1, command="pytest", exit_code=0)
+        events[0].data.update(tool_name="shell")
+        events[1].data.update(tool_name="shell", provider="opencode", background_shell=True,
+                              opencode_shell_ref="a" * 24)
+        facts = reports(events)
+        self.assertNotIn(1, facts)
+        self.assertEqual(facts[3]["prior_seq"], 0)
 
     def test_no_jump_over_missing_or_overlapping_run(self):
         a, b, c = pair(), pair(1), pair(2)
@@ -295,6 +502,33 @@ class VerificationPushTests(PushCase):
         self.assertNotIn(b"verification", proxy.events_posts()[0].body)
         self.assertEqual(self.run_push("--verification")[0], 0)
         self.assertEqual(len(proxy.events_posts()), 1)
+
+    def hook(self, args, payload):
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            hooks.hook_main(args)
+
+    def test_a_hooked_failure_and_its_retry(self):
+        # Claude Code reports a failed command through PostToolUseFailure.
+        sid = "hooked-0001"
+        replies = [("post-tool-failure", {"error": "Exit code 1\n1 failed in 0.01s"}),
+                   ("post-tool", {"tool_response": {"stdout": "1 passed in 0.01s", "stderr": ""}})]
+        with mock.patch.dict(os.environ, AGENT_TRACE_DIR=str(self.traces)):
+            self.hook(["session-start"], {"session_id": sid, "cwd": self.project, "source": "startup"})
+            for number, (name, reply) in enumerate(replies):
+                call = {"session_id": sid, "cwd": self.project, "tool_name": "Bash",
+                        "tool_use_id": f"toolu_{number}", "tool_input": {"command": "pytest private.py"}}
+                self.hook(["pre-tool"], call)
+                self.hook([name], {**call, **reply})
+        plan = push.plan_session(self.store, self.store.load_meta(sid), "", verification=True)
+        self.assertFalse(any("private.py" in line.text for line in plan.lines))
+        sent = [json.loads(line.text) for line in plan.lines]
+        facts = [(line["event_type"], line["data"]["verification"]) for line in sent if "verification" in line["data"]]
+        self.assertEqual([(kind, fact["outcome"], fact["source"]) for kind, fact in facts],
+                         [("error", "failed", "exit_code"), ("tool_result", "passed", "runner_summary")])
+        calls = [line["seq"] for line in sent if line["event_type"] == "tool_call"]
+        self.assertEqual((facts[1][1]["prior_seq"], facts[1][1]["invocation"], facts[1][1]["selection"]),
+                         (calls[0], "same", "same"))
 
     def test_bounded_and_never_persisted_by_controls(self):
         meta = self.make_session("example-0001", 2)

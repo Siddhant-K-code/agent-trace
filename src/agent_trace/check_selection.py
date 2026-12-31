@@ -48,6 +48,13 @@ _FILTERS = {"pytest": frozenset({"-k", "-m"}), "unittest": frozenset({"-k"})}
 # a failed test, so it cannot be one that a later pass hides.
 _NO_TESTS_RAN = {"pytest": frozenset({4, 5, 126, 127}), "unittest": frozenset({5, 126, 127})}
 _NO_RUNNER_RE = re.compile(r"No module named '?pytest(?![\w.])")
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+# eval, source or . where a command can start, in a call the parser does not
+# split, such as an if, a loop or a case arm.
+_MOVES_LATER = re.compile(
+    r"(?:^|[;&|(){\n!]|\b(?:then|do|else|elif|time|command|builtin)\b)\s*"
+    r"(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:eval|source|\.)(?=[\s;&|)]|$)"
+)
 
 
 @dataclass(frozen=True)
@@ -143,6 +150,10 @@ class SelectionReader:
     def __init__(self, session_id: str, cwd: str) -> None:
         # Without a recorded directory, runs compare within the session only.
         self._here: str | None = cwd or session_id
+        # The directory each runner of the last call ran in, or None when unknown.
+        self.ran_in: dict[str, str | None] = {}
+        # Whether the last call named its own directory, as a tool that starts each call afresh does.
+        self.named_directory = False
 
     def start(self, event: TraceEvent) -> None:
         """Follow a resumed session into the directory it recorded."""
@@ -163,9 +174,17 @@ class SelectionReader:
             )
         commands = simple_commands(command)
         found: dict[str, Selection | None] = {}
+        self.ran_in = {}
+        self.named_directory = given is not None
         guarded_cd = False
+        # eval, source and . can run a cd that a shell keeps for later calls.
+        moves_later = for_verification and commands is None and _MOVES_LATER.search(command) is not None
         preceding = ""
         for words, separator in commands or ():
+            if for_verification and next((
+                word for word in words if word not in ("command", "builtin", "time") and not _ASSIGNMENT.match(word)
+            ), "") in ("eval", "source", "."):
+                moves_later = True
             if words[0] == "cd":
                 # For retry comparisons a failed cd must not look like a known cwd.
                 guarded_cd = for_verification
@@ -187,6 +206,9 @@ class SelectionReader:
                 directory = None
             preceding = separator
             label = (segment_label(words) or ("",))[0]
+            if label:
+                # A runner started twice in one call has no single directory.
+                self.ran_in[label] = None if label in self.ran_in else directory
             if label in RUNNERS:
                 # Two runs of one runner in a call share a single outcome.
                 found[label] = (
@@ -196,7 +218,9 @@ class SelectionReader:
             if guarded_cd and separator != "&&":
                 # In "cd dir && prepare; test", test can run even if cd failed.
                 directory = None
-        if given is None and (directory != start or (commands is None and re.search(r"\b(?:cd|pushd|popd)\b", command))):
+        if given is None and (directory != start or moves_later or (
+            commands is None and re.search(r"\b(?:cd|pushd|popd)\b", command)
+        )):
             self._here = None
         if is_redacted(event) or event.data.get("input_truncated") or "PYTEST_ADDOPTS" in command or not isinstance(
             arguments.get("command") or arguments.get("cmd") or event.data.get("command"), str

@@ -10,6 +10,7 @@ import argparse
 import csv
 import datetime as _datetime
 import json
+import math
 import re
 import sys
 import time as _time
@@ -683,7 +684,7 @@ _BEDROCK_NO_REGIONAL_PREMIUM = frozenset({
     "claude-3-haiku",
     "claude-3-opus",
 })
-_RELATIVE_SINCE_RE = re.compile(r"^(\d+(?:\.\d+)?)([dhw])$", re.IGNORECASE)
+_RELATIVE_SINCE_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)([dhw])$", re.IGNORECASE)
 
 
 def is_bedrock_model(model: object) -> bool:
@@ -886,10 +887,14 @@ def parse_since(value: str | None, now: float | None = None) -> float:
     if match:
         amount = float(match.group(1))
         unit_seconds = {"d": 86400, "h": 3600, "w": 7 * 86400}
-        return current - amount * unit_seconds[match.group(2).lower()]
+        offset = amount * unit_seconds[match.group(2).lower()]
+        if math.isfinite(offset):
+            return current - offset
 
+    # Python 3.10 does not read a trailing Z.
+    iso = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
     try:
-        parsed = _datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        parsed = _datetime.datetime.fromisoformat(iso)
     except ValueError as exc:
         raise ValueError(
             f"Cannot parse --since value: {raw!r}. "
@@ -1575,6 +1580,8 @@ def _since_description(value: str) -> str:
     if not match:
         return f"since {value}"
     amount = float(match.group(1))
+    if not math.isfinite(amount):
+        return f"since {value}"
     unit = match.group(2).lower()
     labels = {"d": "day", "h": "hour", "w": "week"}
     display_amount = str(int(amount)) if amount.is_integer() else str(amount)

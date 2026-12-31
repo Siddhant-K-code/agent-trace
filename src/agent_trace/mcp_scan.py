@@ -11,6 +11,7 @@ import argparse
 import fnmatch
 import hashlib
 import json
+import math
 import re
 import sys
 import time
@@ -515,11 +516,11 @@ def scan_store(
     patterns: list[tuple[str, re.Pattern[str]]] | None = None,
     project_root: str = "",
 ) -> McpScanReport:
-    cutoff = time.time() - since_seconds if since_seconds else None
+    cutoff = None if since_seconds is None else time.time() - since_seconds
     findings: list[McpScanFinding] = []
     scanned: list[str] = []
     for meta in reversed(store.list_sessions()):
-        if cutoff:
+        if cutoff is not None:
             # A start that is not a usable time is in no window.
             started = usable_time(meta.started_at)
             if started is None or started < cutoff:
@@ -577,25 +578,36 @@ def format_report(report: McpScanReport) -> str:
     return "\n".join(lines)
 
 
+_SINCE_DURATION = re.compile(r"([0-9]+(?:\.[0-9]+)?)([dh]?)", re.IGNORECASE)
+
+SINCE_FORM = "use a duration such as 7d or 24h, or an ISO date such as 2026-06-01"
+
+
 def _parse_since(value: str) -> float | None:
-    if not value:
-        return 7 * 86400
-    value = value.strip().lower()
+    """Return how many seconds back a --since value reaches.
+
+    The value is an ISO date or time, or a duration as N, Nd or Nh, where N
+    alone is days. A time with no zone is UTC, and one in the future is 0.
+    Any other value gives None, and so does an N with so many digits that it
+    is not a finite float.
+    """
+    value = value.strip()
+    # Python 3.10 does not read a trailing Z.
+    iso = value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value
     try:
-        dt = datetime.fromisoformat(value)
+        dt = datetime.fromisoformat(iso)
+    except ValueError:
+        pass
+    else:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return max(0.0, time.time() - dt.timestamp())
-    except ValueError:
-        pass
-    if value.endswith("d"):
-        return float(value[:-1]) * 86400
-    if value.endswith("h"):
-        return float(value[:-1]) * 3600
-    try:
-        return float(value) * 86400
-    except ValueError:
-        return 7 * 86400
+    match = _SINCE_DURATION.fullmatch(value)
+    if match is None:
+        return None
+    unit = 3600 if match.group(2).lower() == "h" else 86400
+    seconds = float(match.group(1)) * unit
+    return seconds if math.isfinite(seconds) else None
 
 
 def _resolve_session(store: TraceStore, session_id: str) -> str | None:
@@ -684,6 +696,15 @@ def _watch_session(
 
 
 def cmd_mcp_scan(args: argparse.Namespace) -> int:
+    since_seconds: float | None = None
+    # --watch and --session do not read --since.
+    if not getattr(args, "watch", False) and not args.session:
+        # Checked before the store is opened, so a refused value writes nothing.
+        since_seconds = _parse_since(getattr(args, "since", "7d"))
+        if since_seconds is None:
+            sys.stderr.write(f"invalid --since value: {SINCE_FORM}\n")
+            return 1
+
     store = TraceStore(args.trace_dir)
     patterns = load_injection_patterns(Path(args.patterns).expanduser()) if args.patterns else load_injection_patterns()
     project_root = getattr(args, "project_root", "") or "."
@@ -715,7 +736,7 @@ def cmd_mcp_scan(args: argparse.Namespace) -> int:
     else:
         report = scan_store(
             store,
-            since_seconds=_parse_since(getattr(args, "since", "")),
+            since_seconds=since_seconds,
             patterns=patterns,
             project_root=project_root,
         )

@@ -74,6 +74,7 @@ from .store import (
     RefusedSessionError,
     TraceStore,
 )
+from .style import style_for
 from .working_tree import WorkingTreeReport, session_working_tree
 
 CAPTURE_MATRIX_RESOURCE = "capture_matrix.json"
@@ -452,10 +453,21 @@ class ToolEvidence:
     reply: str | None = None
 
 
-def _reply_state(event: TraceEvent) -> str:
-    """Report explicit capture markers without judging the content or the tool."""
+# hooks.handle_post_tool stores this in place of a failure with no output.
+_NO_FAILURE_TEXT = "tool call failed"
+
+
+def reply_state(event: TraceEvent) -> str:
+    """Report explicit capture markers without judging the content or the tool.
+
+    An error event, such as a hooked Claude Code PostToolUseFailure, keeps
+    its text in ``error``.
+    """
     data = usable_object(event.data)
     fields = ("result", "output", "content_preview", "stdout", "stderr")
+    empty: tuple = (None, "", [], {})
+    if event.event_type == EventType.ERROR:
+        fields, empty = ("error", *fields), (*empty, _NO_FAILURE_TEXT)
     values = [data.get(key) for key in fields]
     if (
         data.get("content_omitted") is True
@@ -469,7 +481,7 @@ def _reply_state(event: TraceEvent) -> str:
         or any(isinstance(v, str) and v.rstrip().endswith("... (truncated)") for v in values)
     ):
         return "truncated"
-    return "recorded" if any(v not in (None, "", [], {}) for v in values) else "absent"
+    return "recorded" if any(v not in empty for v in values) else "absent"
 
 
 def tool_evidence_for(events: Sequence[TraceEvent]) -> tuple[ToolEvidence, ...]:
@@ -483,7 +495,7 @@ def tool_evidence_for(events: Sequence[TraceEvent]) -> tuple[ToolEvidence, ...]:
             reason = "ambiguous" if state == "ambiguous_result" else "missing"
             rows.append(ToolEvidence(call + 1, reason))
         else:
-            reply = _reply_state(events[outcome]) if state == "recorded_result" else None
+            reply = reply_state(events[outcome]) if state == "recorded_result" else None
             rows.append(ToolEvidence(call + 1, state, outcome + 1, reply))
     return tuple(rows)
 
@@ -617,13 +629,24 @@ def _working_tree_text(working_tree: WorkingTreeReport) -> str:
     return f"{count} file{'s' if count != 1 else ''} changed with no file event"
 
 
+_STATUS_COLOURS = {
+    EvidenceHealthStatus.HEALTHY: "green",
+    EvidenceHealthStatus.PARTIAL: "yellow",
+    EvidenceHealthStatus.UNKNOWN: "yellow",
+    EvidenceHealthStatus.INVALID: "red",
+}
+
+
 def format_health_text(report: HealthReport, out: TextIO) -> None:
+    """Write the text report. Colour only when *out* is a terminal."""
     result = report.result
+    s = style_for(out)
     w = out.write
-    w(f"Evidence health: {result.status.value}\n")
-    w(f"Session:   {report.session_id}\n")
+    status = result.status.value
+    w(f"Evidence health: {s.paint(status, 'bold', _STATUS_COLOURS.get(result.status, 'yellow'))}\n")
+    w(f"Session:   {s.dim(report.session_id)}\n")
     if report.retention_warning:
-        w(f"WARNING: {report.retention_warning}\n")
+        w(f"{s.paint('WARNING:', 'bold', 'yellow')} {report.retention_warning}\n")
     provider = result.provider or "unknown"
     if report.provider.source:
         provider += f" (from {_SOURCE_LABELS[report.provider.source]})"
