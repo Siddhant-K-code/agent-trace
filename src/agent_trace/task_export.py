@@ -20,8 +20,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
-import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,7 +32,8 @@ from .external_evidence import ExternalEvidenceError, validate_range
 from .models import EventType, SessionMeta, TraceEvent
 from .outcomes import JUDGED, OutcomeCollector
 from .pairing import event_model
-from .review_note import _GIT_TIMEOUT, _git_env, _run_git, resolve_commit
+from .review_note import _run_git, resolve_commit
+from .sensitive_paths import is_sensitive_path
 from .store import TraceStore
 
 SCHEMA_VERSION = "agent-strace-task/0"
@@ -46,9 +45,11 @@ _SHARED_FIELDS = ("schema_version", "instance_id")
 _INSTRUCTION_KINDS = frozenset({"instructions", "rules", "import"})
 _COMMIT_ID = re.compile(r"[0-9a-fA-F]{4,64}")
 _FILE_HEADER = re.compile(rb"^diff --git ", re.MULTILINE)
-# Read with plumbing, and with the settings of the user's config that would
-# change the text pinned, so the same range gives the same patch everywhere.
+# Read with plumbing, and with the settings that would change the text pinned,
+# so the same range gives the same patch everywhere. Without the first one, git
+# runs the program that the clone's config names.
 _DIFF = (
+    "-c", "core.fsmonitor=false", "-c", "core.quotePath=true", "-c", "diff.suppressBlankEmpty=false",
     "--no-replace-objects", "diff-tree", "-r", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv",
     "--no-relative", "--submodule=short",
 )
@@ -68,6 +69,7 @@ class _Diff:
     test_patch: str
     files: int
     test_files: int
+    sensitive: tuple[str, ...]
 
 
 # ---------------------------------------------------------------------------
@@ -106,8 +108,12 @@ def _range_diff(start: str, end: str, cwd: str) -> _Diff:
     """Return git's diff of the range, with the test files apart from the rest."""
     listed = _git_bytes((*_DIFF, "--raw", "-z", start, end), cwd).split(b"\0")
     sections = []
-    for entry, path in zip(listed[::2], listed[1::2]):
-        test = is_test_path(path.decode("utf-8", "replace"))
+    sensitive = []
+    for entry, raw in zip(listed[::2], listed[1::2]):
+        path = raw.decode("utf-8", "replace")
+        if is_sensitive_path(path):
+            sensitive.append(path)
+        test = is_test_path(path)
         # git writes a change of type, such as a file that became a link, as two sections.
         sections.extend([test] * (2 if entry.endswith(b" T") else 1))
     if not sections:
@@ -126,27 +132,7 @@ def _range_diff(start: str, end: str, cwd: str) -> _Diff:
         raise TaskExportError(
             "the --commits range changes a text file that is not UTF-8, which JSON cannot hold"
         ) from None
-    return _Diff(patch, test_patch, len(parts[False]), len(parts[True]))
-
-
-def _applies(diff: _Diff, base: str, cwd: str) -> bool:
-    """Return True if the two patches apply to *base*. Uses an index of its own."""
-    with tempfile.TemporaryDirectory(prefix="agent-strace-task-") as folder:
-        env = {**_git_env(True), "GIT_INDEX_FILE": os.path.join(folder, "index")}
-        for args, stdin in (
-            (("read-tree", base), b""),
-            (("apply", "--cached", "--check", "--whitespace=nowarn", "-"), (diff.patch + diff.test_patch).encode()),
-        ):
-            try:
-                result = subprocess.run(
-                    ["git", "--no-replace-objects", *args], cwd=cwd, env=env, input=stdin,
-                    capture_output=True, timeout=_GIT_TIMEOUT, check=False,
-                )
-            except (OSError, subprocess.SubprocessError):
-                return False
-            if result.returncode != 0:
-                return False
-    return True
+    return _Diff(patch, test_patch, len(parts[False]), len(parts[True]), tuple(sensitive))
 
 
 # ---------------------------------------------------------------------------
@@ -257,11 +243,14 @@ def session_to_task(
     if not base:
         raise TaskExportError(f"the commit the session started on, {recorded}, is not in this clone")
     start, end = _range_ends(commits, cwd)
-    diff = _range_diff(start, end, cwd)
-    if start != base and not _applies(diff, base, cwd):
+    if start != base:
+        # The commits between the two would be in neither base_commit nor the patch.
+        after = _range_ends(f"{base}..{end}", cwd)[0] == base
         raise TaskExportError(
-            f"the diff of the --commits range does not apply to {base[:12]}, the commit the session started on"
+            f"the --commits range does not start at {base[:12]}, the commit the session started on; "
+            + (f"use --commits {base[:12]}..{end[:12]}" if after else "its last commit is not based on that one")
         )
+    diff = _range_diff(start, end, cwd)
     prompt = _prompt(events) if include_prompt else ""
     row: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -287,6 +276,9 @@ def session_to_task(
         f"  Base {base[:12]}, {diff.files} changed and {diff.test_files} test files, "
         f"{len(fixed)} tests to fix, {len(passing)} to keep passing"
     )
+    if diff.sensitive:
+        # As JSON, so a name cannot write control characters to the terminal.
+        summary += "\n  Files that can hold secrets, not redacted: " + ", ".join(map(json.dumps, diff.sensitive))
     if not prompt:
         summary += "\n  Without a problem statement: " + (
             "no prompt was recorded" if include_prompt else "pass --include-prompt to add the first prompt"

@@ -3036,7 +3036,9 @@ agent-strace export <session-id> --format task --commits origin/main..HEAD --inc
 **The line holds the reference patch and the test patch.** Do not put it
 anywhere the agent that is replayed can read it. `--split` with `--output
 task.jsonl` writes two files instead: `task.jsonl` is safe to show the agent, and
-`task.grading.jsonl` is for the grader only. Both have the `instance_id`.
+`task.grading.jsonl` is for the grader only. Both have the `instance_id`. Each
+run replaces both files, so give every session its own `--output` and join the
+files afterwards.
 
 | Field | With `--split` | Contents |
 |---|---|---|
@@ -3054,8 +3056,9 @@ task.jsonl` writes two files instead: `task.jsonl` is safe to show the agent, an
 
 - `--commits` is required, because a diff rebuilt from recorded edits misses
   what a shell command changed. The diff starts where the range's branch left
-  the other side, as in a pull request. When that is not the start commit, the
-  diff must also apply to the start commit.
+  the other side, as in a pull request. That must be the commit the session
+  started on, so that `base_commit` with both patches is the end of the range.
+  Any other range is refused, and the error names the one that works, if any.
 - The tests come from the session's own runs of pytest, `go test`, jest or
   vitest, and need output that names each test, such as `pytest -v` or
   `pytest -rA`. They are not run again, so an edit after the last run, or in
@@ -3065,7 +3068,9 @@ task.jsonl` writes two files instead: `task.jsonl` is safe to show the agent, an
   passing, or when the start commit is not in the clone.
 - Uncommitted changes that were there when the session started are not in
   `base_commit`.
-- The patch is the content of the repository. It is not redacted.
+- The patch is the content of the repository. It is not redacted. Changed files
+  that can hold secrets, such as `.env`, are listed on stderr, so check them
+  before you share the task.
 
 `--format otlp-genai` writes OTLP/HTTP JSON that follows the OpenTelemetry
 GenAI semantic conventions, with additive OpenInference attributes: an

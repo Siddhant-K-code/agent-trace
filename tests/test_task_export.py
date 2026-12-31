@@ -177,15 +177,36 @@ class TestRow(TaskCase):
         self.assertEqual(row["test_patch"].count("diff --git"), 1)
 
     def test_the_settings_of_the_user_do_not_change_the_patch(self):
-        self.fix()
+        self.base = self.commit("docs: notes", {"caf\u00e9.md": "one\n\ntwo\n"}, START + 30)
+        self.commit("fix: start at one", {
+            "app.py": FIXED, "tests/test_app.py": TESTS, "caf\u00e9.md": "one\n\nthree\n",
+        }, START + 600)
         self.session()
         expected = self.row()["patch"]
+        self.assertIn('"a/caf\\303\\251.md"', expected)
+        self.assertIn("\n one\n \n-two\n", expected)
         for name, value in (
             ("diff.noprefix", "true"), ("diff.mnemonicPrefix", "true"), ("diff.context", "0"),
             ("color.ui", "always"), ("diff.external", "false"),
+            ("core.quotePath", "false"), ("diff.suppressBlankEmpty", "true"),
         ):
             self.git("config", name, value)
         self.assertEqual(self.row()["patch"], expected)
+
+    @unittest.skipIf(os.name == "nt", "the monitor is a shell script")
+    def test_the_monitor_of_the_clone_does_not_run(self):
+        self.fix()
+        self.session()
+        ran = self.root / "ran"
+        monitor = self.root / "monitor.sh"
+        monitor.write_text(f"#!/bin/sh\necho ran >> '{ran}'\nexit 1\n")
+        monitor.chmod(0o755)
+        self.git("config", "core.fsmonitor", str(monitor))
+        self.git("status")
+        self.assertTrue(ran.exists())  # git does run it here
+        ran.unlink()
+        self.assertEqual(self.row()["outcome"], {"state": "untouched", "days": 14})
+        self.assertFalse(ran.exists())
 
     def test_later_work_on_the_other_side_is_not_in_the_patch(self):
         self.git("checkout", "-q", "-b", "work")
@@ -195,13 +216,37 @@ class TestRow(TaskCase):
         self.session()
         self.assertNotIn("other.md", self.row(commits="main..work")["patch"])
 
-    def test_a_range_that_starts_later_must_apply_to_the_base_commit(self):
-        self.commit("docs: more", {"README.md": "hello\nworld\n"}, START + 300)
+    def test_a_range_that_starts_after_the_start_commit(self):
+        # The fix is in neither base_commit nor the patch, though the patch applies to base_commit.
+        self.commit("fix: start at one", {"app.py": FIXED}, START + 300)
+        end = self.commit("test: total", {"tests/test_app.py": TESTS, "README.md": "hello\nworld\n"}, START + 600)
+        self.session()
+        works = f"{self.base[:12]}..{end[:12]}"
+        self.refused(f"use --commits {works}")
+        self.assertIn("amount = 1", self.row(commits=works)["patch"])
+
+    def test_a_range_that_is_not_based_on_the_start_commit(self):
+        self.git("checkout", "-q", "-b", "work")
+        self.fix()
+        self.git("checkout", "-q", "main")
+        self.base = self.commit("docs: more", {"other.md": "x\n"}, START + 30)
+        self.session()
+        self.refused("its last commit is not based on that one", commits="main..work")
+
+    def test_changed_files_that_can_hold_secrets_are_listed(self):
+        self.commit("fix: start at one", {
+            "app.py": FIXED, "tests/test_app.py": TESTS, ".env": "API_KEY=abc123\n", "tests/.env": "A=b\n",
+        }, START + 600)
+        self.session()
+        code, _, err = self.export()
+        self.assertEqual(code, 0, err)
+        self.assertIn('Files that can hold secrets, not redacted: ".env", "tests/.env"\n', err)
+        self.assertNotIn("abc123", err)
+
+    def test_no_list_without_such_files(self):
         self.fix()
         self.session()
-        self.assertIn("amount = 1", self.row()["patch"])
-        self.commit("docs: again", {"README.md": "hello\nthere\n"}, START + 700)
-        self.refused("does not apply to")
+        self.assertNotIn("secrets", self.export()[2])
 
     def test_the_prompt_is_left_out_with_a_reason(self):
         self.fix()
@@ -256,7 +301,7 @@ class TestRefused(TaskCase):
     def test_no_baseline(self):
         self.fix()
         self.session(before=None)
-        self.refused("no_baseline")
+        self.refused("before the first edit")
 
     def test_no_later_run(self):
         self.fix()
@@ -291,7 +336,7 @@ class TestRefused(TaskCase):
             ("main", "needs both ends"),
             ("--all..main", "plain git revision range"),
             ("main..missing", "not a commit in this clone"),
-            ("main..main", "changes no file"),
+            (f"{self.base}..{self.base}", "changes no file"),
         ):
             with self.subTest(commits=commits):
                 self.refused(reason, *([f"--commits={commits}"] if commits.startswith("-") else ()),
