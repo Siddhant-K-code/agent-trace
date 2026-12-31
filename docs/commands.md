@@ -1645,8 +1645,11 @@ that hooks record for a failed call. Read `outcome` with
 different observations. A conflict or missing reply leaves the outcome
 unknown. When a command runs a test and a separate check, only a unique
 test summary can supply evidence about that test.
-Hooks cut a long reply. A failure still reads `failed` from its exit code,
-but a pass reads unknown, because the cut can hide that no test ran.
+Hooks cut a long reply. A failure still reads `failed` when its exit code
+survives the cut, as an `exit_code` field or a first line such as Claude
+Code's `Exit code 1`. A cut Codex, Gemini, Cursor, Copilot or OpenCode reply
+keeps neither, so it reads unknown. A cut pass reads unknown, because the cut
+can hide that no test ran.
 A request for help, a listing, an option that skips every test or an
 exit-zero option gets no object. A pytest, unittest, `go test -json`,
 Cargo, Jest, Vitest, Mocha, RSpec, Deno or Bun run that reports no passing

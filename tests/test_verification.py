@@ -289,6 +289,11 @@ class VerificationTests(unittest.TestCase):
             (pair(result="Exit code 1", failure=True, truncated=True), ("truncated", "failed", "exit_code")),
             (pair(result="Exit code 1", failure=True, output_truncated=True), ("truncated", "failed", "exit_code")),
             (pair(result="FF... (truncated)", failure=True), ("truncated", "unknown", "none")),
+            (pair(result="FF... (truncated)", exit_code=1), ("truncated", "failed", "exit_code")),
+            (pair(result="1 failed in 0.01s", stderr="warning... (truncated)", is_error=True),
+             ("truncated", "unknown", "none")),
+            # Only the command itself says so here, and its summary is cut.
+            (pair(result="Exit code 1\nFF... (truncated)"), ("truncated", "unknown", "none")),
             (pair(result="Exit code 5\n... (truncated)", failure=True), ("truncated", "unknown", "none")),
             (pair(command="cd src && pytest", result="Exit code 1\nFF... (truncated)", failure=True),
              ("truncated", "unknown", "none")),

@@ -366,8 +366,10 @@ def verification_for(events: Sequence[TraceEvent], seqs: Sequence[int]) -> dict[
         outcome, source = "unknown", "none"
         if reply in ("recorded", "truncated") and not result.redacted:
             outcome, source = _outcome(shape, label, result, summary_only=summary_only)
-            # A cut reply can hide that no test ran, so it never shows a pass.
-            if reply == "truncated" and (outcome, source) != ("failed", "exit_code"):
+            # A cut reply can hide that no test ran, so it never shows a pass. It shows a failure only
+            # when the tool reported one, because a command can print an exit line of its own.
+            if reply == "truncated" and ((outcome, source) != ("failed", "exit_code")
+                                         or tool_result_status(result, read_exit_text=False)[0] != "failed"):
                 outcome, source = "unknown", "none"
         if summary_only and source != "runner_summary":
             continue
