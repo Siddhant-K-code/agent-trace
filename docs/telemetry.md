@@ -16,6 +16,12 @@ runs and temporary home directories remain disabled by default to avoid
 throwaway installation identifiers; see
 [Throwaway environments](#throwaway-environments).
 
+The [update check](security.md#update-check), which asks PyPI once a day
+whether a newer agent-strace is out, is separate and is not telemetry: it
+sends no event and no identifier. `agent-strace telemetry disable` leaves it
+on; turn it off with `agent-strace update --disable-check`,
+`AGENT_STRACE_NO_UPDATE_CHECK=1` or `DO_NOT_TRACK=1`.
+
 ## When sending starts
 
 The CLI shows its notice once per installation, in the first of these places

@@ -74,6 +74,7 @@ from .store import (
     RefusedSessionError,
     TraceStore,
 )
+from .style import style_for
 from .working_tree import WorkingTreeReport, session_working_tree
 
 CAPTURE_MATRIX_RESOURCE = "capture_matrix.json"
@@ -617,13 +618,24 @@ def _working_tree_text(working_tree: WorkingTreeReport) -> str:
     return f"{count} file{'s' if count != 1 else ''} changed with no file event"
 
 
+_STATUS_COLOURS = {
+    EvidenceHealthStatus.HEALTHY: "green",
+    EvidenceHealthStatus.PARTIAL: "yellow",
+    EvidenceHealthStatus.UNKNOWN: "yellow",
+    EvidenceHealthStatus.INVALID: "red",
+}
+
+
 def format_health_text(report: HealthReport, out: TextIO) -> None:
+    """Write the text report. Colour only when *out* is a terminal."""
     result = report.result
+    s = style_for(out)
     w = out.write
-    w(f"Evidence health: {result.status.value}\n")
-    w(f"Session:   {report.session_id}\n")
+    status = result.status.value
+    w(f"Evidence health: {s.paint(status, 'bold', _STATUS_COLOURS.get(result.status, 'yellow'))}\n")
+    w(f"Session:   {s.dim(report.session_id)}\n")
     if report.retention_warning:
-        w(f"WARNING: {report.retention_warning}\n")
+        w(f"{s.paint('WARNING:', 'bold', 'yellow')} {report.retention_warning}\n")
     provider = result.provider or "unknown"
     if report.provider.source:
         provider += f" (from {_SOURCE_LABELS[report.provider.source]})"

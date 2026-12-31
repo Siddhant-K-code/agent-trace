@@ -181,6 +181,7 @@ from .validation_commands import (
 )
 from .stated_purpose import describes_test, is_intent_marker, session_goal
 from .store import TraceStore, validate_stored_id
+from .style import pad, style_for
 from .tickets import (
     MAX_CHANGE_TICKETS,
     MAX_SUBJECT_CHARS,
@@ -3244,22 +3245,30 @@ def _signature_lines(signatures: Sequence[CheckpointSignature]) -> list[str]:
     return lines
 
 
+_TEXT_STATUS_COLOURS = {
+    "present": "green", "partial": "yellow", "missing": "red", "inconclusive": "gray",
+}
+
+
 def format_text(report: ReviewReport, out: TextIO) -> None:
+    """Write the text report. Colour only when *out* is a terminal."""
+    s = style_for(out)
     w = out.write
     headline, detail = _headline(report)
     if headline:
         w(f"{headline}. {detail}\n\n")
-    w(f"Reviewability: {'pass' if report.passed else 'fail'}\n")
+    verdict = s.paint("pass", "bold", "green") if report.passed else s.paint("fail", "bold", "red")
+    w(f"Reviewability: {verdict}\n")
     w(f"Branch:    {inert(report.branch or 'unknown')}\n")
     if report.sessions:
         for linked in report.sessions:
-            w(f"Session:   {inert(linked.session_id)} ({LINK_LABELS[linked.link]})\n")
+            w(f"Session:   {s.dim(inert(linked.session_id))} ({LINK_LABELS[linked.link]})\n")
             _write_goal(report, linked.session_id, w)
     else:
         w(f"Session:   none ({LINK_LABELS['none']})\n")
     for linked in report.refused:
         label = LINK_LABELS.get(linked.link, linked.link)
-        w(f"Refused:   {inert(linked.session_id)} ({inert(label)}; --strict-links)\n")
+        w(f"{s.red('Refused:')}   {inert(linked.session_id)} ({inert(label)}; --strict-links)\n")
     w(f"Evidence:  {report.evidence}\n")
     w(f"Threshold: {report.threshold.describe().replace('`', '')} ({report.threshold.source})\n\n")
     if detail and not headline:
@@ -3278,8 +3287,10 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
             w(f"  {line}\n")
         w("\n")
     for finding in report.findings:
-        mark = "  FAIL" if report.threshold.fails(finding) else ""
-        w(f"{finding.label:<16} {finding.status:<13} {finding.confidence:<7}{mark}\n")
+        mark = f"  {s.paint('FAIL', 'bold', 'red')}" if report.threshold.fails(finding) else ""
+        colour = _TEXT_STATUS_COLOURS.get(finding.status)
+        status = pad(finding.status, 13, s.paint(finding.status, colour) if colour else finding.status)
+        w(f"{finding.label:<16} {status} {finding.confidence:<7}{mark}\n")
         w(f"  {inert(finding.detail)}\n")
         paths = _scope_paths(finding)
         if paths:
