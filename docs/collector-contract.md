@@ -585,6 +585,11 @@ Git object IDs. The three numeric fields are plain decimal integers from
 1 through 9007199254740991. `ci` is `success`, `failure`, `pending` or
 `inconclusive`. `event` is `pull_request`, `push` or `other`.
 The IDs can identify a project. Only send them with explicit consent.
+`agent-strace server`, in this and earlier versions, redacts each stored
+event: it keeps this object but stores `commit` and `tree` as
+`[REDACTED:hex-token]` and marks the event `redacted`. A server started
+with `AGENT_TRACE_NO_REDACT=1` keeps them, and stops redacting secrets in
+every other field too.
 
 The client compares the state captured on the linked call and result.
 This says nothing about changes between or after those snapshots, such
