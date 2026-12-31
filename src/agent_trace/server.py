@@ -791,7 +791,7 @@ class CollectorHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _read_body(self, limit: int | None = None) -> bytes | None:
+    def _read_body(self) -> bytes | None:
         """Return the request body, or None after an error reply.
 
         :func:`read_request_body` decides from the headers, before it reads
@@ -799,12 +799,11 @@ class CollectorHandler(BaseHTTPRequestHandler):
         closes the connection, so a body left unread is never parsed as the
         next request.
         """
+        limit = self._max_body_bytes
+        if urlparse(self.path).path.rstrip("/") == "/evidence":
+            limit = min(limit, evidence_contract.MAX_BYTES)
         try:
-            return read_request_body(
-                self.headers, self.rfile,
-                self._max_body_bytes if limit is None else min(limit, self._max_body_bytes),
-                reader="collector",
-            )
+            return read_request_body(self.headers, self.rfile, limit, reader="collector")
         except BodyRefused as refusal:
             return self._refuse_body(refusal.status, {"error": refusal.message})
 
@@ -1155,7 +1154,7 @@ class CollectorHandler(BaseHTTPRequestHandler):
             self._send_json(401, {"error": "Unauthorized"})
             return
         path = urlparse(self.path).path.rstrip("/")
-        body = self._read_body(evidence_contract.MAX_BYTES if path == "/evidence" else None)
+        body = self._read_body()
         if body is None:
             return
 
