@@ -29,7 +29,7 @@ from .global_scope import _SSH_HOST_ALIASES, normalize_origin
 from .masked_exit import _substitution_bodies, shell_script
 from .models import EventType, TraceEvent, usable_object, usable_text
 from .sensitive_paths import CAPTURE_CONFIG_PATTERNS, SENSITIVE_PATTERNS, is_sensitive_path, path_readings
-from .session_paths import SLASH_COMMAND_TOOLS, runs_command
+from .session_paths import SLASH_COMMAND_TOOLS, runs_command, session_cwd
 from .shell_split import _FD_MARK, _lex, _operators, command_segments, is_break, is_operator
 
 DEFAULT_SENSITIVE_READ_WINDOW: int = 10
@@ -65,7 +65,7 @@ _HTTP_URL_IN_TEXT_RE = re.compile(
 _ANY_HTTP_WS_URL_RE = re.compile(
     rf"(?:https?|wss?)://(?:[^{_URL_EXCLUDED_CHARS}]|\[[^\s<>\"'\[\]]*\])+", re.IGNORECASE,
 )
-_URL_TRAILING_STRIP = ".,;:!?)'\"`*，。；：！？）》」』】"
+_URL_TRAILING_STRIP = ".:!?"
 _URL_WRAP_PAIRS = {
     "(": ")", "[": "]", "{": "}", '"': '"', "'": "'", "`": "`",
     "（": "）", "「": "」", "『": "』", "《": "》", "【": "】",
@@ -798,6 +798,7 @@ _HTTPIE_FILE_ITEM_RE = re.compile(r"^[^=@:]+(?:=|:?=)?@(.+)$")
 _HTTPIE_QUERY_ITEM_RE = re.compile(r"^[^=@:]+==")
 _NC_SHORT_VALUES = "GIOXegiopqswxPmbKTV"
 _NCAT_SHORT_VALUES = _NC_SHORT_VALUES + "c"
+_NC_PORTS_RE = re.compile(r"[0-9]+(?:-[0-9]+)?(?:,[0-9]+(?:-[0-9]+)?)*")
 _NC_LONG_VALUES = _words(
     "--exec --sh-exec --lua-exec --source-port --source --wait --delay --proxy --proxy-type --proxy-auth"
     " --output --append-output --max-conns --allow --deny --allowfile --denyfile"
@@ -1004,7 +1005,10 @@ def _parse_netcat(words: Sequence[str], stdin_files: Sequence[str]) -> _SegmentE
     if parsed.seen & {"-l", "--listen"} or not parsed.positionals:
         return _SegmentEffect()
     raw = _file_uploads(stdin_files) if stdin_files and "-z" not in parsed.seen else ()
-    return _effect([_sanitize_host(parsed.positionals[0], allow_single_label=True)], raw)
+    # The host is the last word before the port(s), so a value read as a positional is never taken for it.
+    pos = parsed.positionals
+    host = next((w for w in reversed(pos[:-1] if len(pos) > 1 else pos) if not _NC_PORTS_RE.fullmatch(w)), "")
+    return _effect([_sanitize_host(host, allow_single_label=True)], raw)
 
 
 def _ssh_host(spec: str) -> str | None:
@@ -1160,15 +1164,15 @@ def _normalize_checkout_remotes(remote_urls: Mapping[str, str]) -> dict[str, str
 class _GitContext:
     """Per-session git remote lookup from session evidence and review checkout remotes."""
 
-    def __init__(self, meta: Any, load_checkout_remotes: Any) -> None:
+    def __init__(self, meta: Any, load_checkout_remotes: Any, session_cwd: str = "") -> None:
         self._meta = meta
         self._load_checkout_remotes = load_checkout_remotes
         self._origin_loaded = False
         self._origin_host: str | None = None
         self.session_remotes: dict[tuple[str, str], str] = {}
+        self._cwd_key = posixpath.normpath(session_cwd) if session_cwd.startswith("/") else ""
 
-    @staticmethod
-    def _repo_key(git_cwd: str) -> str:
+    def _repo_key(self, git_cwd: str) -> str:
         if not git_cwd:
             return ""
         clean = git_cwd.replace("\\", "/")
@@ -1176,7 +1180,8 @@ class _GitContext:
             rest = posixpath.normpath(clean[2:]) if clean.startswith("~/") else "."
             return "~" if rest == "." else f"~/{rest}"
         norm = posixpath.normpath(clean)
-        return "" if norm == "." else norm
+        # A cd or -C back to the directory the session started in is the checkout.
+        return "" if norm == "." or norm == self._cwd_key else norm
 
     def set_session_remote(self, remote_name: str, host: str, git_cwd: str = "") -> None:
         self.session_remotes[(self._repo_key(git_cwd), remote_name)] = host
@@ -1695,7 +1700,7 @@ class _SessionTracker:
             usable_text(getattr(meta, "session_id", "")) or usable_text(getattr(session, "session_id", ""))
             or next((e.session_id for e in events if isinstance(e.session_id, str) and e.session_id), "")
         )
-        self._git_ctx = _GitContext(meta, self._get_checkout_remotes)
+        self._git_ctx = _GitContext(meta, self._get_checkout_remotes, session_cwd(events))
         self._proxy_mcp, self._start_named_mcp, start_mcp_hosts = _session_start_mcp(events)
         self._call_index, self._last_sensitive = 0, None
         self._seen_hosts, self._mcp_called, self._calls_by_id, self._calls_by_req = set(), set(), {}, {}

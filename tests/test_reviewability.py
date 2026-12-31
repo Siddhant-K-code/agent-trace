@@ -5387,6 +5387,32 @@ class TestNetworkScope(_StoreCase):
             })
             self.assertNotIn("recorded-cwd.example", json.dumps(ci_network))
 
+    def test_network_coexists_with_unrecorded_change_in_scope_facts(self):
+        from agent_trace.working_tree import UnrecordedChange, WorkingTreeReport
+
+        b = _Builder(self.store, "netunrec001a")
+        b.prompt()
+        b.tool("Bash", result="exit_code: 0", command="curl https://api.example/v1")
+        b.tool("Bash", result="exit_code: 0", command="pytest -q")
+        sid = b.save()
+        fake_wt = WorkingTreeReport(
+            compared=True,
+            unavailable="",
+            unrecorded=(UnrecordedChange(path="invoice.py", added=1, removed=0),),
+        )
+        with patch("agent_trace.reviewability.session_working_tree", return_value=fake_wt):
+            report = self.report(sid)
+        scope = self.finding(report, "scope")
+        keys = list(scope.facts)
+        self.assertIn("unrecorded_change", scope.facts)
+        self.assertIn("network", scope.facts)
+        self.assertLess(keys.index("unrecorded_change"), keys.index("network"))
+        out = io.StringIO()
+        format_text(report, out)
+        text = out.getvalue()
+        self.assertIn("Changed during the session with no recorded write: invoice.py", text)
+        self.assertIn("Network hosts: api.example (shell)", text)
+
 
 if __name__ == "__main__":
     unittest.main()

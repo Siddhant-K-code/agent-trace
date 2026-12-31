@@ -644,6 +644,7 @@ Not detected:
 - URLs built from shell variables, environment files, config files, or scripts
   read from stdin (uploads targeting a shell variable still appear in `uploads`
   with host `"unknown"`)
+- a push to a named remote after `cd` into another directory
 - reviews built from [review notes](#review-notes), which do not carry raw
   session events (`facts.network` is absent and `change-record.json` sets
   `network` to `null`)
