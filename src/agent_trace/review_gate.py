@@ -1496,12 +1496,14 @@ def build_change_record(
     sessions = [dict(session) for session in sessions]
     evidence = {}
     dependencies = None
+    network = None
     actions: Sequence[Mapping[str, Any]] = ()
     for finding in report.findings:
         section, question = CHANGE_SECTIONS[finding.name]
         facts = dict(finding.facts)
         if finding.name == "scope":
             dependencies = facts.pop("dependencies", None)
+            network = facts.pop("network", None)
         elif finding.name == "stewardship":
             actions = facts.get("forge_actions", ())
         evidence[section] = {
@@ -1551,6 +1553,7 @@ def build_change_record(
         },
         "evidence": evidence,
         "dependencies": dependencies,
+        "network": network,
         "approval": approval,
         "gate": gate,
         "maps_to": {

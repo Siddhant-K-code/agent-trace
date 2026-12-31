@@ -36,7 +36,7 @@ Each finding has a status, a confidence, and the source of its evidence.
 | Finding | What it checks | Source |
 |---|---|---|
 | Rationale | Whether the original request was captured | `user_prompt` events. Counts only. Prompt text is never printed. |
-| Scope | Files written vs files a prompt named or the session read; [numeric and time-zone warnings](#numeric-and-time-zone-changes) | File and edit tool events, shell redirection targets, prompt path mentions, file reads, shell read targets |
+| Scope | Files written vs files a prompt named or the session read; [numeric and time-zone warnings](#numeric-and-time-zone-changes); [network activity](#network-activity) | File and edit tool events, shell redirection targets, prompt path mentions, file reads, shell read targets, fetch and remote MCP calls |
 | Validation | Tests and checks run inside the session, with exit codes or the test runner's own summary, and the agent's claims that tests passed | Shell tool calls and their linked results, and the agent's replies. CI is read only with [`--ci-checks`](#check-test-claims-against-ci), and a coverage report only with [`--coverage`](#find-changed-files-no-test-ran). |
 | Stewardship | Human turns, interventions after the agent started, approval decisions, pull requests the session approved or merged | `user_prompt` events, approval requests, recorded permission modes, shell and MCP tool calls |
 | Evidence health | Capture gaps, redaction state, provider limits, and how the session was linked | [`health`](evidence-health.md), [capture matrix](capture-matrix.md), session link |
@@ -562,6 +562,93 @@ listed, and neither is an `// indirect` line of `go.mod`. Not read either are
 `replace` in `go.mod`, `overrides` and `resolutions` in `package.json`,
 `[patch]` in `Cargo.toml`, and Maven plugins, though the dependencies of a
 plugin are listed.
+
+### Network activity
+
+Scope lists the external hosts, remote MCP servers, outbound uploads, and
+high-severity alerts observed in the linked sessions. Review never contacts
+any remote host or reads the contents of uploaded files; it inspects recorded
+session events (resolving named git remotes from `attribution.git_repo`,
+session `git remote add`/`set-url` commands, and the review checkout's remotes,
+omitting unknown remote names, and reading a bounded `.mcp.json` from the
+review checkout root when resolving MCP server URLs).
+
+```text
+High-severity network alerts (warning only): read private_key then new host paste.example.net via shell (1 call later, events e12 -> e13)
+Network hosts outside allowlist: paste.example.net (shell)
+Network hosts (allowed): api.github.com (fetch), mcp.corp.example (mcp)
+Network uploads: paste.example.net (file, sensitive: private_key, event e13)
+```
+
+High-severity alerts print first when a session reads or directly uploads a
+sensitive file (such as a private key, `.env`, or credential store) and
+contacts a previously unseen non-loopback host within 10 tool calls. When
+`review.network.allow` is configured and
+at least one host falls outside the allowlist, hosts split into
+`Network hosts outside allowlist` followed by `Network hosts (allowed)`.
+Without an allowlist, or when every host is allowed, `Network hosts` lists all
+destinations with unexpected hosts first. Text and Markdown preview up to 5
+items per line with a count of omitted items.
+
+JSON records the summary in `facts.network` on the Scope finding, and
+`change-record.json` moves it to the top-level `network` field. When no network
+activity, upload, or alert is recorded, `facts.network` is omitted and
+`change-record.json` sets `network` to `null`. Every list is capped at 200
+entries (`MAX_LISTED = 200`), and each matching `*_count` field holds the full
+count before truncation:
+
+| Field | Holds |
+|---|---|
+| `destinations` | each reached host as `{host, tools, expected, calls}`, with unexpected hosts first. `tools` is a subset of `fetch`, `shell`, and `mcp`. `destinations_count` is the full count. |
+| `by_tool` | hosts grouped under the observed categories (`fetch`, `shell`, `mcp`), unexpected hosts first |
+| `unexpected_hosts` | hosts outside `review.network.allow`. `unexpected_hosts_count` is the full count. |
+| `uploads` | each detected upload as `{event_id, session_id, tool, host, kind, sensitive_label, expected}`. `sensitive_label` is a fixed category label when the upload references a sensitive file, else `null`. `uploads_count` is the full count. |
+| `alerts` | each sensitive-read-then-new-host alert as `{severity, kind, host, tool, sensitive_label, read_event_id, request_event_id, calls_between, expected, session_id}`. `alerts_count` is the full count. |
+| `allow` | normalized `review.network.allow` patterns applied to the session |
+| `window` | tool-call window between a sensitive read and a new host (default `10`) |
+
+Only normalized hostnames or IP literals are reported (unresolvable upload
+targets, such as shell variables, record `"unknown"` in `uploads` and are
+omitted from `destinations` and `unexpected_hosts`). Review never prints or
+writes URL paths, query strings, credentials or userinfo, request bodies, shell
+commands, or raw file names. Sensitive file matches record only a fixed category
+label.
+
+Network activity is warning-only. It never changes Scope's status, confidence,
+or detail, and never fails the review gate, even when high-severity alerts are
+present.
+
+To mark expected hosts, set `review.network.allow` in `.agent-strace.yaml` (see
+[Threshold](#threshold)):
+
+```yaml
+review:
+  network:
+    allow:
+      - api.github.com
+      - "*.corp.example"
+```
+
+Detected:
+
+- fetch tool calls (such as `WebFetch`, `fetch`, and similar URL-taking tools)
+- remote MCP servers (HTTP, SSE, or WebSocket URLs recorded in session start or
+  MCP tool metadata, or in a bounded `.mcp.json` at the review checkout root)
+- shell network and upload commands: `curl`, `wget`, `http`, `nc`, `ssh`, `scp`,
+  `rsync`, `gh api`, `gh gist create`, and non-origin `git push` or `git remote add`
+
+Not detected:
+
+- network calls made inside arbitrary scripts or binaries (such as `python`,
+  `node`, `go run`, or compiled executables)
+- URLs built from shell variables, environment files, config files, or scripts
+  read from stdin (uploads targeting a shell variable still appear in `uploads`
+  with host `"unknown"`)
+- a push to a named remote after `cd` into another directory
+- reviews built from [review notes](#review-notes), which do not carry raw
+  session events (`facts.network` is absent and `change-record.json` sets
+  `network` to `null`)
+- uncaptured sessions or redacted tool arguments
 
 ### Changes to the files that control capture
 
@@ -1488,16 +1575,22 @@ review:
   findings: [rationale, validation]
   numeric:
     paths: ["src/payments/**"]   # optional warning filter
+  network:
+    allow:                       # optional expected-host allowlist
+      - api.github.com
+      - "*.corp.example"         # quote wildcards in YAML
 ```
 
 `.agent-strace.yml` and `.agent-strace.json` also work. `--fail-on`,
 `--min-confidence`, `--findings`, and `--config` override the file.
 
 The config fails closed. An empty or null value, an empty list, an unknown key,
-a nested mapping other than `review.numeric`, or any unsupported YAML is
-an error (exit `2`). The optional `review.numeric.paths` accepts an empty list to
-check all supported paths. Only the literal value `none`, on its own, turns
-failures off.
+a nested mapping other than `review.numeric` or `review.network`, or any
+unsupported YAML is an error (exit `2`). The optional `review.numeric.paths`
+accepts an empty list to check all supported paths, and `review.network.allow`
+accepts an empty list when no allowlist is set. Quote wildcard entries such as
+`"*.corp.example"` in YAML because an unquoted `*` starts a YAML alias. Only
+the literal value `none`, on its own, turns failures off.
 
 Exit codes: `0` pass, `1` threshold, cognitive debt or disclosure check
 failed, `2` bad config or unknown session.
@@ -2148,6 +2241,7 @@ artifact's lifetime, [save a copy during the run](#keeping-the-change-record).
 | `agent_involvement` | the linked branch, the evidence state and each linked session: how it was linked and whether that link is strong, where its evidence came from (`trace`, `review_note` or `entire_checkpoint`), the agent, start and end, `driven_by`, its [`tickets`](#tickets), and `source_trace_sha256`. A session from a review note gives the note's commit, match, event count and digests instead; one from Entire gives its checkpoint IDs. With [`--strict-links`](#strict-links), `strict_links` is `true` and `refused_sessions` lists each refused session and its link. |
 | `evidence` | `request`, `scope`, `testing`, `human_oversight` and `evidence_health`, each from one review finding with its status, confidence, source, facts and whether it fails the gate. With [`--ci-checks`](#check-test-claims-against-ci), `testing` holds the CI read on the head commit, and `limits` says CI was read. |
 | `dependencies` | the [dependency changes](#dependency-changes) of the change, moved here from the facts of `evidence.scope`. `null` when review did not know the change's commits. `name`, `new_version` and `purl` fit a CycloneDX component. Take the exact version from the lockfile when the manifest has a range. |
+| `network` | the [network activity](#network-activity) recorded in the linked sessions (hosts, remote MCP servers, uploads, and high-severity alerts), moved here from the facts of `evidence.scope`. `null` when no network activity was recorded or when the report came from a review note. |
 | `approval` | `recorded: false` and the keys to join the forge's approval on. The forge holds the approval. With `--approvals`, the GitHub pull request's approvals as they were when the record was written: see [approvals](#approvals). |
 | `gate` | result, exit code, threshold and failing findings, plus the cognitive debt and disclosure results when those checks are on |
 | `maps_to` | the criteria the record is evidence toward. It is not an attestation that they are met. |
