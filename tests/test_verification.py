@@ -64,6 +64,8 @@ class VerificationTests(unittest.TestCase):
     def test_cannot_recover_missing_output_or_assign_a_background_exit(self):
         for events, state in [
             (pair(result="", exit_code=0), "absent"),
+            # Only an error event keeps its reply in error.
+            (pair(result="", error="Exit code 0", exit_code=0), "absent"),
             (pair(result="[OMITTED]", exit_code=0), "omitted"),
             (pair(result="private... (truncated)", exit_code=0), "truncated"),
             (pair(truncated=True, exit_code=0), "truncated"),
@@ -284,6 +286,9 @@ class VerificationTests(unittest.TestCase):
             (pair(result="", failure=True, content_omitted=True), ("omitted", "unknown", "none")),
             (pair(result="Exit code 1", failure=True, capture="metadata-only"), ("omitted", "unknown", "none")),
             (pair(result="Exit code 1\nFF... (truncated)", failure=True), ("truncated", "unknown", "none")),
+            (pair(result="Exit code 1", failure=True, truncated=True), ("truncated", "unknown", "none")),
+            (pair(result="Exit code 1", failure=True, output_truncated=True), ("truncated", "unknown", "none")),
+            (pair(result="Exit code 1", failure=True, content_preview="[OMITTED]"), ("omitted", "unknown", "none")),
             (pair(result="Exit code 5\nno tests ran", failure=True), ("recorded", "unknown", "none")),
             (pair(command="cd src && pytest", result="Exit code 1", failure=True), ("recorded", "unknown", "none")),
         ]:
@@ -313,10 +318,22 @@ class VerificationTests(unittest.TestCase):
             (("pytest private.py", plain), ("cd sub && pytest private.py", plain), ()),
             (("export X=1; pytest private.py", plain), ("export X=2; pytest private.py", plain), ()),
             (("cd /work && pytest private.py", plain), ("cd /work; pytest private.py", plain), ()),
-            (('eval "$SETUP"; pytest private.py', plain), ('eval "$SETUP"; pytest private.py', plain), ()),
+            # A fresh shell in a given directory: only the expanded setup is unknown.
+            (('eval "$SETUP"; pytest private.py', {"workdir": "/work"}),
+             ('eval "$SETUP"; pytest private.py', {"workdir": "/work"}), ()),
         ]:
             with self.subTest(first=first, second=second, between=between):
                 self.assertEqual(self.comparison(first, second, *between)[0], "unknown")
+        # A shell that keeps its directory keeps a cd that these ran.
+        for between in ("eval 'cd sub'", "source ./env.sh", ". ./env.sh", "builtin source ./env.sh",
+                        "A=1 command . ./env.sh"):
+            with self.subTest(between=between):
+                self.assertEqual(self.comparison(("pytest private.py", plain), ("pytest private.py", plain), between),
+                                 ("unknown", "unknown"))
+        repeated = ('eval "$SETUP"; pytest private.py', {"workdir": "/work"})
+        self.assertEqual(self.comparison(repeated, repeated), ("unknown", "unknown"))
+        repeated = ("export X=1; pytest private.py", {"workdir": "/work"})
+        self.assertEqual(self.comparison(repeated, repeated), ("same", "unknown"))
         # Where the runner ran is unknown after a cd call, so even other arguments read unknown.
         self.assertEqual(self.comparison(("pytest a.py", plain), ("pytest -q a.py", plain), "cd sub"),
                          ("unknown", "unknown"))
@@ -324,8 +341,13 @@ class VerificationTests(unittest.TestCase):
             ("cd /work && pytest private.py", "cd /work && pytest private.py", ("same", "same")),
             ("pytest private.py", "pytest private.py | tail", ("same", "same")),
             ("pytest private.py", "pytest private.py || true", ("same", "same")),
+            ("cd /work && source .venv/bin/activate && pytest private.py",
+             "cd /work && source .venv/bin/activate && pytest private.py", ("same", "unknown")),
+            # The first source could have moved the shell the second starts in.
             ("source .venv/bin/activate && pytest private.py", "source .venv/bin/activate && pytest private.py",
-             ("same", "unknown")),
+             ("unknown", "unknown")),
+            ("set -e; pytest private.py", "set -e; pytest private.py", ("same", "same")),
+            ("python -m pytest private.py", "python -m pytest private.py", ("same", "same")),
         ]:
             with self.subTest(first=first, second=second):
                 self.assertEqual(self.comparison((first, plain), (second, plain)), expected)
@@ -343,6 +365,16 @@ class VerificationTests(unittest.TestCase):
             ("pytest private.py", "uv run pytest private.py"),
             ("uv run pytest private.py", "poetry run pytest private.py"),
             ("pytest private.py", ".venv/bin/pytest private.py"),
+            ("pytest private.py", "python -m pytest private.py"),
+            ("python -m pytest private.py", "python3 -m pytest private.py"),
+            ("pytest private.py", "unset SKIP_SLOW; pytest private.py"),
+            ("pytest private.py", "readonly SKIP_SLOW=1; pytest private.py"),
+            ("pytest private.py", "builtin source env.sh; pytest private.py"),
+            ("pytest private.py", "command export SKIP_SLOW=1; pytest private.py"),
+            ("pytest private.py", "A=1 export SKIP_SLOW=1; pytest private.py"),
+            ("pytest private.py", "printf -v SKIP_SLOW 1; pytest private.py"),
+            ("pytest private.py", "shopt -s expand_aliases\nalias pytest='pytest -k slow'\npytest private.py"),
+            ("pytest private.py", "alias pytest='pytest -k slow'\npytest private.py"),
         ]:
             with self.subTest(first=first, second=second):
                 self.assertEqual(self.comparison((first, plain), (second, plain))[1], "unknown")

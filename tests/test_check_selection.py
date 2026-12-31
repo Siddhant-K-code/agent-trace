@@ -218,6 +218,18 @@ class TestRunnerDirectories(unittest.TestCase):
         reader = SelectionReader("dirs-0001", "/work")
         self.read(reader, "pytest a.py")
         self.assertEqual(self.read(reader, "pytest $(cat list)"), {})
+        # A sourced file can cd, and a shell can keep that for the next call.
+        for setup in ("source env.sh", ". env.sh", "eval 'cd app'", "builtin source env.sh"):
+            with self.subTest(setup=setup):
+                reader = SelectionReader("dirs-0001", "/work")
+                self.assertEqual(self.read(reader, setup + " && pytest a.py"), {"pytest": "/work"})
+                self.assertEqual(self.read(reader, "pytest a.py"), {"pytest": None})
+        # Review reads the same call as before.
+        reader = SelectionReader("dirs-0001", "/work")
+        call = TraceEvent(event_type=EventType.TOOL_CALL, timestamp=1700000001, session_id="dirs-0001",
+                          event_id="000000000001", data={"tool_name": "Bash", "command": "source env.sh"})
+        reader.read(call, "source env.sh")
+        self.assertEqual(set(reader.read(call, "pytest a.py")), {"pytest"})
 
 
 if __name__ == "__main__":

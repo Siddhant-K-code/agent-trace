@@ -102,7 +102,15 @@ class TestSummary(unittest.TestCase):
         events[0].redacted = True
         events[-1].event_type = EventType.ERROR
         summary = summarize(events)
-        self.assertEqual((summary["unclassified"], summary["unknown"], summary["errors"]), (1, 1, 1))
+        # The error is its call's outcome, unknown without an exit code.
+        self.assertEqual((summary["unclassified"], summary["unknown"], summary["errors"]), (1, 2, 1))
+
+    def test_a_hooked_failure_is_a_failed_check_and_its_retry_can_match(self):
+        # Hooks record a failed call, such as a Claude Code PostToolUseFailure, as an error event.
+        events = pair(result="Exit code 1\n1 failed in 0.1s", failure=True) + pair(1, exit_code=0)
+        summary = summarize(events)
+        self.assertEqual((summary["errors"], summary["failed"], summary["passed"]), (1, 1, 1))
+        self.assertEqual(summary["matched_retries"], 1)
 
     def test_an_untrusted_negative_hint_cannot_hide_a_check(self):
         for command in ("pytest private.py", "ruff check ."):

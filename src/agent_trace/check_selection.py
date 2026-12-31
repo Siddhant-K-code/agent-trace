@@ -48,6 +48,7 @@ _FILTERS = {"pytest": frozenset({"-k", "-m"}), "unittest": frozenset({"-k"})}
 # a failed test, so it cannot be one that a later pass hides.
 _NO_TESTS_RAN = {"pytest": frozenset({4, 5, 126, 127}), "unittest": frozenset({5, 126, 127})}
 _NO_RUNNER_RE = re.compile(r"No module named '?pytest(?![\w.])")
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 
 
 @dataclass(frozen=True)
@@ -167,8 +168,14 @@ class SelectionReader:
         found: dict[str, Selection | None] = {}
         self.ran_in = {}
         guarded_cd = False
+        # eval, source and . can run a cd that a shell keeps for later calls.
+        moves_later = False
         preceding = ""
         for words, separator in commands or ():
+            if for_verification and next((
+                word for word in words if word not in ("command", "builtin") and not _ASSIGNMENT.match(word)
+            ), "") in ("eval", "source", "."):
+                moves_later = True
             if words[0] == "cd":
                 # For retry comparisons a failed cd must not look like a known cwd.
                 guarded_cd = for_verification
@@ -202,7 +209,9 @@ class SelectionReader:
             if guarded_cd and separator != "&&":
                 # In "cd dir && prepare; test", test can run even if cd failed.
                 directory = None
-        if given is None and (directory != start or (commands is None and re.search(r"\b(?:cd|pushd|popd)\b", command))):
+        if given is None and (directory != start or moves_later or (
+            commands is None and re.search(r"\b(?:cd|pushd|popd)\b", command)
+        )):
             self._here = None
         if is_redacted(event) or event.data.get("input_truncated") or "PYTEST_ADDOPTS" in command or not isinstance(
             arguments.get("command") or arguments.get("cmd") or event.data.get("command"), str

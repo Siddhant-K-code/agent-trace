@@ -165,7 +165,7 @@ The exact members of `evidence` follow.
 | `chain_ok` | Boolean. Local chain consistent, without an external trust anchor |
 | `ended` | Boolean. The last complete event was a session end |
 | `gaps` | Tool calls with no unique outcome plus unpaired result events |
-| `errors` | Recorded error events, separate from failed check results |
+| `errors` | Recorded error events. One that records a check's outcome also counts in `failed` or `unknown` |
 | `unclassified` | Calls with incomplete check evidence, including multiple runners or a passing test inside a failed shell command. They can overlap classified results and cannot earn retry credit |
 | `passed`, `failed`, `unknown` | Linked locally classified check outcomes |
 | `matched_retries` | Failures followed directly for that runner by a passing comparison with the same recorded command, explicit context fields and literal test selection |
@@ -552,7 +552,7 @@ command or independently establish its outcome from these labels.
 | `reply` | `recorded`, `truncated`, `omitted`, `absent` at the client before projection |
 | `prior_seq` | Integer zero or an earlier tool **call** line number in this session |
 | `invocation` | `same`, `different`, `unknown` for the parsed runner arguments; `same` only in the same known directory and environment |
-| `selection` | `same`, `different`, `unknown` for the literal test selection under the same variables and wrappers |
+| `selection` | `same`, `different`, `unknown` for the literal test selection under the same variables, wrappers and program |
 
 The object has exactly these seven keys. An unknown outcome has source
 `none` or `conflict`. A pass or failure requires a recorded reply and
@@ -569,7 +569,7 @@ in this object.
 
 ### Optional revision evidence
 
-Only a result with a valid `data.verification` can also carry
+Only a result or error line with a valid `data.verification` can also carry
 `data.verification_revision`. Omitting it means no revision report was
 requested or recorded. Its three permitted shapes have exactly the fields
 below. The [illustrative fixture](https://github.com/Siddhant-K-code/agent-trace/blob/main/tests/fixtures/verification-revision.ndjson) combines reports from different options.

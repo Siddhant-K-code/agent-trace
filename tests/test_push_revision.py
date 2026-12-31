@@ -147,3 +147,25 @@ class TestPushRevision(PushCase):
         self.assertFalse(plan.chain_ok)
         self.assertEqual(json.loads(plan.lines[1].text)["data"]["verification_revision"], {"state": "unverified"})
         self.assertNotIn(RUN.commit, plan.lines[1].text)
+
+    def test_an_error_line_carries_revision_evidence(self):
+        # Hooks record a failed call, such as a Claude Code PostToolUseFailure, as an error line.
+        meta = self.make_session("example-0001")
+        events = pair(result="Exit code 1\n1 failed in 0.01s", failure=True)
+        for event in events:
+            event.data["code_state"] = {"version": 1, "duration_ms": 10, "base": RUN.commit, "tree": RUN.tree}
+        events[0].data["code_state"]["files"] = []
+        self.store.append_events(meta.session_id, events)
+        self.save_login("http://127.0.0.1:9")
+        with no_network(), mock.patch.object(revision_evidence, "read_github_run") as read:
+            code, out, err = self.run_push("--verification", "--revision", "--dry-run", "--show")
+        self.assertEqual(code, 0, err)
+        read.assert_not_called()
+        self.assertNotIn("private.py", out)
+        self.assertNotIn("1 failed", out)
+        call, error = [json.loads(line) for line in out.splitlines() if '"seq":' in line]
+        self.assertNotIn("verification_revision", call["data"])
+        self.assertEqual(error["event_type"], "error")
+        fact = error["data"]["verification"]
+        self.assertEqual((fact["outcome"], fact["source"], fact["reply"]), ("failed", "exit_code", "recorded"))
+        self.assertEqual(error["data"]["verification_revision"], {"state": "local", "commit": RUN.commit, "tree": RUN.tree})

@@ -10,8 +10,7 @@ from typing import Sequence
 
 from .check_selection import Selection, SelectionReader, ran_no_tests
 from .event_data import event_arguments
-from .health import tool_evidence_for
-from .hooks import CAPTURE_METADATA_ONLY, CAPTURE_MODE_KEY, OMITTED
+from .health import reply_state, tool_evidence_for
 from .models import EventType, TraceEvent
 from .opencode_shell import shell_evidence
 from .runner_summary import NoPass, output_text, summary_evidence
@@ -74,26 +73,6 @@ def _inspection(label: str, words: tuple[str, ...]) -> bool:
     return label == "vitest" and "list" in args[1:]
 
 
-# hooks.handle_post_tool stores this in place of a failure with no output.
-_NO_FAILURE_TEXT = "tool call failed"
-
-
-def _error_reply(result: TraceEvent) -> str:
-    """Read an error event's capture markers as health reads a result's.
-
-    Hooks record a failed call, such as a Claude Code PostToolUseFailure, as
-    an error event whose text is in ``error``.
-    """
-    data = result.data
-    texts = [data.get(key) for key in ("error", "result", "output", "stdout", "stderr")]
-    if data.get("content_omitted") is True or data.get(CAPTURE_MODE_KEY) == CAPTURE_METADATA_ONLY or OMITTED in texts:
-        return "omitted"
-    if (data.get("output_truncated") is True or data.get("truncated") is True
-            or any(isinstance(text, str) and text.rstrip().endswith("... (truncated)") for text in texts)):
-        return "truncated"
-    return "recorded" if any(text not in (None, "", [], {}, _NO_FAILURE_TEXT) for text in texts) else "absent"
-
-
 @dataclass(frozen=True)
 class _Run:
     call_seq: int
@@ -146,9 +125,22 @@ def _invocation(command: str, label: str) -> tuple[str, ...] | None:
     return match
 
 
-# Builtins that change the variables or the shell a later runner inherits.
-_SHELL_STATE = frozenset({"export", "unset", "source", ".", "declare", "typeset", "eval"})
+# Builtins that change the variables, aliases or command lookup a later runner inherits.
+_SHELL_STATE = frozenset({
+    "export", "unset", "source", ".", "declare", "typeset", "eval", "readonly", "local", "read",
+    "mapfile", "readarray", "let", "alias", "hash", "shopt", "enable",
+})
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _sets_state(words: tuple[str, ...]) -> bool:
+    """True for a bare assignment or a builtin above, also after ``command``, ``builtin`` or an assignment."""
+    rest = list(words)
+    while rest and (_ASSIGNMENT.match(rest[0]) or rest[0] in ("command", "builtin")):
+        rest.pop(0)
+    if not rest:
+        return bool(words) and all(_ASSIGNMENT.match(word) for word in words)
+    return rest[0] in _SHELL_STATE or (rest[0] == "printf" and "-v" in rest)
 
 
 def _setup(command: str, label: str) -> tuple[tuple[tuple[str, ...], ...], tuple[str, ...]] | None:
@@ -156,23 +148,22 @@ def _setup(command: str, label: str) -> tuple[tuple[tuple[str, ...], ...], tuple
 
     That is each other command of the call that sets variables or loads a file
     into the shell, such as ``export`` or ``source``, then the assignments,
-    wrappers and path in front of the runner, such as ``uv run`` or
-    ``.venv/bin/pytest``. A variable or another environment can decide which
-    tests a runner collects or skips.
+    wrappers and program in front of the runner's arguments, such as
+    ``uv run``, ``.venv/bin/pytest`` or ``python3 -m``. A variable or another
+    environment can decide which tests a runner collects or skips.
     """
     commands = [tuple(words) for words, _ in simple_commands(command) or ()]
     runners = [n for n, words in enumerate(commands) if (segment_label(words) or ("",))[0] == label]
     if len(runners) != 1:
         return None
-    state = tuple(words for n, words in enumerate(commands) if n != runners[0] and (
-        words[0] in _SHELL_STATE or all(_ASSIGNMENT.match(word) for word in words)
-    ))
+    state = tuple(words for n, words in enumerate(commands) if n != runners[0] and _sets_state(words))
     if any(word.startswith("~") or any(c in word for c in "$`*?[]{}") for words in state for word in words):
         return None
     words = commands[runners[0]]
     rest = strip_prefixes(words)
-    path = tuple(rest[:1]) if rest and "/" in rest[0] else ()
-    return state, (*words[:len(words) - len(rest)], *path)
+    # The program: pytest, python -m pytest and .venv/bin/pytest can each
+    # start another interpreter with other plugins.
+    return state, (*words[:len(words) - len(rest)], *rest[:1])
 
 
 def _compare_invocation(prior: _Run, run: _Run) -> str:
@@ -328,7 +319,7 @@ def verification_for(events: Sequence[TraceEvent], seqs: Sequence[int]) -> dict[
         invocation = _invocation(command, label)
         run = _Run(seqs[index], end, invocation, selected.get(label) if invocation else None,
                    reader.ran_in.get(label), _setup(command, label))
-        reply = link.reply or _error_reply(result)
+        reply = link.reply or reply_state(result)
         outcome, source = "unknown", "none"
         if reply == "recorded" and not result.redacted:
             outcome, source = _outcome(shape, label, result, summary_only=summary_only)
