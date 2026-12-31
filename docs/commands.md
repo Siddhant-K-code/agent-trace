@@ -1683,6 +1683,8 @@ its tool names an absolute one. A call between the two runs that sets a
 variable, alias or function leaves both unknown, unless the tool records
 a directory for each call and so starts each in a fresh shell. A shell
 function in a call of its own, such as `conda activate`, goes undetected.
+If a test file was edited, moved or deleted between the two runs, `selection`
+reads `unknown`. An edit made by a script or by a `git` command goes undetected.
 The runner arguments alone cannot prove which tests ran on which revision.
 
 Remove `--dry-run --show` only after reviewing what would be sent and

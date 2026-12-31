@@ -381,6 +381,40 @@ class VerificationTests(unittest.TestCase):
         for repeated in ("SKIP_SLOW=1 pytest private.py", "uv run pytest private.py"):
             self.assertEqual(self.comparison((repeated, plain), (repeated, plain)), ("same", "same"))
 
+    def test_a_test_edited_before_its_retry_is_not_the_same_selection(self):
+        def edit(path, **args):
+            return {"tool_name": "Edit", "arguments": {"file_path": path, **args}}
+
+        def shell(command):
+            return {"tool_name": "Bash", "command": command}
+
+        cwd = "/home/me/tests/app"
+        for call, expected in [
+            (edit("/home/me/tests/app/tests/test_pay.py", new_string="assert True"), "unknown"),
+            (edit("tests/conftest.py"), "unknown"),
+            (edit("tests/expected.json"), "unknown"),
+            (shell("sed -i 's/100/90/' tests/test_pay.py"), "unknown"),
+            (shell("rm tests/test_pay.py"), "unknown"),
+            (shell("rm -rf tests"), "unknown"),
+            (shell("cp /tmp/test_pay.py tests"), "unknown"),
+            (edit("/home/me/tests/app/src/pay.py"), "same"),
+            (shell("sed -i 's/100/90/' src/pay.py"), "same"),
+            (shell("ls > tests/files.log"), "same"),
+            ({"tool_name": "Read", "arguments": {"file_path": "tests/test_pay.py"}}, "same"),
+        ]:
+            with self.subTest(call=call):
+                between = pair(1)
+                between[0].data = call
+                between[1].data = {"tool_name": call["tool_name"], "result": "ok"}
+                start = TraceEvent(event_type=EventType.SESSION_START, timestamp=1700000000,
+                                   session_id="example-0001", event_id="start", data={"cwd": cwd})
+                run = "pytest tests/test_pay.py"
+                fact = reports([start, *pair(command=run, exit_code=1), *between, *pair(2, run, exit_code=0)])[6]
+                self.assertEqual((fact["outcome"], fact["invocation"], fact["selection"]), ("passed", "same", expected))
+        # The run's own call can change the test after it ran.
+        first = pair(command="pytest a.py; rm tests/test_b.py", result="1 failed in 0.01s")
+        self.assertEqual(reports(first + pair(1, "pytest a.py"))[3]["selection"], "unknown")
+
     def test_other_commands_before_the_runner_must_match(self):
         plain = {}
         # A shell function such as conda activate can change the environment.

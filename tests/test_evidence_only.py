@@ -54,6 +54,14 @@ class TestSummary(unittest.TestCase):
             self.assertEqual(summary["clean_retries"], 0)
             self.assertNotIn("secret", json.dumps(summary))
 
+    def test_a_test_edited_before_its_retry_earns_no_credit(self):
+        for path, matched in (("tests/test_secret.py", 0), ("src/secret.py", 1)):
+            between = edit()
+            between.data = {"path": path}
+            events = cases()
+            summary = summarize(events[:2] + [between] + events[2:])
+            self.assertEqual((summary["failed"], summary["passed"], summary["matched_retries"]), (1, 1, matched))
+
     def test_fixture_and_no_transitive_credit(self):
         events = cases() + [edit(), ending()]
         fixture = Path(__file__).parent / "fixtures" / "evidence-only.json"
