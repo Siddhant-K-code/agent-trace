@@ -2391,7 +2391,7 @@ def push_store(store: TraceStore, settings: Settings, out, err, done: list[str],
         return 0 if failed + not_sent == 0 else 1
 
 
-def evidence_body(store: TraceStore, meta: SessionMeta) -> dict:
+def evidence_body(store: TraceStore, meta: SessionMeta, *, review: dict[str, list[int]] | None = None) -> dict:
     """Build a report directly from a frozen prefix. Skip the session metadata projection."""
     from .evidence_only import envelope, project
     from .evidence_contract import valid_envelope
@@ -2411,7 +2411,7 @@ def evidence_body(store: TraceStore, meta: SessionMeta) -> dict:
         ]
         if any(validate_optional_tenant_id(event.tenant_id) not in ("", tenant) for event in events):
             raise _Unreadable("inconsistent tenant")
-        body = envelope(project(events, [seq for seq, _ in records], chain_ok=chain.ok))
+        body = envelope(project(events, [seq for seq, _ in records], chain_ok=chain.ok, review=review))
         if valid_envelope(body) and body["session_id"] != session_id:
             return body
     except (_Unreadable, OSError, ValueError, TypeError, KeyError, RecursionError, OverflowError):
@@ -2420,7 +2420,7 @@ def evidence_body(store: TraceStore, meta: SessionMeta) -> dict:
     raise PushError("cannot summarize this recording, check the local event file and size limits")
 
 
-def _send_evidence(store, sid, settings, out, err, *, dry_run, show, clock, opener):
+def _send_evidence(store, sid, settings, out, err, *, dry_run, show, explain, clock, opener):
     from .login import project_fallback, session_project
 
     try:
@@ -2438,12 +2438,17 @@ def _send_evidence(store, sid, settings, out, err, *, dry_run, show, clock, open
             raise PushError("sign in to a compatible collector before uploading")
         if _choice(settings.projects, root) is not True or not project_allows_upload(Path(root), settings.endpoint):
             raise PushError("the recorded project is not enabled for this collector")
-    body = evidence_body(store, meta)
+    review = {} if dry_run and explain else None
+    body = evidence_body(store, meta, review=review)
     raw = json.dumps(body, allow_nan=False)
     if dry_run:
         out.write("Dry run: one evidence summary, zero events. A real upload generates a new case code.\n")
         if show:
             out.write(raw + "\n")
+        if review is not None:
+            from .evidence_only import review_notes
+
+            err.write(review_notes(body["evidence"], review))
         return 0
     client = Client(settings.endpoint, settings.key, opener, clock)
     uploader = Uploader(client, clock or Clock(), err)
@@ -2464,12 +2469,15 @@ def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=Non
     out, err = _Redacting(sys.stdout), _Redacting(sys.stderr)
     dry_run = bool(getattr(args, "dry_run", False))
     show = bool(getattr(args, "show", False))
+    explain = bool(getattr(args, "explain", False))
     verification = bool(getattr(args, "verification", False))
     run_url = getattr(args, "github_run", None)
     revision = bool(getattr(args, "revision", False)) or run_url is not None
     done: list[str] = []
     try:
         evidence_id = getattr(args, "evidence_only", None)
+        if explain and (evidence_id is None or not dry_run):
+            raise PushError("--explain requires --evidence-only SESSION_ID and --dry-run", EXIT_USAGE)
         if evidence_id is not None and (verification or revision or getattr(args, "push_action", None)
                                         or getattr(args, "all_stores", False) or getattr(args, "discover", None)):
             raise PushError("--evidence-only takes one session and cannot be combined with other modes", EXIT_USAGE)
@@ -2517,7 +2525,7 @@ def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=Non
                 raise PushError("uploads are disabled by project configuration")
             if evidence_id is not None:
                 return _send_evidence(store, evidence_id, settings, out, err, dry_run=dry_run, show=show,
-                                      clock=clock, opener=opener)
+                                      explain=explain, clock=clock, opener=opener)
             stores = [(store, None)]
 
         github_run = None

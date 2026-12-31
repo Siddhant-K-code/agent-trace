@@ -19,7 +19,7 @@ except ImportError:
     from tests.test_verification import pair
 
 from agent_trace import cli, push
-from agent_trace.evidence_only import envelope, project
+from agent_trace.evidence_only import envelope, project, review_notes
 from agent_trace.models import EventType, TraceEvent
 
 SID = "example-0001"
@@ -53,6 +53,29 @@ class TestSummary(unittest.TestCase):
             self.assertEqual((summary["later_edits"], summary["stale_passes"], summary["ended"]), (1, 1, True))
             self.assertEqual(summary["clean_retries"], 0)
             self.assertNotIn("secret", json.dumps(summary))
+
+    def test_local_snapshot_diagnostics_do_not_change_the_report(self):
+        clean = dict(version=1, duration_ms=5, base="a" * 40, tree="b" * 40, files=[])
+        baseline = summarize(pair(exit_code=0))
+        for before, after, reason in (
+            (dict(clean, files=["private.py"]), clean, "Uncommitted changes"),
+            (clean, dict(clean, tree="c" * 40), "Revision changed"),
+            (dict(unavailable=True), clean, "Snapshot unavailable"),
+        ):
+            with self.subTest(reason=reason):
+                events = pair(exit_code=0)
+                events[0].data["code_state"] = before
+                events[1].data["code_state"] = after
+                lines = {}
+                report = project(events, [3, 5], chain_ok=True, review=lines)
+                self.assertEqual(report, baseline)
+                text = review_notes(report, lines)
+                self.assertIn(f"{reason} (line 5).", text)
+                for private in ("private.py", clean["base"], clean["tree"]):
+                    self.assertNotIn(private, text)
+                untrusted = {}
+                project(events, [3, 5], chain_ok=False, review=untrusted)
+                self.assertNotIn(reason, untrusted)
 
     def test_fixture_and_no_transitive_credit(self):
         events = cases() + [edit(), ending()]
@@ -152,6 +175,72 @@ class TestEvidenceOnlyPush(PushCase):
             self.assertEqual(stop.exception.code, 0)
             self.assertEqual([s.path for s in proxy.seen], ["/evidence"])
             self.assertFalse(telemetry.mock_calls)
+
+    def test_explain_is_local_even_when_refused(self):
+        self.record()
+        self.save_login("http://127.0.0.1:9")
+        argv = ["agent-strace", "--trace-dir", str(self.traces), "push", "--explain"]
+        with mock.patch.object(cli, "_product_telemetry") as telemetry, no_network(), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            for flags in ([], ["--dry-run"], [*FLAG], [*FLAG, "--dry-run", "--github-run", "invalid"], ["on"]):
+                with mock.patch.object(sys, "argv", argv + flags), self.assertRaises(SystemExit) as stop:
+                    cli.main()
+                self.assertEqual(stop.exception.code, push.EXIT_USAGE)
+            with mock.patch.object(sys, "argv", argv + [*FLAG, "--dry-run"]), self.assertRaises(SystemExit) as stop:
+                cli.main()
+            self.assertEqual(stop.exception.code, 0)
+            self.assertFalse(telemetry.mock_calls)
+
+    def test_explain_uses_physical_lines_and_keeps_the_same_json_preview(self):
+        self.make_session(SID)
+        events = pair(exit_code=1) + pair(1, exit_code=1) + pair(2, exit_code=0) + [edit(), ending()]
+        self.store.append_events(SID, events)
+        path = self.events_path(SID)
+        path.write_bytes(b"\n" + path.read_bytes())
+        before = self.local_files()
+        with no_network(), mock.patch("agent_trace.evidence_only.secrets.token_hex", return_value="a" * 32):
+            plain = self.run_push(*FLAG, "--dry-run", "--show")
+            code, out, review = self.run_push(*FLAG, "--dry-run", "--show", "--explain")
+        self.assertEqual((code, plain), (0, (0, out, "")))
+        self.assertEqual(json.loads(out.splitlines()[-1])["evidence"]["matched_retries"], 1)
+        self.assertIn("Outstanding failure (line 3)", review)
+        self.assertIn("Stale pass (line 7)", review)
+        self.assertIn("Snapshot not recorded (line 7). If supported, enable --code-state", review)
+        self.assertIn("Some passes lack verified clean revision snapshots.", review)
+        self.assertIn("approval separately", review)
+        for value in (SID, "ev1_", "private", "Bash", "pytest", "secret-path", "1700000", events[0].event_id):
+            self.assertNotIn(value, review)
+        self.assertEqual(self.local_files(), before)
+        self.assertFalse(self.ledger_file.exists())
+
+    def test_explain_bounds_examples_and_distinguishes_missing_and_uncertain(self):
+        self.make_session(SID)
+        events = pair() + pair(1)[:1] + pair(2)[1:] + pair(3) + pair(4)
+        events[4].redacted = True
+        events[-1].event_type = EventType.ERROR
+        self.store.append_events(SID, events)
+        with no_network():
+            code, out, review = self.run_push(*FLAG, "--dry-run", "--explain")
+        self.assertEqual(code, 0)
+        self.assertNotIn("ev1_", out + review)
+        for reason in ("Unknown outcome (line 2)", "Missing or ambiguous reply (line 3)",
+                       "Unpaired result (line 4)", "Incomplete check (line 6)", "Recorded error (line 8)",
+                       "No session end"):
+            self.assertIn(reason, review)
+        self.assertNotIn("private", out + review)
+        self.add_events(SID, 5)
+        with no_network():
+            code, _, review = self.run_push(*FLAG, "--dry-run", "--explain")
+        self.assertEqual(code, 0)
+        self.assertIn("Missing or ambiguous reply (lines 11, 12, 13). Latest 3 of 6.", review)
+
+    def test_explain_without_checks_gives_a_next_step(self):
+        self.make_session(SID)
+        self.store.append_events(SID, [edit(), ending()])
+        with no_network():
+            code, _, review = self.run_push(*FLAG, "--dry-run", "--explain")
+        self.assertEqual(code, 0)
+        self.assertIn("No check outcome captured. Confirm which checks were required and record their results.", review)
 
     def test_preview_and_wire_differ_only_by_fresh_code(self):
         self.record()

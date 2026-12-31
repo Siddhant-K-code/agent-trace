@@ -39,7 +39,42 @@ def _same_context(first: TraceEvent, second: TraceEvent) -> bool:
     ) for key in keys)
 
 
-def project(events: Sequence[TraceEvent], seqs: Sequence[int], *, chain_ok: bool) -> dict:
+def review_notes(report: dict, lines: dict[str, list[int]]) -> str:
+    """Only fixed messages and physical line numbers go to the local reviewer."""
+    messages = ["Local review of events.ndjson (up to three recent lines per reason)"]
+    if not report["chain_ok"]:
+        messages.append("Unverified chain. Check the recording's integrity before relying on it.")
+    if not report["ended"]:
+        messages.append("No session end. Check whether the agent is still running.")
+    actions = {
+        "Outstanding failure": "Check for a passing rerun with the same selection and setup.",
+        "Unknown outcome": "Confirm the exit status or run the check again.",
+        "Incomplete check": "Run each check separately and capture its result.",
+        "Missing or ambiguous reply": "Confirm the tool finished before retrying it.",
+        "Unpaired result": "Find the original call before using this result.",
+        "Recorded error": "Check whether the affected step completed later.",
+        "Stale pass": "A write overlapped or followed this check. Rerun on the final revision.",
+        "Uncommitted changes": "Rerun the check on a clean checkout of the final revision.",
+        "Revision changed": "The snapshots differ. Rerun without changing the checkout.",
+        "Snapshot not recorded": "If supported, enable --code-state for future checks and rerun on the final revision.",
+        "Snapshot unavailable": "Check the local capture settings before rerunning.",
+    }
+    for reason, action in actions.items():
+        if numbers := lines.get(reason):
+            recent = ", ".join(str(n) for n in sorted(numbers)[-3:])
+            label = "line" if len(numbers) == 1 else "lines"
+            count = f" Latest 3 of {len(numbers)}." if len(numbers) > 3 else ""
+            messages.append(f"{reason} ({label} {recent}).{count} {action}")
+    if not any(report[key] for key in ("passed", "failed", "unknown", "unclassified")):
+        messages.append("No check outcome captured. Confirm which checks were required and record their results.")
+    if report["passed"] > report["clean_passes"]:
+        messages.append("Some passes lack verified clean revision snapshots. Check which revision was tested.")
+    messages.append("Verify the final revision and approval separately, even after a pass.")
+    return "\n".join(messages) + "\n"
+
+
+def project(events: Sequence[TraceEvent], seqs: Sequence[int], *, chain_ok: bool,
+            review: dict[str, list[int]] | None = None) -> dict:
     """Summarize observations, never issue a security or release decision.
 
     Only a direct passing successor of a failure can count as a retry.
@@ -52,6 +87,10 @@ def project(events: Sequence[TraceEvent], seqs: Sequence[int], *, chain_ok: bool
             or any(e.session_id != events[0].session_id for e in events)):
         raise ValueError("expected one ordered, nonempty session")
 
+    def note(reason: str, index: int) -> None:
+        if review is not None:
+            review.setdefault(reason, []).append(seqs[index])
+
     links = correlate_tool_events(events, strict=True)
     results = {call: result for result, call in links.outcome_calls.items()}
     facts = verification_for(events, seqs)
@@ -63,12 +102,15 @@ def project(events: Sequence[TraceEvent], seqs: Sequence[int], *, chain_ok: bool
             last_write = max(last_write, results.get(i, i))
         if event.event_type == EventType.ERROR:
             errors += 1
+            note("Recorded error", i)
         if event.event_type == EventType.TOOL_RESULT and i not in links.outcome_calls:
             gaps += 1
+            note("Unpaired result", i)
     incomplete = set()
     for i, state in links.call_outcomes.items():
         if i not in results:
             gaps += 1
+            note("Missing or ambiguous reply", i)
         elif state == "recorded_result":
             # A single test summary can describe only part of a shell call.
             # Never let it hide another runner or a failed enclosing command.
@@ -79,6 +121,7 @@ def project(events: Sequence[TraceEvent], seqs: Sequence[int], *, chain_ok: bool
                     or (fact and fact["outcome"] == "passed"
                         and tool_result_status(events[result], read_exit_text=True)[0] == "failed")):
                 incomplete.add(result)
+                note("Incomplete check", result)
     unclassified = len(incomplete)
 
     counts = Counter()
@@ -90,12 +133,25 @@ def project(events: Sequence[TraceEvent], seqs: Sequence[int], *, chain_ok: bool
         counts[outcome] += 1
         if outcome == "failed":
             failed[seqs[call]] = (result, fact["kind"])
+        elif outcome == "unknown":
+            note("Unknown outcome", result)
         if outcome != "passed":
             continue
-        clean = revisions[result]["state"] == "local"
+        state = revisions[result]["state"]
+        if state == "dirty":
+            note("Uncommitted changes", result)
+        elif state == "changed":
+            note("Revision changed", result)
+        elif state == "missing":
+            note("Snapshot not recorded", result)
+        elif state == "unavailable":
+            note("Snapshot unavailable", result)
+        clean = state == "local"
         stale = last_write > call
         counts["clean_passes"] += clean
         counts["stale_passes"] += stale
+        if stale:
+            note("Stale pass", result)
         prior = fact["prior_seq"]
         if (prior not in failed or successors[prior] != 1
                 or fact["invocation"] != "same" or fact["selection"] != "same"):
@@ -108,8 +164,12 @@ def project(events: Sequence[TraceEvent], seqs: Sequence[int], *, chain_ok: bool
         if not _same_context(events[links.outcome_calls[previous]], events[call]):
             continue
         counts["matched_retries"] += 1
+        del failed[prior]
         counts["later_edits"] += stale
         counts["clean_retries"] += clean
+
+    for result, _ in failed.values():
+        note("Outstanding failure", result)
 
     return {
         "version": 1, "chain_ok": chain_ok, "ended": events[-1].event_type == EventType.SESSION_END,

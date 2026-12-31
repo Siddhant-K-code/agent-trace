@@ -1555,7 +1555,7 @@ a regular file, or cannot be written or removed.
 ```
 agent-strace push [--all] [--endpoint URL] [--verification [--revision] [--github-run URL]]
                   [--dry-run [--show]]
-agent-strace push --evidence-only SESSION_ID [--endpoint URL] [--dry-run [--show]]
+agent-strace push --evidence-only SESSION_ID [--endpoint URL] [--dry-run [--show] [--explain]]
 agent-strace push --discover DIR [--discover DIR ...] [--dry-run]
 agent-strace push on [--all]
 agent-strace push off [--all]
@@ -1578,6 +1578,33 @@ For example, one failed check and one comparable pass with `later_edits: 1`
 means someone should check what changed and whether a fresh run is needed.
 If no outcome was recorded, look at the original locally. No report can
 reconstruct information that was never captured.
+
+**Find the lines to review locally.** Add `--explain` to see which checks need another look.
+
+```bash
+agent-strace push --evidence-only SESSION_ID --dry-run --explain
+```
+
+For each reason, the terminal shows up to three recent line numbers in
+the session's local `events.ndjson`, counting from 1 and including blank
+lines. If a reason has more than three matches, the total is shown
+alongside the examples. A missing or ambiguous reply points to the call. Check whether the
+tool finished before retrying it. An outstanding failure points to a result
+with no matching passing retry. A stale pass points to the passing result
+even when it matched a failure. A write overlapped or followed that check,
+so rerun it on the final revision. Even a pass with no visible edits
+may lack clean snapshots. If the recording supports it, the local explanation
+distinguishes uncommitted changes, a revision change during the check,
+missing snapshots and snapshots that could not be read. See
+[code state around checks](setup.md#code-state-around-checks) before enabling
+capture. These details stay local. Check the tested revision and verify
+approval separately.
+
+The guidance goes to stderr. Keep it local, especially if your shell logs
+stderr. It contains fixed messages and line numbers only. Add `--show` to
+see the same JSON preview on stdout. The explanation never goes into the
+report. The command refuses `--explain` without both `--dry-run` and
+`--evidence-only` and sends no telemetry or network requests.
 
 To submit, first confirm that the collector supports `POST /evidence`.
 Use a signed-in machine and a project already allowed for upload. Stop
@@ -2173,6 +2200,7 @@ lines posts it.
 | `--discover DIR` | off | Review existing projects under DIR without uploading. Repeat for more roots. Cannot combine with `--all` |
 | `--dry-run` | off | Print the plan or discovered projects without saving or uploading. An explicit `--github-run` still queries GitHub |
 | `--evidence-only SESSION_ID` | off | Send one standalone check summary with a fresh case code and zero event rows. Preview with `--dry-run --show` |
+| `--explain` | off | With `--evidence-only SESSION_ID --dry-run`, show local review lines and next steps on stderr |
 | `--verification` | off | Include client-reported check outcomes and retry comparisons on linked results in a batch or preview |
 | `--revision` | off | With `--verification`, include local revision evidence and, for a clean match, commit and tree IDs |
 | `--github-run URL` | off | With `--verification`, query a GitHub Actions run even during preview. Implies `--revision` |
