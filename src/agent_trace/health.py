@@ -452,10 +452,21 @@ class ToolEvidence:
     reply: str | None = None
 
 
-def _reply_state(event: TraceEvent) -> str:
-    """Report explicit capture markers without judging the content or the tool."""
+# hooks.handle_post_tool stores this in place of a failure with no output.
+_NO_FAILURE_TEXT = "tool call failed"
+
+
+def reply_state(event: TraceEvent) -> str:
+    """Report explicit capture markers without judging the content or the tool.
+
+    An error event, such as a hooked Claude Code PostToolUseFailure, keeps
+    its text in ``error``.
+    """
     data = usable_object(event.data)
     fields = ("result", "output", "content_preview", "stdout", "stderr")
+    empty: tuple = (None, "", [], {})
+    if event.event_type == EventType.ERROR:
+        fields, empty = ("error", *fields), (*empty, _NO_FAILURE_TEXT)
     values = [data.get(key) for key in fields]
     if (
         data.get("content_omitted") is True
@@ -469,7 +480,7 @@ def _reply_state(event: TraceEvent) -> str:
         or any(isinstance(v, str) and v.rstrip().endswith("... (truncated)") for v in values)
     ):
         return "truncated"
-    return "recorded" if any(v not in (None, "", [], {}) for v in values) else "absent"
+    return "recorded" if any(v not in empty for v in values) else "absent"
 
 
 def tool_evidence_for(events: Sequence[TraceEvent]) -> tuple[ToolEvidence, ...]:
@@ -483,7 +494,7 @@ def tool_evidence_for(events: Sequence[TraceEvent]) -> tuple[ToolEvidence, ...]:
             reason = "ambiguous" if state == "ambiguous_result" else "missing"
             rows.append(ToolEvidence(call + 1, reason))
         else:
-            reply = _reply_state(events[outcome]) if state == "recorded_result" else None
+            reply = reply_state(events[outcome]) if state == "recorded_result" else None
             rows.append(ToolEvidence(call + 1, state, outcome + 1, reply))
     return tuple(rows)
 

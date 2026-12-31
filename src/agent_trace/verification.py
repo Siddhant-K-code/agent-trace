@@ -10,7 +10,7 @@ from typing import Sequence
 
 from .check_selection import Selection, SelectionReader, ran_no_tests
 from .event_data import event_arguments
-from .health import tool_evidence_for
+from .health import reply_state, tool_evidence_for
 from .models import EventType, TraceEvent
 from .opencode_shell import shell_evidence
 from .runner_summary import NoPass, output_text, summary_evidence
@@ -20,18 +20,21 @@ from .shell_split import has_quoted_operator, simple_commands
 from .validation_commands import ShellShape, segment_label, shell_shape, strip_prefixes
 
 
-# A successful request for help, discovery or compilation can run zero tests.
+# A successful request for help, discovery or compilation can run zero tests,
+# and a check told to exit zero cannot fail.
 _INSPECT_FLAGS = frozenset({
     "--help", "-h", "--version", "--collect-only", "--co", "--fixtures", "--fixtures-per-test",
     "--setup-only", "--setup-plan", "--list", "--list-tests", "--listtests", "--showconfig",
-    "--dry-run", "--no-run", "--show-files", "--show-settings",
+    "--dry-run", "--no-run", "--show-files", "--show-settings", "--exit-zero",
 })
 
 
 def _inspection(label: str, words: tuple[str, ...]) -> bool:
     args = strip_prefixes(words)
     flags = {arg.partition("=")[0].lower() for arg in args}
-    if not _INSPECT_FLAGS.isdisjoint(flags) or "-V" in args:
+    maven = label in ("mvn test", "mvn verify")
+    # Maven's -V prints its version and goes on to build.
+    if not _INSPECT_FLAGS.isdisjoint(flags) or ("-V" in args and not maven):
         return True
     if label == "pytest":
         return not {"--collectonly", "--markers", "--funcargs", "--setuponly", "--setupplan"}.isdisjoint(flags)
@@ -41,19 +44,26 @@ def _inspection(label: str, words: tuple[str, ...]) -> bool:
         return not {"-l", "--list-sessions"}.isdisjoint(flags)
     if label == "tox":
         return (len(args) > 1 and args[1] in {"list", "config", "c", "devenv"}) or not {
-            "-l", "--listenvs", "--showconfig", "--notest",
+            "-l", "-a", "--listenvs", "--listenvs-all", "--showconfig", "--notest",
         }.isdisjoint(flags)
-    if label in ("mvn test", "mvn verify"):
-        return any(arg.lower() in ("-dskiptests", "-dskiptests=true", "-dmaven.test.skip", "-dmaven.test.skip=true")
-                   for arg in args)
+    if maven:
+        return "-v" in args or any(arg.lower() in (
+            "-dskiptests", "-dskiptests=true", "-dmaven.test.skip", "-dmaven.test.skip=true",
+            "-dmaven.test.skip.exec", "-dmaven.test.skip.exec=true",
+        ) for arg in args)
     if label == "golangci-lint":
         return args[1:2] != ["run"]
     if label == "swift test":
         return args[2:3] == ["list"]
     if label == "jest":
-        return "--clearcache" in flags
+        return not {"--clearcache", "--init"}.isdisjoint(flags)
+    if label == "eslint":
+        return not {"--print-config", "--init", "--env-info"}.isdisjoint(flags)
+    if label == "gradle test":
+        return "-m" in flags
     if label == "go test":
-        return not {"-list", "-test.list", "-c", "-n"}.isdisjoint(flags)
+        # Go flags are case sensitive: -C changes directory and still runs.
+        return not {"-list", "-test.list", "-c", "-n"}.isdisjoint(arg.partition("=")[0] for arg in args)
     if label in ("make test", "make check", "make lint"):
         return not {"-n", "--just-print", "--recon"}.isdisjoint(flags)
     if label == "ruff":
@@ -69,6 +79,16 @@ class _Run:
     result_index: int
     invocation: tuple[str, ...] | None
     selection: Selection | None
+    # The directory the runner ran in, and what it ran under (see _setup).
+    place: str | None
+    setup: tuple | None
+    # How many calls changed shell state before and after this one, or None
+    # for a call that names its directory and so starts its own shell.
+    shell: tuple[int, int] | None
+
+
+# A failed call is an error event; health reports no reply for one.
+_LINKED = frozenset({"recorded_result", "recorded_error"})
 
 
 def _stable_id(value: str) -> bool:
@@ -108,15 +128,112 @@ def _invocation(command: str, label: str) -> tuple[str, ...] | None:
     return match
 
 
+# Builtins that change the variables, aliases or command lookup a later runner inherits.
+_SHELL_STATE = frozenset({
+    "export", "unset", "source", ".", "declare", "typeset", "eval", "readonly", "local", "read",
+    "mapfile", "readarray", "let", "alias", "hash", "shopt", "enable",
+})
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _sets_state(words: tuple[str, ...]) -> bool:
+    """True for a bare assignment or a builtin above, also after ``command``, ``builtin``, ``time`` or an assignment."""
+    rest = list(words)
+    while rest and (_ASSIGNMENT.match(rest[0]) or rest[0] in ("command", "builtin", "time")):
+        rest.pop(0)
+    if not rest:
+        return bool(words) and all(_ASSIGNMENT.match(word) for word in words)
+    # printf -v NAME and printf -vNAME both assign.
+    return rest[0] in _SHELL_STATE or (rest[0] == "printf" and any(word.startswith("-v") for word in rest[1:]))
+
+
+# One of those where a command can start, in a call the parser does not split,
+# such as an if, a loop or a case arm, or a function definition.
+_STATE_WORD = re.compile(
+    r"(?:^|[;&|(){\n!]|\b(?:then|do|else|elif|time|command|builtin)\b)\s*(?:[A-Za-z_][A-Za-z0-9_]*="
+    r"|(?:" + "|".join(re.escape(word) for word in sorted(_SHELL_STATE)) + r"|printf\s+-v)(?=[\s;&|)]|$))"
+    r"|\bfunction\s|\(\s*\)\s*[{(]"
+)
+
+
+def _changes_shell(command: str) -> bool:
+    """True when a shell that keeps its variables between calls can keep a change from this call."""
+    commands = simple_commands(command)
+    if commands is None:
+        return _STATE_WORD.search(command) is not None
+    return any(_sets_state(tuple(words)) for words, _ in commands)
+
+
+def _setup(command: str, label: str) -> tuple | None:
+    """Return what the runner runs under, or None when that is not literal.
+
+    That is each other command of the call that sets variables or loads a file
+    into the shell, such as ``export`` or ``source``, then the other commands
+    before the runner except ``cd``, such as a shell function that activates
+    an environment, then the assignments, wrappers and program in front of the
+    runner's arguments, such as ``uv run``, ``.venv/bin/pytest`` or
+    ``python3 -m``. A variable or another environment can decide which tests
+    a runner collects or skips.
+    """
+    commands = [tuple(words) for words, _ in simple_commands(command) or ()]
+    runners = [n for n, words in enumerate(commands) if (segment_label(words) or ("",))[0] == label]
+    if len(runners) != 1:
+        return None
+    state = tuple(words for n, words in enumerate(commands) if n != runners[0] and _sets_state(words))
+    # The place covers cd. Any other earlier command must match, as conda activate must.
+    earlier = tuple(words for words in commands[:runners[0]] if words[0] != "cd" and not _sets_state(words))
+    if any(word.startswith("~") or any(c in word for c in "$`*?[]{}")
+           for words in state + earlier for word in words):
+        return None
+    words = commands[runners[0]]
+    rest = strip_prefixes(words)
+    # The program: pytest, python -m pytest and .venv/bin/pytest can each
+    # start another interpreter with other plugins.
+    return state, earlier, (*words[:len(words) - len(rest)], *rest[:1])
+
+
+def _same_shell(prior: _Run, run: _Run) -> bool:
+    # A call that starts its own shell keeps nothing from earlier calls.
+    # Otherwise no call between the two may change variables that a shell can keep.
+    if run.shell is None:
+        return True
+    return prior.shell is not None and run.shell[0] == prior.shell[1]
+
+
+def _compare_invocation(prior: _Run, run: _Run) -> str:
+    """Compare the runner's own words, but call them the same only where and as they ran."""
+    if prior.place is None or run.place is None:
+        return "unknown"
+    words = _compare(prior.invocation, run.invocation)
+    if words == "same" and (prior.place != run.place or prior.setup is None or prior.setup != run.setup
+                            or not _same_shell(prior, run)):
+        return "unknown"
+    return words
+
+
+def _compare_selection(prior: _Run, run: _Run) -> str:
+    # A selection compares only under the same assignments, wrappers and
+    # earlier commands, and only when no command, such as export or source,
+    # can change them in either call or between the two.
+    if prior.setup is None or prior.setup != run.setup or prior.setup[0] or not _same_shell(prior, run):
+        return "unknown"
+    return _compare(prior.selection, run.selection)
+
+
 def _empty_go_test(result: TraceEvent) -> bool:
-    """An empty package in a multi-package run need not describe the rest."""
+    """An empty package in a multi-package run need not describe the rest.
+
+    With -json, every test that passed has its own pass row, also when
+    the result is cached, so rows without one mean that no test passed.
+    A package whose tests were all skipped still ends with a pass row.
+    """
     markers = ("[no test files]", "[no tests to run]")
     text = output_text(result)
     # A lone go test -json event can look like a provider wrapper.
     if text is None and isinstance(raw := result.data.get("result"), str):
         text = raw
     lines = (text or "").splitlines()
-    skipped_package = False
+    json_rows = False
     for line in lines:
         if not line.startswith("{") or '"Action"' not in line:
             continue
@@ -128,12 +245,8 @@ def _empty_go_test(result: TraceEvent) -> bool:
             continue
         if row.get("Action") == "pass" and row.get("Test"):
             return False
-        message = row.get("Output")
-        if not row.get("Test") and (row.get("Action") == "skip" or (
-            row.get("Action") == "output" and isinstance(message, str) and message.rstrip().endswith(markers)
-        )):
-            skipped_package = True
-    if skipped_package:
+        json_rows = True
+    if json_rows:
         return True
     if not any(line.rstrip().endswith(markers) for line in lines):
         return False
@@ -150,8 +263,14 @@ def _empty_run(label: str, result: TraceEvent) -> bool:
         counts = re.findall(r"(?m)^test result: ok\. (\d+) passed;", output_text(result) or "")
         return bool(counts) and all(n == "0" for n in counts)
     if label in ("jest", "vitest", "npm test", "pnpm test", "yarn test"):
-        return bool(re.search(r"(?im)^no test(?:s| files) found(?:,|$)", output_text(result) or ""))
-    return False
+        # Also "No tests found related to files changed since last commit."
+        return bool(re.search(r"(?im)^no test(?:s| files) found\b", output_text(result) or ""))
+    if label == "rspec":
+        # "0 examples, 0 failures", or every example pending.
+        found = re.search(r"(?m)^(\d+) examples?, 0 failures(?:, (\d+) pending)?\s*$", output_text(result) or "")
+        return bool(found) and found.group(1) == (found.group(2) or "0")
+    pattern = {"mocha": r"^\s*0 passing\b", "deno test": r"^ok \| 0 passed \|", "bun test": r"^\s*0 pass$"}.get(label)
+    return bool(pattern and re.search(f"(?m){pattern}", output_text(result) or ""))
 
 
 def _outcome(shape: ShellShape, label: str, result: TraceEvent, *, summary_only: bool) -> tuple[str, str]:
@@ -191,6 +310,7 @@ def verification_for(events: Sequence[TraceEvent], seqs: Sequence[int]) -> dict[
     reader = SelectionReader(events[0].session_id, "")
     previous: dict[str, _Run] = {}
     facts = {}
+    changes = 0
     for index, event in enumerate(events):
         if event.event_type == EventType.SESSION_START:
             previous.clear()
@@ -200,6 +320,12 @@ def verification_for(events: Sequence[TraceEvent], seqs: Sequence[int]) -> dict[
             continue
         command = command_text(event)
         selected = reader.read(event, command, for_verification=True)
+        # A terminal that stays open keeps exported variables and aliases
+        # between calls, as it keeps a cd.
+        shell = None
+        if not reader.named_directory:
+            shell = (changes, changes + _changes_shell(command))
+            changes = shell[1]
         shape = shell_shape(command)
         runs = [(words, runner) for words in shape.segments if (runner := segment_label(words))]
         if not runs:
@@ -221,7 +347,7 @@ def verification_for(events: Sequence[TraceEvent], seqs: Sequence[int]) -> dict[
         args = event_arguments(event)
         recorded = args.get("command") or args.get("cmd") or event.data.get("command")
         link = links.get(index)
-        if (not link or link.outcome != "recorded_result" or not link.outcome_event
+        if (not link or link.outcome not in _LINKED or not link.outcome_event
                 or not isinstance(recorded, str) or has_quoted_operator(command) or _inspection(label, words)
                 or kind not in ("test", "check") or event.redacted or event.data.get("input_truncated")
                 or event.data.get("capture") == "metadata-only" or index in background):
@@ -234,17 +360,19 @@ def verification_for(events: Sequence[TraceEvent], seqs: Sequence[int]) -> dict[
         if prior and prior.result_index >= index:
             prior = None
         invocation = _invocation(command, label)
-        run = _Run(seqs[index], end, invocation, selected.get(label) if invocation else None)
+        run = _Run(seqs[index], end, invocation, selected.get(label) if invocation else None,
+                   reader.ran_in.get(label), _setup(command, label), shell)
+        reply = link.reply or reply_state(result)
         outcome, source = "unknown", "none"
-        if link.reply == "recorded" and not result.redacted:
+        if reply == "recorded" and not result.redacted:
             outcome, source = _outcome(shape, label, result, summary_only=summary_only)
         if summary_only and source != "runner_summary":
             continue
         previous[label] = run
         facts[end] = {
-            "kind": kind, "outcome": outcome, "source": source, "reply": link.reply,
+            "kind": kind, "outcome": outcome, "source": source, "reply": reply,
             "prior_seq": prior.call_seq if prior else 0,
-            "invocation": _compare(prior.invocation, run.invocation) if prior else "unknown",
-            "selection": _compare(prior.selection, run.selection) if prior else "unknown",
+            "invocation": _compare_invocation(prior, run) if prior else "unknown",
+            "selection": _compare_selection(prior, run) if prior else "unknown",
         }
     return facts

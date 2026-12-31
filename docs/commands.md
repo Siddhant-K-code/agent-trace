@@ -1627,11 +1627,20 @@ and replies. Keep the preview private.
 agent-strace push --verification --dry-run --show
 ```
 
-Look for `data.verification` on the **result**. Read `outcome` with
+Look for `data.verification` on the **result**, or on the **error** line
+that hooks record for a failed call. Read `outcome` with
 `source` and `reply`. A zero exit code and a runner's final summary are
 different observations. A conflict or incomplete reply leaves the outcome
 unknown. When a command runs a test and a separate check, only a unique
 test summary can supply evidence about that test.
+Hooks cut a long reply, so a failure with long output often reads unknown.
+A request for help, a listing, an option that skips every test or an
+exit-zero option gets no object. A pytest, unittest, `go test -json`,
+Cargo, Jest, Vitest, Mocha, RSpec, Deno or Bun run that reports no passing
+test, because all were skipped or none matched, reads unknown. Other
+runners can read passed after running no test. Where
+[`review`](#review) reports the exit status, push can report nothing or
+unknown.
 
 For a retry, `prior_seq` identifies the preceding call of that runner.
 Check `invocation` and `selection` separately. Running `pytest -q a.py`
@@ -1649,6 +1658,19 @@ can run the tests in the original directory.
 Output redirection and a following `| tail` do not change the runner's
 arguments. A multiline script can identify a single runner even when its
 exit code cannot establish that runner's outcome.
+`invocation` is unknown when the directory the runner ran in is unknown.
+The same arguments read `unknown`, not `same`, in another directory or
+after other commands in the call, such as `export`, `source` or
+`conda activate`. The same commands run first both times can still read
+`same`. Another variable, wrapper or program in front of the arguments,
+such as `python -m pytest` for `pytest`, reads `different`. Any of these
+differences, or a command such as `export` or `source` even when
+repeated, leaves `selection` unknown. After `eval`, `source` or `.`, as
+after `cd`, each later call's directory is unknown unless that call or
+its tool names an absolute one. A call between the two runs that sets a
+variable, alias or function leaves both unknown, unless the tool records
+a directory for each call and so starts each in a fresh shell. A shell
+function in a call of its own, such as `conda activate`, goes undetected.
 The runner arguments alone cannot prove which tests ran on which revision.
 
 Remove `--dry-run --show` only after reviewing what would be sent and
@@ -1666,7 +1688,7 @@ before recording. For a manual batch, first inspect the local evidence offline.
 agent-strace push --verification --revision --dry-run --show
 ```
 
-Look for `data.verification_revision` beside `data.verification` on the result.
+Look for `data.verification_revision` beside `data.verification` on the result or error line.
 A `local` state includes the commit and tree IDs from matching clean snapshots
 at the start and end of the check. Missing snapshots cannot be reconstructed
 from the current checkout. [Other states](collector-contract.md#optional-revision-evidence)

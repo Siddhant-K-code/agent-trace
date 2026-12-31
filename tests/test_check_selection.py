@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 import unittest
 
+from agent_trace.check_selection import SelectionReader
+from agent_trace.models import EventType, TraceEvent
+
 try:
     from test_reviewability import CWD, _Builder, _StoreCase
 except ImportError:
@@ -191,6 +194,56 @@ class TestUncoveredFailures(_StoreCase):
         text = json.dumps(report.to_dict())
         for word in ("zebra", "quartz", "onyx", "opal", "topaz", "selection"):
             self.assertNotIn(word, text)
+
+
+class TestRunnerDirectories(unittest.TestCase):
+    """The directory push --verification compares a retry in."""
+
+    def read(self, reader, command):
+        call = TraceEvent(event_type=EventType.TOOL_CALL, timestamp=1700000001, session_id="dirs-0001",
+                          event_id="000000000001", data={"tool_name": "Bash", "command": command})
+        reader.read(call, command, for_verification=True)
+        return reader.ran_in
+
+    def test_each_runner_records_the_directory_it_ran_in(self):
+        for command, ran_in in (
+            ("pytest a.py", {"pytest": "/work"}),
+            ("cd app && pytest a.py", {"pytest": "/work/app"}),
+            ("cd app; pytest a.py", {"pytest": None}),
+            ("pytest a.py && cd app && pytest b.py", {"pytest": None}),
+            ("go test ./... && cd app && pytest a.py", {"go test": "/work", "pytest": "/work/app"}),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.read(SelectionReader("dirs-0001", "/work"), command), ran_in)
+        reader = SelectionReader("dirs-0001", "/work")
+        self.read(reader, "pytest a.py")
+        self.assertEqual(self.read(reader, "pytest $(cat list)"), {})
+        # A sourced file can cd, and a shell can keep that for the next call.
+        for setup in ("source env.sh", ". env.sh", "eval 'cd app'", "builtin source env.sh"):
+            with self.subTest(setup=setup):
+                reader = SelectionReader("dirs-0001", "/work")
+                self.assertEqual(self.read(reader, setup + " && pytest a.py"), {"pytest": "/work"})
+                self.assertEqual(self.read(reader, "pytest a.py"), {"pytest": None})
+        # Also inside a form the parser does not split, and after time.
+        for setup in ("if [ -f env.sh ]; then source env.sh; fi", "{ source env.sh; }", "if true; then . ./env.sh; fi",
+                      "case $a in b) source env.sh;; esac", "time source env.sh", "! eval 'cd app'"):
+            with self.subTest(setup=setup):
+                reader = SelectionReader("dirs-0001", "/work")
+                self.read(reader, setup)
+                self.assertEqual(self.read(reader, "pytest a.py"), {"pytest": None})
+        for other in ("if [ -f x ]; then echo ok; fi", "for f in a b; do wc -l $f; done", "echo source", "ls ."):
+            with self.subTest(other=other):
+                reader = SelectionReader("dirs-0001", "/work")
+                self.read(reader, other)
+                self.assertEqual(self.read(reader, "pytest a.py"), {"pytest": "/work"})
+        # Review reads the same call as before.
+        reader = SelectionReader("dirs-0001", "/work")
+        call = TraceEvent(event_type=EventType.TOOL_CALL, timestamp=1700000001, session_id="dirs-0001",
+                          event_id="000000000001", data={"tool_name": "Bash", "command": "source env.sh"})
+        reader.read(call, "source env.sh")
+        self.assertEqual(set(reader.read(call, "pytest a.py")), {"pytest"})
+        reader.read(call, "{ source env.sh; }")
+        self.assertEqual(set(reader.read(call, "pytest a.py")), {"pytest"})
 
 
 if __name__ == "__main__":
