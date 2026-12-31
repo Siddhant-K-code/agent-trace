@@ -529,9 +529,13 @@ installation ID, trace content or repository data.
   `NO_PROXY` apply as they do for other requests.
 - Release notes are untrusted text. Before anything is printed, agent-strace
   removes escape sequences (OSC 8 hyperlinks included), C0 and C1 control
-  characters, lone surrogates and bidirectional controls, shows a markdown
+  characters, lone surrogates and format characters (bidirectional controls,
+  zero-width characters and the invisible tag characters), shows a markdown
   link as its text and URL, and caps each line at 160 characters, the list
-  at 40 changes and the upgrade notes at 20.
+  at 40 changes and the upgrade notes at 20. A release body is split into
+  lines only at `\n`, `\r\n` and `\r`, as GitHub renders it, so a line
+  separator such as U+2028 in a pull request title cannot start a forged
+  heading, change or upgrade note.
 - The automatic check never runs in CI or another
   [throwaway environment](telemetry.md#throwaway-environments), for hooks,
   `mcp`, plumbing commands or output for programs such as JSON, or when

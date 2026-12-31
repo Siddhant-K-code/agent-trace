@@ -15,7 +15,9 @@ header: a GET for PyPI's JSON about the package, and, from ``agent-strace
 update`` only, a GET for the repository's releases on api.github.com. No
 token, cookie, installation ID or other identifier is sent. Text from either
 service is untrusted: what is printed loses its escape sequences, control
-and bidirectional characters, and is cut to a fixed length and line count.
+and format characters (bidirectional, zero-width and tag characters among
+them), and is cut to a fixed length and line count. A release body splits
+into lines only where markdown ends a line.
 
 The update check is not product telemetry; see docs/security.md.
 """
@@ -105,7 +107,8 @@ class UpdateCheckError(Exception):
 # Versions: the X.Y.Z subset of PEP 440, with aN, bN and rcN pre-releases.
 # ---------------------------------------------------------------------------
 
-_VERSION = re.compile(r"v?(\d{1,9})\.(\d{1,9})\.(\d{1,9})(?:(a|b|rc)(\d{1,9}))?")
+# ASCII digits only: \d also matches other scripts' digits, which int() reads.
+_VERSION = re.compile(r"v?([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})(?:(a|b|rc)([0-9]{1,9}))?")
 _PRE_RANK = {"a": 0, "b": 1, "rc": 2, None: 3}
 
 
@@ -153,17 +156,21 @@ _ESCAPES = re.compile(
     r"|\x9b[0-?]*[ -/]*[@-~]?"             # C1 CSI
     r"|[\x90\x98\x9d\x9e\x9f][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?"  # C1 strings
 )
-# Bidirectional controls: the Arabic letter mark, the left-to-right and
-# right-to-left marks, embeddings and overrides, and isolates.
-_BIDI = frozenset(map(chr, (
-    0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E,
-    0x2066, 0x2067, 0x2068, 0x2069,
-)))
 # Characters that break or space a line; each becomes one space. 0x2028 and
 # 0x2029 are the line and paragraph separators.
 _BREAKS = frozenset(map(chr, (
     0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x1C, 0x1D, 0x1E, 0x85, 0x2028, 0x2029,
 )))
+# Removed characters: controls (Cc), lone surrogates (Cs) and format
+# characters (Cf). Cf holds the bidirectional controls, zero-width spaces and
+# joiners, the byte order mark, soft hyphens and the invisible tag
+# characters, which can hide text from a reader but not from a program.
+_REMOVED_CATEGORIES = frozenset({"Cc", "Cf", "Cs"})
+# Where a release body's lines end. GitHub renders the body as markdown,
+# which ends a line only at \n, \r\n or \r. str.splitlines() also splits at
+# \x0b, \x0c, \x1c-\x1e, \x85, U+2028 and U+2029, which a pull request title
+# can carry into the generated notes to forge a heading or an upgrade note.
+_LINE_END = re.compile(r"\r\n|\r|\n")
 _LINK = re.compile(r"!?\[([^\]\n]{1,200})\]\((https?://[^\s)]{1,300})\)")
 _EMPHASIS = re.compile(r"\*\*|__")
 
@@ -172,9 +179,10 @@ def clean_text(value: object, limit: int = _LINE_LIMIT) -> str:
     """Return *value* as one short, inert line for a terminal.
 
     Removes escape sequences, C0 and C1 control characters, lone surrogates
-    and bidirectional controls, turns line breaks and tabs into spaces,
-    collapses runs of spaces, and cuts the result to *limit* characters.
-    A value that is not a str gives "".
+    and format characters (bidirectional controls, zero-width and tag
+    characters), turns line breaks and tabs into spaces, collapses runs of
+    spaces, and cuts the result to *limit* characters. A value that is not
+    a str gives "".
     """
     if not isinstance(value, str):
         return ""
@@ -184,7 +192,7 @@ def clean_text(value: object, limit: int = _LINE_LIMIT) -> str:
     for char in text:
         if char in _BREAKS:
             kept.append(" ")
-        elif char in _BIDI or unicodedata.category(char) in ("Cc", "Cs"):
+        elif unicodedata.category(char) in _REMOVED_CATEGORIES:
             continue
         else:
             kept.append(char)
@@ -346,7 +354,7 @@ _HEADING = re.compile(r"#{1,6}\s+(.*?)\s*#*")
 _BULLET = re.compile(r"(?:[-*+]|\d{1,3}[.)])\s+(.*)")
 _GENERATED = re.compile(
     r"(?P<title>.+?) by @(?P<user>[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:\[bot\])?)"
-    r" in https://github\.com/[^\s/]+/[^\s/]+/pull/(?P<number>\d{1,7})"
+    r" in https://github\.com/[^\s/]+/[^\s/]+/pull/(?P<number>[0-9]{1,7})"
 )
 _CONVENTIONAL = re.compile(
     r"(?P<type>[A-Za-z]{2,12})(?:\((?P<scope>[^()]{1,60})\))?(?P<bang>!)?:\s*(?P<rest>.+)"
@@ -416,7 +424,7 @@ def parse_release_body(body: object) -> tuple[list[str], list[Change]]:
     changes: list[Change] = []
     section = None
     open_note = False
-    for raw in body[:_MAX_BODY_CHARS].splitlines()[:_MAX_BODY_LINES]:
+    for raw in _LINE_END.split(body[:_MAX_BODY_CHARS])[:_MAX_BODY_LINES]:
         line = raw.strip()
         heading = _HEADING.fullmatch(line)
         if heading:
@@ -797,8 +805,9 @@ def _show_notice(pending: PendingNotice, now: float) -> bool:
 def finish_notice(pending: PendingNotice | None, *, show: bool = True, now: float | None = None) -> bool:
     """Show the notice if one is due, and save a check that finished in time.
 
-    Waits at most ``NOTICE_WAIT`` seconds for a check still running. Returns
-    whether the notice was shown. Never raises.
+    Waits at most ``NOTICE_WAIT`` seconds for a check still running. Ctrl-C
+    during that wait only ends the wait, since the command has finished.
+    Returns whether the notice was shown. Never raises.
     """
     if pending is None:
         return False
@@ -808,7 +817,10 @@ def finish_notice(pending: PendingNotice | None, *, show: bool = True, now: floa
         if show:
             shown = _show_notice(pending, now)
         if pending.thread is not None:
-            pending.thread.join(NOTICE_WAIT)
+            try:
+                pending.thread.join(NOTICE_WAIT)
+            except KeyboardInterrupt:
+                return shown
             latest = pending.result.get("latest")
             if isinstance(latest, str):
                 save_latest(latest, now, lock_timeout=_NOTICE_LOCK_TIMEOUT)
@@ -844,6 +856,7 @@ def maybe_show_setup_star(*, stdout: Any = None, stderr: Any = None) -> bool:
             return False
         s = style_for(stderr)
         star, _, rest = SETUP_STAR.partition(" ")
+        star = star if _encodes(stderr, star) else "*"
         text, _, url = rest.rpartition(" ")
         stdout.flush()
         stderr.write(f"{s.yellow(star)} {text} {s.cyan(url)}\n")
