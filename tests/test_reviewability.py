@@ -3667,6 +3667,9 @@ args = sys.argv[1:]
 with open(os.environ["SHIM_LOG"], "a", encoding="utf-8") as log:
     log.write(json.dumps(args) + "\\n")
 command = next((a for a in args if a in ("share", "cognitive-debt", "pr-comment", "review")), "")
+if os.environ.get("SHIM_RECORD_LOG"):
+    with open(os.environ["SHIM_RECORD_LOG"], "a", encoding="utf-8") as log:
+        log.write(json.dumps([command, os.environ.get("AGENT_STRACE_APPROVAL_RECORD")]) + "\\n")
 if command == "share" and os.environ.get("SHIM_FAIL_SHARE"):
     sys.exit(1)
 if command == "cognitive-debt" and os.environ.get("SHIM_COGNITIVE_STATUS"):
@@ -4222,6 +4225,31 @@ class TestActionScript(unittest.TestCase):
         self.run_script("check")
         self.assertTrue(self.check_calls())
         self.assertNotIn("--coverage", json.dumps(self.calls("review")))
+
+    def test_only_the_opted_in_pr_comment_gets_the_approval_record(self):
+        _good_session(self.store)
+        log = Path(self.tmp.name) / "records.jsonl"
+        # Observe the environment after posting too, to catch a script-wide export.
+        startup = Path(self.tmp.name) / "bash-env"
+        startup.write_text("""trap 'printf "%s" "${AGENT_STRACE_APPROVAL_RECORD-unset}" > "$SHIM_END"' EXIT
+""")
+        end = Path(self.tmp.name) / "end"
+        for mode in ("true", "false", None):
+            with self.subTest(mode=mode):
+                log.write_text("")
+                inherited = {} if mode == "true" else {"AGENT_STRACE_APPROVAL_RECORD": "/other/record.json"}
+                flags = {"REVIEW_APPROVALS": mode} if mode is not None else {}
+                checked = self.check_comment(SHIM_RECORD_LOG=str(log), BASH_ENV=str(startup),
+                                             SHIM_END=str(end), **inherited, **flags)
+                self.assertEqual(checked.returncode, 0, checked.stderr + checked.stdout)
+                rows = [json.loads(line) for line in log.read_text().splitlines()]
+                previous = inherited.get("AGENT_STRACE_APPROVAL_RECORD")
+                expected = self.outputs()["change-record-path"] if mode == "true" else ""
+                self.assertEqual([value for cmd, value in rows if cmd == "pr-comment"], [expected])
+                reviews = [value for cmd, value in rows if cmd == "review"]
+                self.assertTrue(reviews)
+                self.assertEqual(set(reviews), {previous})
+                self.assertEqual(end.read_text(), previous or "unset")
 
     def test_approvals_reach_only_the_change_record_run(self):
         _good_session(self.store)

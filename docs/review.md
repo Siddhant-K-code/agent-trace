@@ -2409,6 +2409,35 @@ The `approval` block then holds:
 | `truncated` | `true` when GitHub may list more reviews or commits than were read: the first 1,000 reviews are read, and GitHub lists at most 250 commits |
 | `join_on` | the same keys as without `--approvals` |
 
+For example, run `agent-strace review --approvals --change-record change-record.json`
+in a GitHub pull request job. Each approval with a submission time in
+`approval.approvals` also records these facts.
+
+| Field | What it measures |
+| --- | --- |
+| `minutes_to_approve` | Whole minutes from the later of the approved commit's committer date and the last time the pull request became ready for review, up to submission. A pull request opened ready starts at creation. The committer sets the commit date, often before pushing, so the reviewer may have had less time. |
+| `lines_changed`, `files_changed` | Additions plus deletions and the number of files changed against the base, for the commit approved. |
+| `comments` | The reviewer's inline comments and nonblank review bodies through the approval, including the approval body. General conversation on the pull request is excluded. |
+| `earlier_reviews` | Whether the reviewer commented or requested changes on a different commit before approving. |
+
+With `review-approvals: true`, the action shows these facts for approvals of
+the reviewed head when it posts the review comment. It reuses the record.
+Review text stays out of both outputs. Elapsed time does not measure time
+spent reading. None of these fields changes the check result.
+
+Missing facts are `null` (`unknown` in the comment). For example, an unreadable
+timeline leaves the time unknown and an incomplete comment list leaves the
+count unknown. Each list is bounded at 1,000 entries. The current head uses
+the pull request totals. Up to ten older commits use GitHub's compare API
+against the current base, which can need `contents: read`. A comparison at
+the 300-file limit leaves the size unknown. A missing comparison never
+substitutes the size of a newer commit. A 403, 429 or timeout stops further
+optional reads. A dismissed review on another commit counts as earlier
+feedback when the timeline records a comment or a request for changes.
+Without the original state, earlier feedback stays unknown unless other
+evidence establishes it. The comment skips the table if the record is
+not a regular file or exceeds 4 MiB.
+
 A reviewer's deciding review is their latest one that approved, requested
 changes or was dismissed. A comment does not change it, and a dismissed
 approval is in neither list. An approval from an account GitHub reports as type

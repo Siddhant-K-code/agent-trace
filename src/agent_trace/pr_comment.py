@@ -1535,6 +1535,14 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
                 if source == "note":
                     lead = comment_lead(report)
             review_section = render_markdown(report, heading="")
+            approval_path = os.environ.get("AGENT_STRACE_APPROVAL_RECORD")
+            override = any(getattr(args, key, None) for key in ("repo", "pr", "api_url"))
+            if approval_path and platform == "github" and not override:
+                from .review_gate import approval_summary, change_context
+
+                summary = approval_summary(approval_path, change_context(queue_head_branch=branch))
+                if summary:
+                    review_section = review_section.rstrip() + "\n\n" + summary + "\n"
             review_exit = report.exit_code
         else:
             session_ids, _ = select_sessions_with_link(store, requested, branch=branch)
