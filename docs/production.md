@@ -7,6 +7,8 @@ and manual review of saved recordings. For opt-in test outcomes and retry
 comparisons on a batch, see [`push --verification`](commands.md#push). OTLP export below uses its own
 endpoint and credentials.
 
+For a [standalone check summary](collector-contract.md#standalone-check-reports), preview `agent-strace push --evidence-only SESSION_ID --dry-run --show`. This sends no spans and leaves any OTLP settings unchanged.
+
 ## Quick demo (no signup required)
 
 Spin up Jaeger locally with one Docker command and a browser trace UI:

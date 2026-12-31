@@ -135,6 +135,9 @@ EDITOR_WRITE_COMMANDS = frozenset({"create", "insert", "str_replace", "undo_edit
 # Set by hooks on a check's call and result: the state of the code it ran on.
 # See code_state.py.
 CODE_STATE_KEY = "code_state"
+# Set by hooks on a session's start and end: what differs from HEAD in the
+# working tree. See working_tree.py.
+WORKING_TREE_KEY = "working_tree"
 
 _PATCH_PATH_LINE = re.compile(
     r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.*)$", re.MULTILINE,
@@ -176,14 +179,14 @@ def str_list_field(data: Mapping[str, Any], key: str, default: Any = None) -> An
 
 
 def without_code_state(data: Any) -> Any:
-    """Return *data* without ``code_state``, for shared copies and text scans.
+    """Return *data* without ``code_state`` and ``working_tree``, for shared copies and text scans.
 
-    It holds file paths and content hashes, which stay in the local trace, and
-    it is not something the agent said or read.
+    They hold file paths and content hashes, which stay in the local trace, and
+    they are not something the agent said or read.
     """
-    if not isinstance(data, Mapping) or CODE_STATE_KEY not in data:
+    if not isinstance(data, Mapping) or not (CODE_STATE_KEY in data or WORKING_TREE_KEY in data):
         return data
-    return {key: value for key, value in data.items() if key != CODE_STATE_KEY}
+    return {key: value for key, value in data.items() if key not in (CODE_STATE_KEY, WORKING_TREE_KEY)}
 
 
 def event_id_of(event: TraceEvent) -> str:

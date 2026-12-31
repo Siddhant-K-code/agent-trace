@@ -105,6 +105,8 @@ docker run -p 4317:4317 -v $(pwd)/traces:/data agent-strace-server
 |---|---|---|
 | `POST` | `/events` | Receive a batch of NDJSON events |
 | `POST` | `/sessions` | Create or update session metadata |
+| `POST` | `/evidence` | Store one [standalone check report](collector-contract.md#standalone-check-reports) separately from sessions |
+| `GET` | `/evidence/<case code>` | Read a report by the case code printed by `push --evidence-only` |
 | `GET` | `/sessions` | List all sessions |
 | `GET` | `/sessions/<id>` | Read metadata for a session, with `event_count` and `max_seq` |
 | `GET` | `/sessions/<id>/events` | Stream events for a session |

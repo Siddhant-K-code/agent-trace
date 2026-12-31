@@ -18,6 +18,9 @@ Importing this module installs three layers, once per process:
 * A ``urllib.request.urlopen`` wrapper that refuses PostHog URLs, for
   in-process code that runs after a test clears ``os.environ``.
 
+It also turns the recorded working tree off, which ``test_working_tree`` turns
+on again: a hook without a ``cwd`` would record the checkout the tests run in.
+
 None of this depends on the disclosure state.  Tests that exercise telemetry
 still mock ``urlopen`` or point ``AGENT_STRACE_TELEMETRY_HOST`` at a local
 server.
@@ -41,6 +44,8 @@ import urllib.request
 from collections.abc import Mapping
 
 TELEMETRY_OFF = {"DO_NOT_TRACK": "1", "AGENT_STRACE_TELEMETRY": "0"}
+# Hooks without a "cwd" would record the checkout the tests run in.
+WORKING_TREE_OFF = {"AGENT_STRACE_WORKING_TREE": "0"}
 HOST_ENV = "AGENT_STRACE_TELEMETRY_HOST"
 # Nothing listens on the discard port, so a request fails at once.
 CLOSED_HOST = "http://127.0.0.1:9"
@@ -56,7 +61,7 @@ class TelemetryRefusedError(urllib.error.URLError):
 
 def without_telemetry(env: Mapping[str, str]) -> dict[str, str]:
     """Return a copy of ``env`` for a child process that must not send telemetry."""
-    return {**env, **TELEMETRY_OFF}
+    return {**env, **TELEMETRY_OFF, **WORKING_TREE_OFF}
 
 
 def _name(key: str | bytes) -> str:
@@ -139,7 +144,7 @@ def _guard_urlopen() -> None:
 
 
 def install() -> None:
-    os.environ.update(TELEMETRY_OFF)
+    os.environ.update({**TELEMETRY_OFF, **WORKING_TREE_OFF})
     _guard_popen()
     _guard_urlopen()
 

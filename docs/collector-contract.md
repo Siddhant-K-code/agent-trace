@@ -128,6 +128,8 @@ This is contract version **1**.
 | Method | Path | Answer |
 |---|---|---|
 | `GET` | `/health` | `200` `{"status": "ok"}` |
+| `POST` | `/evidence` | Optional [standalone report](#standalone-check-reports) |
+| `GET` | `/evidence/<id>` | Standalone report by case code on the built-in server |
 | `POST` | `/sessions` | `200` `{"session_id": "<id>", "status": "ok"}` |
 | `POST` | `/events` | `200` or `202` `{"accepted": N, "errors": M}`, with `refused` when a line was refused |
 | `GET` | `/sessions` | `200` JSON array of session metadata |
@@ -142,6 +144,51 @@ Every JSON answer is `Content-Type: application/json`; the event stream is
 `application/x-ndjson`. A receiver may add fields to any answer.
 [What agent-strace server implements](#what-agent-strace-server-implements)
 lists the parts that server does not serve.
+
+### Standalone check reports
+
+This optional extension accepts a single client observation through
+`POST /evidence`. It uses the usual authentication and contract headers.
+The UTF-8 JSON body is at most 4096 bytes or a smaller configured limit.
+The [example](https://github.com/Siddhant-K-code/agent-trace/blob/main/tests/fixtures/evidence-only.json)
+shows every permitted field. Reject duplicates, missing fields, unknown
+members, fractions, exponents and negative counts. No event rows are sent.
+
+The three top-level keys are `session_id` (a newly generated case code
+matching `ev1_[0-9a-f]{32}`, never the recording ID), `upload_tier`
+(`evidence-only`) and `evidence`. Reserve this case namespace for reports.
+The exact members of `evidence` follow.
+
+| Field | Interpretation |
+| --- | --- |
+| `version` | Integer 1 |
+| `chain_ok` | Boolean. Local chain consistent, without an external trust anchor |
+| `ended` | Boolean. The last complete event was a session end |
+| `gaps` | Tool calls with no unique outcome plus unpaired result events |
+| `errors` | Recorded error events, separate from failed check results |
+| `unclassified` | Calls with incomplete check evidence, including multiple runners or a passing test inside a failed shell command. They can overlap classified results and cannot earn retry credit |
+| `passed`, `failed`, `unknown` | Linked locally classified check outcomes |
+| `matched_retries` | Failures followed directly for that runner by a passing comparison with the same recorded command, explicit context fields and literal test selection |
+| `later_edits` | Matched retries with a visible write after the retry began, including overlapping edits |
+| `clean_passes`, `clean_retries` | Passes and the matched subset with consistent local chains and matching clean before and after snapshots |
+| `stale_passes` | Passes with an overlapping or later visible write |
+
+Each count is a decimal integer from 0 to 50,000. The three outcome
+counts sum to at most 50,000. Each matched retry accounts for one failure
+and one pass. Clean and stale counts are subsets of their respective
+passes and retries, including among non-retry passes. Clean counts require
+`chain_ok`. An edit can occur after clean snapshots, so those counts can
+overlap. Shell writes, intervening environment changes and uncaptured
+actions may be invisible. A match cannot prove which files a test exercised.
+
+Return `200` with `{"session_id": "<same case code>", "status": "ok"}`.
+Identical retries are idempotent. Refuse a changed report under the same
+code with `409`. Clients require a matching receipt and must never fall
+back to `POST /events` or `POST /sessions` after a refusal.
+
+The built-in server also serves `GET /evidence/<case code>` with the
+stored envelope or `404` for an absent report. It stores the record
+separately from sessions. See [retention](security.md#standalone-reports).
 
 ### GET /health
 
@@ -520,6 +567,34 @@ selection establishes neither identical test execution nor the revision
 tested. Commands, test IDs, names, text and their digests have no place
 in this object.
 
+### Optional revision evidence
+
+Only a result with a valid `data.verification` can also carry
+`data.verification_revision`. Omitting it means no revision report was
+requested or recorded. Its three permitted shapes have exactly the fields
+below. The [illustrative fixture](https://github.com/Siddhant-K-code/agent-trace/blob/main/tests/fixtures/verification-revision.ndjson) combines reports from different options.
+
+| `state` | Other required fields | Meaning |
+| --- | --- | --- |
+| `missing`, `unavailable`, `changed`, `dirty`, `different`, `unverified` | None | Missing snapshot, unsupported evidence or session origin, changed revision or tree, local edits, repository or run mismatch, or unverified local chain, respectively |
+| `local` | `commit`, `tree` | Both snapshots report the same clean revision. No run was requested. |
+| `matched` | `commit`, `tree`, `repository_id`, `run_id`, `attempt`, `ci`, `event` | Local snapshots match one GitHub Actions run's reported head and tree. Its repository matches the session origin. |
+
+The commit and tree are distinct, nonzero, lowercase 40-digit hexadecimal
+Git object IDs. The three numeric fields are plain decimal integers from
+1 through 9007199254740991. `ci` is `success`, `failure`, `pending` or
+`inconclusive`. `event` is `pull_request`, `push` or `other`.
+The IDs can identify a project. Only send them with explicit consent.
+
+The client compares the state captured on the linked call and result.
+This says nothing about changes between or after those snapshots, such
+as a command that edits files, runs the check and restores them. Files
+that Git ignores are not part of the tree.
+The workflow outcome describes one attempt at lookup time. A pull request
+workflow may check out a merge commit. Independently verify the checkout,
+required jobs, test selection and authorization before using this client
+report to settle a review.
+
 ## Bodies and lines a receiver may refuse
 
 This section is about a `POST /sessions` body, for a create or an update,
@@ -533,6 +608,13 @@ same way:
 - a `tenant_id` of more than 256 Unicode code points, with a character of
   general category Cc, or of only Unicode White_Space characters;
 - a line without `event_id` or `timestamp`.
+
+Collectors supporting [standalone reports](#standalone-check-reports)
+may also refuse a reserved case code (including case variants on
+case-insensitive stores), the `evidence-only` tier or a top-level
+`evidence` object with all four report markers `version`, `chain_ok`,
+`matched_retries` and `clean_passes`. Unrelated extensions named
+`evidence` remain valid.
 
 A line without `event_type` is always refused (see
 [POST /events](#post-events)).

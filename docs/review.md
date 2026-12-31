@@ -87,7 +87,8 @@ as writes, so they never raise confidence: when shell redirection is the only
 write evidence, scope is low confidence, the detail says so, and
 `facts.shell_writes` counts the files seen only that way. Only paths are
 shown, never the command. Writes made by `sed -i`, `cp`, `mv`, or an
-interpreter such as `python -c` are not detected. A redirect target also
+interpreter such as `python -c` are not read from the command, but the file can
+be listed as [changed with no recorded write](#files-changed-with-no-recorded-write). A redirect target also
 counts as a file change for validation staleness.
 
 Commands are split into words the way a POSIX shell quotes them, after
@@ -466,6 +467,22 @@ literal-path rules above apply. `bash -n` and `node --check` only check a
 script and do not count. A script run through another command, such as
 `uv run x.py` or `xargs`, or read from stdin is not detected. An edit whose
 result says it failed does not count as a write.
+
+### Files changed with no recorded write
+
+Hooks record the [git working tree](commands.md#recorded-working-tree) when a
+session starts and ends. Scope lists the files whose content changed in between
+and that no linked session has a write for, such as a file `sed -i` or a script
+wrote, under `Changed during the session with no recorded write`. Each one is in
+`facts.unrecorded_change`: `path`, relative to the repository's root, and
+`session_id`.
+
+It does not change the status, so no check result changes. A shell redirect
+target is not listed, since Scope counts it as written, and neither is a file
+that a subagent's session wrote. With `--commits RANGE`, only files that the
+range changes and files that were deleted are listed. A person or another
+program can also have made the change. A session that has not ended is not
+compared.
 
 ### Packages the session installed
 
@@ -885,7 +902,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.160.0
+      - uses: Siddhant-K-code/agent-trace@v0.161.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-ci-checks: "true"
@@ -1095,7 +1112,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: coverage
-      - uses: Siddhant-K-code/agent-trace@v0.160.0
+      - uses: Siddhant-K-code/agent-trace@v0.161.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-coverage: coverage.json
@@ -1365,7 +1382,7 @@ threshold and fail on the `review-evidence` output, which is `linked` only
 when every reviewed session, checkpoint or note has a strong link:
 
 ```yaml
-      - uses: Siddhant-K-code/agent-trace@v0.160.0
+      - uses: Siddhant-K-code/agent-trace@v0.161.0
         id: agent-review
         with:
           review-strict-links: "true"
@@ -1431,7 +1448,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.160.0
+      - uses: Siddhant-K-code/agent-trace@v0.161.0
         with:
           # Empty on merge_group, where the Action reads the range from the event.
           review-commits: ${{ github.base_ref && format('origin/{0}..HEAD', github.base_ref) || '' }}
@@ -1655,7 +1672,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.160.0
+      - uses: Siddhant-K-code/agent-trace@v0.161.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           cognitive-debt: auto                   # off on pull_request; false, report, or check
@@ -1789,7 +1806,7 @@ on:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.160.0
+      - uses: Siddhant-K-code/agent-trace@v0.161.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-disclosure: check
@@ -1839,7 +1856,7 @@ permissions:
   pull-requests: write
 
 # ...
-      - uses: Siddhant-K-code/agent-trace@v0.160.0
+      - uses: Siddhant-K-code/agent-trace@v0.161.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           publish-pr-artifact: "true"
@@ -1977,7 +1994,7 @@ workflow:
     - if: $CI_COMMIT_BRANCH
 
 include:
-  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.160.0/templates/agent-review.yml'
+  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.161.0/templates/agent-review.yml'
 ```
 
 Azure Pipelines:
@@ -2069,7 +2086,7 @@ workflow:
     - if: $CI_COMMIT_BRANCH
 
 include:
-  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.160.0/templates/agent-review.yml'
+  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.161.0/templates/agent-review.yml'
     inputs:
       fail-on: missing,partial
 ```
@@ -2243,7 +2260,7 @@ jobs:
       attestations: write
     steps:
       # ...
-      - uses: Siddhant-K-code/agent-trace@v0.160.0
+      - uses: Siddhant-K-code/agent-trace@v0.161.0
         with:
           review-attest: "true"
 ```
@@ -2880,7 +2897,8 @@ Tools used: `Bash` 9, `Read` 4, `Edit` 4.
 - Shell file writes are found only through redirection and `tee`, and shell
   reads only through the viewers listed above and `<`. Other shell commands
   that write or read files (`sed -i`, `cp`, `mv`, `grep`, scripts) are not
-  seen, and a redirect in a command that failed still counts.
+  seen in the command. A file they changed is listed only when the
+  [working tree](#files-changed-with-no-recorded-write) was recorded, and a redirect in a command that failed still counts.
 - Cognitive debt measures review coverage, not code quality.
 - A review note's findings are reported by the author's machine. CI does not
   derive them, and the note is not signed.

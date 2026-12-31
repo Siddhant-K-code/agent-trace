@@ -102,17 +102,31 @@ confirmed uploads alone.
 [`push --verification`](commands.md#push) inspects a local session before
 discarding content. The extra object reveals the presence and order of
 checks, the reported outcomes, whether replies were cut, and whether
-arguments, the directory a runner ran in or test selections changed. It
-adds no names, paths, free text or fingerprints. Ordinary metadata,
-including identifiers and timestamps, remains visible. The client reserves
-`data.verification` and drops a stored value from every line it sends,
-with or without this option.
+arguments, the directory a runner ran in or test selections changed. On
+its own it adds no names, paths, free text or fingerprints. Ordinary
+metadata, including identifiers and timestamps, remains visible. The
+client reserves `data.verification` and `data.verification_revision` and
+drops a stored value from every line it sends, with or without this option.
+
+Adding `--revision` or `--github-run` changes that. A clean match adds the
+full Git commit and tree IDs of the checked code. These identify a
+project, and a public commit ID names its repository, which is why
+[`export --anonymize`](#trace-anonymization) removes recorded code states.
+A `matched` report also adds the GitHub repository ID, run ID, attempt,
+event and CI outcome.
+`--github-run` sends one `GET` to `https://api.github.com`, even with
+`--dry-run`. It sends `GITHUB_TOKEN`, or `GH_TOKEN` when that is unset,
+and never reads the credentials `gh` stores. It follows a redirect only on
+that origin, so the token goes nowhere else. The run URL, repository name
+and token are not uploaded, printed or written to the ledger.
 
 Treat these labels as client reports. A command can print a misleading
-summary, and a successful process can skip work. Check the original
-evidence, the final revision and authorization separately before clearing
-an exception. A missing object says nothing about success. Live hooks
-and previously confirmed lines cannot supply these facts retroactively.
+summary, and a successful process can skip work. The local trace can be
+rewritten with a valid hash chain, so a `matched` report shows what this
+machine recorded, not what ran. Check the original evidence, the final
+revision and authorization separately before clearing an exception. A
+missing object says nothing about success. Live hooks and previously
+confirmed lines cannot supply these facts retroactively.
 
 ### Local gh-aw firewall grades
 
@@ -163,6 +177,24 @@ Opening a recorded session for review never follows its transcript path.
 Enrichment never stores content less redacted than the session already holds. A session captured with `hook --metadata-only` gets metadata only, even with `--with-text` or `AGENT_STRACE_ENRICH=text`. A session that recorded redaction `on` is redacted again, whatever the environment says when enrichment runs. A session that recorded no redaction mode gets metadata only.
 
 ---
+
+## Standalone reports
+
+`push --evidence-only SESSION_ID` sends a random case code and fixed
+counts and flags. This mode skips product telemetry, including during
+preview and on errors. The request body excludes source identifiers, timestamps,
+commands, prompts, outputs, file paths, Git IDs and workflow IDs. The
+collector still sees the authenticated connection. A distinctive combination
+of counters may identify a case to someone with other records. Treat the
+summary and case code as sensitive. The receiver validates structure and
+consistency. It cannot independently check the original or confer approval.
+
+The built-in collector applies its normal authentication policy. Protect
+it with `--auth-key`. It publishes a private `.ev1_<32 lowercase hex>.json`
+file under the active store using an atomic hard link. Use a filesystem
+that supports hard links. These files are separate from trace listings,
+exports, session retention and deletion. Include them explicitly in the
+collector operator's access, backup and deletion procedures.
 
 ## PII masking
 

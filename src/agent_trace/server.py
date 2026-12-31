@@ -5,6 +5,8 @@ them in the same .agent-traces/ format as local mode. Zero new dependencies —
 uses Python stdlib http.server only.
 
 API:
+    POST /evidence            Receive a standalone check summary
+    GET  /evidence/<id>       Read that summary by its exact opaque ID
     POST /events              Receive a batch of NDJSON events
     POST /sessions            Create or update session metadata
     GET  /sessions            List all sessions (JSON array)
@@ -55,6 +57,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 from urllib.parse import parse_qs, unquote, urlparse
 
+from . import evidence_contract
 from .collector_client import check_session_meta
 from .event_data import (
     NonObjectEventDataError,
@@ -63,7 +66,7 @@ from .event_data import (
     refused_event_warning,
     refused_timestamp_warning,
 )
-from .fileutil import split_lf_lines
+from .fileutil import discard_staged, fsync_directory, open_regular_file, split_lf_lines, stage_atomic
 from .models import SessionMeta, TraceEvent, extra_fields, finite_json_dumps, usable_time
 from .store import (
     AmbiguousSessionPrefixError,
@@ -636,6 +639,13 @@ class CollectorHandler(BaseHTTPRequestHandler):
         # Suppress default access log; write to stderr with our prefix
         sys.stderr.write(f"[server] {fmt % args}\n")
 
+    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+        # A request for a single report includes its private lookup handle.
+        if "/evidence" in getattr(self, "path", ""):
+            self.log_message('"%s /evidence" %s %s', self.command, code, size)
+        else:
+            super().log_request(code, size)
+
     def parse_request(self) -> bool:
         # A new request on the connection gets its own ID.
         self._request_id = ""
@@ -789,10 +799,11 @@ class CollectorHandler(BaseHTTPRequestHandler):
         closes the connection, so a body left unread is never parsed as the
         next request.
         """
+        limit = self._max_body_bytes
+        if urlparse(self.path).path.rstrip("/") == "/evidence":
+            limit = min(limit, evidence_contract.MAX_BYTES)
         try:
-            return read_request_body(
-                self.headers, self.rfile, self._max_body_bytes, reader="collector"
-            )
+            return read_request_body(self.headers, self.rfile, limit, reader="collector")
         except BodyRefused as refusal:
             return self._refuse_body(refusal.status, {"error": refusal.message})
 
@@ -847,6 +858,10 @@ class CollectorHandler(BaseHTTPRequestHandler):
             return
         parsed_url = urlparse(self.path)
         path = parsed_url.path.rstrip("/")
+
+        if path.startswith("/evidence/"):
+            self._handle_get_evidence(path.removeprefix("/evidence/"))
+            return
 
         # ------------------------------------------------------------------
         # Dashboard UI routes (only when --dashboard is enabled)
@@ -1143,6 +1158,10 @@ class CollectorHandler(BaseHTTPRequestHandler):
         if body is None:
             return
 
+        if path == "/evidence":
+            self._handle_post_evidence(body)
+            return
+
         if path == "/events":
             self._handle_post_events(body)
             return
@@ -1152,6 +1171,73 @@ class CollectorHandler(BaseHTTPRequestHandler):
             return
 
         self._send_json(404, {"error": "not found"})
+
+    def _evidence_file(self, sid: str) -> Path:
+        # A sidecar is invisible to session listing and tenant administration.
+        return self.store._store_file(f".{sid}.json", "evidence report")
+
+    def _read_evidence(self, sid: str) -> dict | None:
+        path = self._evidence_file(sid)
+        try:
+            fd = open_regular_file(path)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(fd, "rb") as f:
+            summary = evidence_contract.decode(f.read(evidence_contract.MAX_BYTES + 1))
+        if summary["session_id"] != sid:
+            raise ValueError("wrong evidence ID")
+        return summary
+
+    def _handle_get_evidence(self, sid: str) -> None:
+        if not evidence_contract.valid_id(sid):
+            self._send_json(400, {"error": "invalid evidence ID"})
+            return
+        try:
+            summary = self._read_evidence(sid)
+        except (OSError, ValueError, RecursionError):
+            self._send_json(500, {"error": "cannot read evidence"})
+            return
+        if summary is None:
+            self._send_json(404, {"error": "evidence not found"})
+            return
+        self._send_json(200, summary)
+
+    def _create_evidence(self, summary: dict) -> bool:
+        """Publish a complete file exactly once, even when file locks are unavailable."""
+        sid = summary["session_id"]
+        # A legacy session might predate the reserved ID format.
+        if self.store._session_dir(sid).exists():
+            return False
+        path = self._evidence_file(sid)
+        staged = stage_atomic(path, finite_json_dumps(summary), mode=0o600)
+        try:
+            # Unlike replace, link cannot overwrite a concurrent writer.
+            try:
+                os.link(staged, path)
+            except FileExistsError:
+                return self._read_evidence(sid) == summary
+            fsync_directory(path.parent)
+            return True
+        finally:
+            discard_staged(staged)
+
+    def _handle_post_evidence(self, body: bytes) -> None:
+        try:
+            summary = evidence_contract.decode(body)
+        except (ValueError, RecursionError):
+            self._send_json(400, {"error": "invalid evidence report"})
+            return
+        sid = summary["session_id"]
+        try:
+            with self._lock, self.store.write_lock():
+                accepted = self._create_evidence(summary)
+        except (OSError, ValueError, RecursionError):
+            self._send_json(500, {"error": "cannot store evidence"})
+            return
+        if not accepted:
+            self._send_json(409, {"error": "evidence ID conflict"})
+            return
+        self._send_json(200, {"session_id": sid, "status": "ok"})
 
     def _handle_post_events(self, body: bytes) -> None:
         """Accept a batch of NDJSON events.
@@ -1234,6 +1320,10 @@ class CollectorHandler(BaseHTTPRequestHandler):
             if not isinstance(event.session_id, str):
                 raise ValueError("session ID must be a string")
             session_id = validate_session_id(event.session_id)
+            if evidence_contract.valid_id(session_id.lower()):
+                return INVALID_SESSION_ID, seq
+            if evidence_contract.reserved_fields(extra_fields(event)):
+                return INVALID_EVENT, seq
         except ValueError as exc:
             sys.stderr.write(f"[server] event parse error: {exc}\n")
             return INVALID_SESSION_ID, seq
@@ -1270,6 +1360,9 @@ class CollectorHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "session_id required"})
                 return
             session_id = validate_session_id(session_id)
+            if evidence_contract.valid_id(session_id.lower()) or evidence_contract.reserved_fields(data):
+                self._send_json(400, {"error": "evidence requires a separate upload"})
+                return
 
             with self._lock:
                 # _meta_exists raises for a session the store refuses.

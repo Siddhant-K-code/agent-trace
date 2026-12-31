@@ -563,7 +563,7 @@ permissions:
   pull-requests: write
 
 steps:
-  - uses: Siddhant-K-code/agent-trace@v0.160.0
+  - uses: Siddhant-K-code/agent-trace@v0.161.0
     with:
       config: .agent-evals.yaml
       baseline: .agent-evals-baseline.json
@@ -910,6 +910,21 @@ Hooks:     changed since session abc123def456ghij
   agent-strace hook runs any more, no session is recorded either. To check the
   current files, run `setup --verify`.
 
+`health` also lists the files that git says changed during the session and that
+no file event names, from the [working tree](#recorded-working-tree) the hooks
+record when the session starts and ends.
+
+```
+Files:     1 file changed with no file event
+  - invoice.py (+7 -4)
+```
+
+- The change was made by a shell command, a script, another program or a
+  person. The trace does not say which.
+- It prints `not compared` when a state is missing, such as for a session that
+  has not ended, with the reason when a hook recorded one.
+- This is a fact, and never changes the status or the exit code.
+
 `--format json` prints the evidence-health result and the inputs supplied to it:
 
 | Key | Contents |
@@ -922,6 +937,7 @@ Hooks:     changed since session abc123def456ghij
 | `tool_evidence` | Only with `--tool-evidence`. One row per call in order, or `[]` if none. Each has `call_event`, `outcome` (`recorded_result`, `recorded_error`, `missing`, `ambiguous`), `outcome_event` (event number or `null` without a match), and `reply` (`omitted`, `truncated`, `absent` or `recorded` for results, otherwise `null`) |
 | `redaction` | `mode` (`on`, `off`, `mixed` or `not_recorded`), `session_start_modes` (`on`, `off` or `not_recorded` for each session start in order: the implicit start first when the first hook was not SessionStart, then each `session_start` event), `redacted_event_count` and `metadata_redacted` |
 | `hook_config` | Only when the session's hooks recorded it, even if this copy omits it: `compared_with` (the earlier session, or `null`), `changes`, each with `path` and `change` (`changed`, `added`, `removed` or `agent_strace_entry_removed`), and `omitted` (`true` only on a metadata-tier copy that omits the hook file paths, digests or directory) |
+| `working_tree` | Only when the session's hooks recorded it: `compared` (`true` when an end was compared with its start), `unavailable` (why not, or `null`) and `unrecorded_change`, each with `path`, and `added` and `removed`, `deleted` or `shell_target` when they apply |
 | `capture_matrix` | `schema_version`, `version` (SHA-256 of the packaged matrix), the `entry` applied or `null`, its `blind_spots` (`source`, `text`, and `capability` for coverage lines) and a `note` when no entry was applied |
 | `external` | Only with `--commits`, `--otel-logs` or `--agent-trace-records`: `commits`, `otel_logs` (file name), `agent_trace_records` (file name), `graded` (always `false`), `shows_agent` (see [agent involvement](evidence-health.md#agent-involvement)) and `signals`, each with `source` (`entire_checkpoint`, `copilot_agent_logs`, `claude_session`, `assisted_by`, `generated_by`, `made_with`, `agent_coauthor`, `agent_author`, `aider_name`, `claude_code_otel`, `commit_trailers`, `git_ai_notes` or `agent_trace_records`), `subject`, `status`, `confidence`, `detail` and `facts` |
 | `checkpoint_signatures` | Only for a session read from an Entire checkpoint: one entry per checkpoint with `checkpoint_id`, `state` (see [checkpoint signatures](review.md#checkpoint-signatures)), `commit`, `key`, `checked_by` (`git`, `github` or `null`), `head_commit` and `reason` |
@@ -1537,7 +1553,9 @@ a regular file, or cannot be written or removed.
 
 ### `push`
 ```
-agent-strace push [--all] [--endpoint URL] [--verification] [--dry-run [--show]]
+agent-strace push [--all] [--endpoint URL] [--verification [--revision] [--github-run URL]]
+                  [--dry-run [--show]]
+agent-strace push --evidence-only SESSION_ID [--endpoint URL] [--dry-run [--show]]
 agent-strace push --discover DIR [--discover DIR ...] [--dry-run]
 agent-strace push on [--all]
 agent-strace push off [--all]
@@ -1546,6 +1564,40 @@ Upload the sessions of the trace store (`--trace-dir`, see
 [Global options](#global-options)) to the collector this machine signed in
 to with [`login`](#login), and confirm each one by count. `push` runs once,
 when you run it.
+
+**Send a check summary without events.** Choose a single recording by
+its full local ID. Previewing works offline without a saved key.
+
+```bash
+agent-strace push --evidence-only SESSION_ID --dry-run --show
+```
+
+The preview shows one [standalone report](collector-contract.md#standalone-check-reports).
+Check the failure count, comparable retries and any overlapping or later edits.
+For example, one failed check and one comparable pass with `later_edits: 1`
+means someone should check what changed and whether a fresh run is needed.
+If no outcome was recorded, look at the original locally. No report can
+reconstruct information that was never captured.
+
+To submit, first confirm that the collector supports `POST /evidence`.
+Use a signed-in machine and a project already allowed for upload. Stop
+automatic metadata uploads with `agent-strace push off --all` if enabled.
+Check any separately configured live streaming or exports as well. Then run
+`agent-strace push --evidence-only SESSION_ID`. Keep the returned case code
+with the local recording if you need to revisit it.
+
+This option is manual. It cannot be combined with `--all`, discovery,
+`on`, `off`, `--verification`, `--revision` or `--github-run`. It never
+queries GitHub. It processes at most 64 MiB and 50,000 events and refuses
+an empty recording, an unfinished final line or conflicting tenant IDs.
+A missing session end and an unverified local chain are visible in the
+summary. Each invocation creates a fresh code, so the preview and a later
+upload have different codes. If the recording grows, the counts can change
+too. Transport retries reuse the same body. A new invocation creates a new
+case. There is no automatic fallback to a session or an event upload.
+
+The ordinary push ledger is unchanged. A later `push` without this flag
+can still upload metadata for this session. See [privacy limits](security.md#standalone-reports).
 
 **Optional metadata facts.** To see which calls look like tests and which
 replies were cut, choose either or both facts in the environment of the
@@ -1618,6 +1670,56 @@ It does not enable hook uploads, restore omitted content or update
 confirmed lines. Keep the same options on retries. This mode holds one
 session in memory for pairing and skips sessions over 64 MiB or 50,000
 events. The two Boolean annotations above are independent.
+
+**Which revision did the check see?** Enable [code state around checks](setup.md#code-state-around-checks)
+before recording. For a manual batch, first inspect the local evidence offline.
+
+```bash
+agent-strace push --verification --revision --dry-run --show
+```
+
+Look for `data.verification_revision` beside `data.verification` on the result.
+A `local` state includes the commit and tree IDs from matching clean snapshots
+at the start and end of the check. Missing snapshots cannot be reconstructed
+from the current checkout. [Other states](collector-contract.md#optional-revision-evidence)
+explain gaps and mismatches. Git IDs can identify a project. Inspect them
+before sharing.
+
+The snapshots are taken just before and just after the whole shell call.
+A call that edits a file, runs the check and restores the file, such as
+`sed -i s/1/2/ a.py && pytest && git checkout -- a.py`, still reports the
+clean commit, although the check read other code. Files that Git ignores
+are not part of the tree. A session edited with a rebuilt hash chain can
+report any IDs, so treat this as what the machine recorded.
+
+To compare with a specific GitHub Actions run, supply its run URL.
+
+```bash
+agent-strace push --verification --github-run https://github.com/OWNER/REPO/actions/runs/ID --dry-run --show
+```
+
+**This preview contacts GitHub.** `--github-run` implies `--revision` and
+looks up the run once per command, even with `--all`. The lookup uses
+`GITHUB_TOKEN` or, if absent, `GH_TOKEN` when available, and never reads
+the credentials `gh` stores. Any other URL shape, such as a job page,
+exits 2 before any lookup. If the lookup fails, the batch stops before
+upload. Use a run whose head and base repositories are the same. A
+`matched` result includes the repository ID, run ID, attempt, event and
+CI outcome. The run's latest attempt and outcome are read at lookup time,
+so wait for the run to finish before uploading. The collector keeps the
+first copy of each line, so a retry cannot replace a `pending` it stored.
+This compares the run's repository to the session's recorded Git origin
+and its head and tree to both check snapshots. A session origin this
+client cannot read gives `unavailable`. A shell can switch directories.
+These fields cannot identify which clone it used.
+Read the CI outcome separately from the local check outcome. A workflow can
+check out a merge commit or run a different suite. Verify the actual checkout,
+jobs, tests, current PR head and authorization before closing a review.
+
+Both options require `--verification` and work only on manual uploads and
+previews. They leave previously confirmed lines unchanged. `push` takes
+full option names only, so a prefix such as `--rev` or `--dry` is an error
+rather than an opt-in.
 
 **Which sessions.** A manual push includes existing sessions of any age
 whose project has `"upload": true` in `push.json`. The project is the exact
@@ -1896,7 +1998,7 @@ over 2048 characters.
 
 `push` never reads `AGENT_STRACE_ENDPOINT`, which switches the hooks to live
 streaming. Hooks run with `--metadata-only` stream with these rules: see
-[`hook`](#hook). Without a key in `push.json`, `push` makes no network request, and a
+[`hook`](#hook). Without a key in `push.json`, `push` makes no collector request, and a
 key shorter than 16 characters stops it the same way: `push` does not send
 one, so get a longer key from the collector, then run `login` again. Text from
 the collector that `push` shows is one line of at most 200 characters, with
@@ -2066,7 +2168,8 @@ goes unseen.
 **`--dry-run`** prints the endpoint and where it came from, why a push would
 stop if it would, the tier, each session with the lines and bytes that would
 leave, the values left out or replaced by field, and the sessions left out.
-It sends nothing, writes nothing, and works without a key. `--show` also
+It makes no collector request, writes nothing and works without a collector
+key. Only an explicit `--github-run` contacts GitHub. `--show` also
 prints each `POST /sessions` body and `POST /events` line as it would be
 sent, on your own terminal. For a session `push` would read the counts for
 first, the dry run cannot know what the collector has for it, and shows the
@@ -2080,15 +2183,18 @@ lines posts it.
 | `--endpoint URL` | see above | The collector to push to. It must be the endpoint in `push.json`, in any spelling of it |
 | `--all` | off | Upload from reviewed stores. With `on` or `off`, change automatic uploads for this login instead |
 | `--discover DIR` | off | Review existing projects under DIR without uploading. Repeat for more roots. Cannot combine with `--all` |
-| `--dry-run` | off | Print the upload plan or list discovered projects without saving or sending |
+| `--dry-run` | off | Print the plan or discovered projects without saving or uploading. An explicit `--github-run` still queries GitHub |
+| `--evidence-only SESSION_ID` | off | Send one standalone check summary with a fresh case code and zero event rows. Preview with `--dry-run --show` |
 | `--verification` | off | Include client-reported check outcomes and retry comparisons on linked results in a batch or preview |
+| `--revision` | off | With `--verification`, include local revision evidence and, for a clean match, commit and tree IDs |
+| `--github-run URL` | off | With `--verification`, query a GitHub Actions run even during preview. Implies `--revision` |
 | `--show` | off | With a manual upload dry run, also print each body and line that would be sent |
 
 | Exit code | Meaning |
 |---|---|
 | `0` | Every session that can go is uploaded, up to date, streamed or settled by exact count, or the dry run printed |
-| `1` | A session is not uploaded, or the run stopped: not logged in, another endpoint named, the key refused, the collector not reached or asking to wait too long, another `push` running on the store, or a ledger of another version |
-| `2` | `--endpoint`, `AGENT_STRACE_PUSH_ENDPOINT` or `push.endpoint` is not a usable URL; or, with neither of the first two set, the config file in the current directory cannot be read or has a `push` that is not a block or an object; or `--show` without `--dry-run` |
+| `1` | A session is not uploaded, or the run stopped: not logged in, another endpoint named, the key refused, the collector not reached or asking to wait too long, a requested GitHub run could not be read, another `push` running on the store, or a ledger of another version |
+| `2` | `--endpoint`, `AGENT_STRACE_PUSH_ENDPOINT` or `push.endpoint` is not a usable URL; or, with neither of the first two set, the config file in the current directory cannot be read or has a `push` that is not a block or an object; or an invalid combination of push options, or a `--github-run` value that is not a run URL |
 | `130` | Stopped with Ctrl-C; the sessions confirmed before it are in the ledger |
 
 ---
@@ -2316,6 +2422,8 @@ Plain-English phase breakdown: what the agent did, files touched, retries, waste
 
 When the agent gave a `bash` call a `description`, as Claude Code and Copilot CLI do, a `Purpose (agent-stated): <description>` line follows its `Ran:` line. When the session states a goal with Entire's `echo "Entire-Session-Intent: <goal>"`, or was read from an Entire checkpoint that holds one, a `Goal (agent-stated, unverified): <goal>` line follows the `Session:` line, and the echo is not listed as a command. Both are the agent's own words and are shown only when they are [short plain text](review.md#the-agents-stated-goal).
 
+A `Changed with no file event` line after `Files touched` lists the files that git says changed during the session and that no edit is recorded for, such as a file a Python heredoc wrote. `+7 -4` are git's line counts, and `shell redirect` means that a recorded shell command names the file as a `>` or `tee` target. The hooks record the [working tree](#recorded-working-tree) this needs when the session starts and ends.
+
 ### `blame`
 ```
 agent-strace blame FILE:LINE [--json]
@@ -2509,7 +2617,7 @@ records the result then adds its own `code_state`, with no flag of its own.
 
 | Event | Recorded data |
 |---|---|
-| `session-start` | Start the provider-scoped session, or continue it on `resume` or `compact` and keep its metadata. Records `redaction`: `on` or `off`, the secret-redaction mode the hook wrote with, `hook_config`: the hook config files in use, each with `path`, `digest` and `agent_strace`, and `config_inventory`: the setup of a Claude Code, Codex or Copilot CLI session. See [Recorded setup](#recorded-setup) |
+| `session-start` | Start the provider-scoped session, or continue it on `resume` or `compact` and keep its metadata. Records `redaction`: `on` or `off`, the secret-redaction mode the hook wrote with, `hook_config`: the hook config files in use, each with `path`, `digest` and `agent_strace`, and `config_inventory`: the setup of a Claude Code, Codex or Copilot CLI session. See [Recorded setup](#recorded-setup). In a git repository, also `working_tree`: see [Recorded working tree](#recorded-working-tree) |
 | `user-prompt` | User prompt text and available provider metadata |
 | `pre-tool` | Tool name and input before execution, plus `agent_id` and `agent_type` when a Codex subagent made the call |
 | `post-tool` | Successful tool result and duration when it can be linked to the call, `read` metadata (`path`/`url`, `start_line`, `end_line`, `total_lines`, `bytes`, `summary`, and `sha256`, which is omitted for sensitive paths or redacted content) on file reads (`Read`, `read_file`, `file_read`, `view`, `open_file`, and their `mcp__<server>__` forms) and web fetches, plus `agent_id` and `agent_type` when a Codex subagent made the call |
@@ -2518,7 +2626,7 @@ records the result then adds its own `code_state`, with no flag of its own.
 | `stop` | Assistant response or provider stop metadata |
 | `subagent-start` | Subagent start in the parent session: agent type and name, plus the child session ID for GitHub Copilot CLI or the agent ID for Codex |
 | `subagent-stop` | Subagent stop in the parent session, with the same fields and the stop reason when the provider sends one. For Codex, also the subagent's final message as `text` and its `agent_transcript_path`, both redacted |
-| `session-end` | Finish the active session and clear its hook state. Records `duration_ms`, the time since `started_at` in `meta.json`, and stores it as `total_duration_ms`. When `started_at` is not a usable time, or is later than the end, the session still ends, `session_end` has no `duration_ms`, and `total_duration_ms` is 0. A repeated `session-end` for a session that already ended, and was not resumed since, records nothing and keeps the first end time |
+| `session-end` | Finish the active session and clear its hook state. Records `duration_ms`, the time since `started_at` in `meta.json`, and stores it as `total_duration_ms`. When `started_at` is not a usable time, or is later than the end, the session still ends, `session_end` has no `duration_ms`, and `total_duration_ms` is 0. A repeated `session-end` for a session that already ended, and was not resumed since, records nothing and keeps the first end time. In a git repository, also records [`working_tree`](#recorded-working-tree) |
 | `post-model-request` | Codex only: one `llm_response` per model request with the model, status, error, turn ID and token usage, plus `agent_id` and `agent_type` for a subagent's request |
 
 #### Recorded setup
@@ -2642,6 +2750,75 @@ Provider-specific aliases in generated configurations are normalized to these
 events. Prefer `agent-strace setup --cli PROVIDER` over invoking `hook`
 manually. See [setup.md](setup.md) for provider event coverage and generated
 configuration paths.
+
+#### Recorded working tree
+
+An edit made through the shell leaves no file event: `sed -i`, `cp`,
+`python - <<E` and a script can all write a file that the trace never names. So
+the `session-start` and `session-end` hooks record what differs from `HEAD` in
+the git working tree, as `working_tree`. [`explain`](#explain),
+[`health`](#health) and [`review`](review.md#files-changed-with-no-recorded-write)
+compare it with the file events.
+
+```json
+"working_tree": {
+  "version": 1,
+  "head": "1f0c2e9a7b3d",
+  "changes": [
+    {"path": "invoice.py", "added": 7, "removed": 4},
+    {"path": "notes.txt"}
+  ],
+  "tree_digest": "9b2f6c0d4e8a71335c1f0a9be27d6641",
+  "since_start": [{"path": "invoice.py", "added": 7, "removed": 4}],
+  "state_digest": "51d0c7e2a94b6f3808be4d17c2f59a60",
+  "duration_ms": 82
+}
+```
+
+| Key | Contents |
+|---|---|
+| `head` | The first 12 digits of the `HEAD` commit |
+| `changes` | What differs from `HEAD`, untracked files included, with git's line counts. An untracked or binary file has no counts, and a deleted one has `deleted`. Paths are relative to the root of the repository |
+| `tree_digest` | The first 32 hex digits of a SHA-256 of `changes` and of the content IDs of those files, so an edit that keeps the counts changes it. A file on the [sensitive list](#audit) has no content ID |
+| `directory` | The session's directory in the repository, when it is not the root |
+| `root` | The real path of the repository, only when the session's directory was reached through a symlink |
+| `since_start` | Only at the end: the files whose content is not what it was at the start. It has no counts for a file that was already changed at the start, or when `HEAD` moved. `links` names the tracked symlinks that lead to the file, so an edit through one counts |
+| `state_digest` | The first 32 hex digits of a SHA-256 of the state file described below, as the start wrote it and as the end read it. When the two differ, something else changed the file and the session is not compared: `health` shows `state changed` |
+| `unavailable` | In place of the others, why there is no state: a [code state reason](setup.md#code-state-around-checks), such as `timeout` or `unsupported` |
+
+- A file that was changed before the session and not touched since is not in
+  `since_start`.
+- When `HEAD` moved, `since_start` has the uncommitted files, and the files of
+  commits, amended commits and reverts made in this checkout, read from the
+  reflog. What a pull, a merge, a rebase, a cherry-pick or a checkout brought in
+  is left out. `git merge --squash` and then `git commit` looks like any commit,
+  so its files are listed.
+- A file on the [sensitive list](#audit) that was already changed at the start is
+  compared by its size and time.
+- A `resume` starts from a new state, unless the run before it never ended.
+  Then, and with `compact`, the first state is kept.
+- The end records nothing when there is no state of the start, such as after a
+  start that was `unavailable`.
+- With `AGENT_TRACE_DIR` outside the repository, a session that ends in another
+  repository, such as one nested in the first, is not compared.
+- No file content is stored. The start hook keeps the content IDs in a state
+  file in the trace directory, readable only by you, until the session ends.
+- Git runs under the rules of the [code state](setup.md#code-state-around-checks)
+  capture: on a temporary copy of the index and the config, never with a
+  command that the repository's own config names, and with the same
+  unsupported repositories. Its limits are 1 second at the start, 0.8 seconds
+  at the end and 1,000 changed files. On Linux and macOS, git and the temporary
+  copies do not outlive a hook that the agent stops, and are gone about a
+  second after one that it kills with SIGKILL.
+- Set `AGENT_STRACE_WORKING_TREE=0` in the environment of the hooks to turn it
+  off, such as in a very large repository.
+- Nothing is recorded outside a git repository, for a directory that no longer
+  exists, with `--metadata-only`, or when
+  `AGENT_STRACE_ENDPOINT` sends events to a collector. `share`, HTML replays,
+  `export --anonymize`, and OTLP and EU AI Act exports leave it out.
+- A session that never ends, such as one whose terminal was closed, has nothing
+  to compare. A person, or another session in the same checkout, can also have
+  made the change.
 
 ### `pr-comment`
 ```
