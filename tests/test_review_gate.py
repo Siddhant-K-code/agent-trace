@@ -1183,9 +1183,13 @@ class _FactGitHub(_FakeGitHub):
         if path.endswith("/issues/12/timeline"):
             data = self.timeline
         elif path.endswith("/pulls/12/comments"):
+            query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(request.full_url).query))
+            size, page = int(query["per_page"]), int(query["page"])
             data = self.comments
-        elif path.endswith(f"/compare/{self.base}...{self.old}"):
-            data = {"files": self.files}
+            if isinstance(data, list):
+                data = data[(page - 1) * size:page * size]
+        elif path.startswith(f"/repos/octo/app/compare/{self.base}..."):
+            data = self.files if isinstance(self.files, Exception) else {"files": self.files}
         else:
             return super().__call__(request, timeout)
         self.requests.append(request)
@@ -1213,6 +1217,57 @@ class TestApprovals(_Case):
         read = read_github_approvals(change, opener=github)
         return build_change_record(report, sessions, change=change, approvals=read)
 
+    def test_dismissed_feedback_needs_its_original_state(self):
+        for previous, expected in (("changes_requested", True), ("commented", True),
+                                   ("approved", False), ("other", None), (None, None)):
+            with self.subTest(previous=previous):
+                api = _FactGitHub()
+                api.reviews[0].update(state="DISMISSED", id=55)
+                if previous is None:
+                    api.timeline = OSError("unavailable")
+                else:
+                    api.timeline.append({"event": "review_dismissed", "dismissed_review": {
+                        "review_id": 55, "state": previous,
+                    }})
+                alice = self.record(api)["approval"]["approvals"][0]
+                self.assertIs(alice["earlier_reviews"], expected)
+
+    def test_optional_reads_stop_after_a_limit_or_timeout(self):
+        for err in (TimeoutError(), urllib.error.URLError(TimeoutError()),
+                    urllib.error.HTTPError("https://api.github.com", 403, "rate limit", {}, None),
+                    urllib.error.HTTPError("https://api.github.com", 429, "slow down", {}, None)):
+            with self.subTest(error=err):
+                api = _FactGitHub()
+                api.timeline = err
+                record = self.record(api)
+                self.assertEqual(record["approval"]["independent"], "yes")
+                alice, bob = record["approval"]["approvals"]
+                self.assertIsNone(alice["comments"])
+                self.assertEqual(alice["lines_changed"], 7)
+                self.assertIsNone(bob["files_changed"])
+                self.assertFalse(any("/comments?" in url or "/compare/" in url for url in api.urls))
+                self.assertIn("committer date", " ".join(record["limits"]))
+
+    def test_optional_comparisons_stop_after_first_timeout(self):
+        api = _FactGitHub()
+        api.files = TimeoutError()
+        api.reviews.append({**_review("Clara", commit="c" * 40), "submitted_at": api.at(19)})
+        rows = self.record(api)["approval"]["approvals"]
+        self.assertEqual(sum("/compare/" in url for url in api.urls), 1)
+        self.assertEqual(len(rows), 3)
+
+    def test_comment_ignores_large_records_and_non_regular_files(self):
+        from agent_trace.review_gate import approval_summary
+
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "record")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(self.record(_FactGitHub()), handle)
+            with patch("agent_trace.review_gate._MAX_APPROVAL_BYTES", 64, create=True):
+                self.assertEqual(approval_summary(path, GITHUB_CHANGE), "")
+            with patch("agent_trace.review_gate.stat.S_ISREG", return_value=False):
+                self.assertEqual(approval_summary(path, GITHUB_CHANGE), "")
+
     def test_comment_uses_only_facts_on_this_head(self):
         from agent_trace.review_gate import approval_summary
 
@@ -1231,7 +1286,7 @@ class TestApprovals(_Case):
             item.update(comments="private", earlier_reviews=None)
             with open(path, "w", encoding="utf-8") as handle:
                 json.dump(record, handle)
-            self.assertIn("| 2 | — | — |", approval_summary(path, GITHUB_CHANGE))
+            self.assertIn("| 2 | unknown | unknown |", approval_summary(path, GITHUB_CHANGE))
             item["reviewer"] = "alice\n@someone"
             with open(path, "w", encoding="utf-8") as handle:
                 json.dump(record, handle)
@@ -1259,6 +1314,96 @@ class TestApprovals(_Case):
                 api.assert_not_called()
                 self.assertEqual("Minutes to approve" in out.getvalue(), bool(filename))
                 self.assertNotIn("Bob", out.getvalue())
+            for key, value in (("repo", "octo/other"), ("pr", 13), ("api_url", "https://api.example.org"),
+                               ("platform", "gitlab")):
+                with self.subTest(key=key):
+                    override = build_parser().parse_args(["--trace-dir", root, "pr-comment", "--review", "--dry-run"])
+                    setattr(override, key, value)
+                    with _ci_env(**env, AGENT_STRACE_APPROVAL_RECORD=path), redirect_stdout(io.StringIO()), \
+                            patch("agent_trace.review_gate.approval_summary") as summary:
+                        cmd_pr_comment(override)
+                    summary.assert_not_called()
+
+    def test_approval_in_a_draft_has_no_elapsed_time(self):
+        api = _FactGitHub()
+        api.timeline.extend([
+            {"event": "converted_to_draft", "created_at": api.at(12)},
+            {"event": "ready_for_review", "created_at": api.at(17)},
+        ])
+        alice, bob = self.record(api)["approval"]["approvals"]
+        self.assertIsNone(bob["minutes_to_approve"])
+        self.assertEqual(alice["minutes_to_approve"], 3)
+        api.timeline = []
+        api.pull["draft"] = True
+        for row in self.record(api)["approval"]["approvals"]:
+            self.assertIsNone(row["minutes_to_approve"])
+
+    def test_feedback_past_the_last_page_is_unknown(self):
+        api = _FactGitHub()
+        api.comments = [api.comments[0]] * 1001
+        alice = self.record(api)["approval"]["approvals"][0]
+        self.assertEqual(sum("/comments?" in url for url in api.urls), 10)
+        self.assertIsNone(alice["comments"])
+        self.assertEqual(alice["minutes_to_approve"], 4)
+
+    def test_pending_feedback_is_not_public_and_incomplete_activity_is_unknown(self):
+        api = _FactGitHub()
+        api.reviews.append({**_review("Alice", "PENDING"), "id": 44})
+        api.comments[0]["pull_request_review_id"] = 44
+        del api.reviews[0]["commit_id"]
+        alice = self.record(api)["approval"]["approvals"][0]
+        self.assertEqual(alice["comments"], 2)
+        self.assertIsNone(alice["earlier_reviews"])
+        api.comments.append("malformed")
+        self.assertIsNone(self.record(api)["approval"]["approvals"][0]["comments"])
+
+    def test_partial_or_unreadable_comparison_preserves_approval(self):
+        api = _FactGitHub()
+        api.files.append({"deletions": 2})
+        baseline = self.record(api)
+        bob = baseline["approval"]["approvals"][1]
+        self.assertIsNone(bob["lines_changed"])
+        self.assertEqual(bob["files_changed"], 2)
+        api.files = RecursionError()
+        record = self.record(api)
+        self.assertEqual(record["gate"], baseline["gate"])
+        self.assertEqual(record["approval"]["independent"], baseline["approval"]["independent"])
+        bob = record["approval"]["approvals"][1]
+        self.assertIsNone(bob["lines_changed"])
+        self.assertIsNone(bob["files_changed"])
+        self.assertEqual(bob["minutes_to_approve"], 5)
+
+    def test_only_ten_distinct_older_commits_are_compared(self):
+        api = _FactGitHub()
+        api.reviews = [
+            {**_review(f"user{i}", commit=f"{i + 1:040x}"), "submitted_at": api.at(18)}
+            for i in range(12)
+        ]
+        rows = self.record(api)["approval"]["approvals"]
+        self.assertEqual(len(rows), 12)
+        self.assertEqual(len({url for url in api.urls if "/compare/" in url}), 10)
+        self.assertEqual(sum(row["lines_changed"] == 3 for row in rows), 10)
+        self.assertEqual(sum(row["files_changed"] is None for row in rows), 2)
+
+    def test_comment_rejects_wrong_context_and_rows_without_facts(self):
+        from agent_trace.review_gate import approval_summary
+
+        record = self.record(_FactGitHub())
+        path = os.path.join(self.tmp.name, "record.json")
+
+        def summary(data, change=GITHUB_CHANGE):
+            with open(path, "w", encoding="utf-8") as stream:
+                json.dump(data, stream)
+            return approval_summary(path, change)
+
+        self.assertIn("alice", summary(record))
+        self.assertEqual(summary(dict(record, schema="other")), "")
+        block = record["approval"]
+        self.assertEqual(summary(dict(record, approval=dict(block, recorded=False))), "")
+        change = dict(GITHUB_CHANGE, forge="gitlab")
+        self.assertEqual(summary(dict(record, change=change), change), "")
+        del block["approvals"][0]["minutes_to_approve"]
+        self.assertEqual(summary(record), "")
 
     def test_incomplete_dates_and_invalid_counts_stay_unknown(self):
         api = _FactGitHub()

@@ -44,6 +44,7 @@ import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlsplit
 from xml.sax.saxutils import escape, quoteattr
 
@@ -782,6 +783,7 @@ def _lines_changed(diff: dict) -> int | None:
 
 def _activity(
     login: str, sha: str, submitted: datetime, reviews: list, comments: list | None,
+    dismissed: Mapping[int, str],
 ) -> tuple[int | None, bool | None]:
     """Count public, submitted feedback only, including the approval itself."""
     count, complete = 0, comments is not None
@@ -799,7 +801,12 @@ def _activity(
         if isinstance(body, str) and body.strip():
             count += 1
         other = _sha(review.get("commit_id"))
-        if when < submitted and review.get("state") in ("COMMENTED", "CHANGES_REQUESTED"):
+        state = review.get("state")
+        if state == "DISMISSED" and when < submitted and (not other or other.lower() != sha):
+            state = dismissed.get(review["id"]) if _is_count(review.get("id")) else None
+            if state not in ("APPROVED", "COMMENTED", "CHANGES_REQUESTED") and not earlier:
+                earlier = None
+        if when < submitted and state in ("COMMENTED", "CHANGES_REQUESTED"):
             if other and sha and other.lower() != sha:
                 earlier = True
             elif not other and not earlier:
@@ -837,17 +844,39 @@ def _approval_facts(
         return
     errors = (_Unexpected, PRCommentError, OSError, ValueError, http.client.HTTPException, RecursionError)
 
+    stopped = False
+
+    def stop_on_limit(error: BaseException) -> None:
+        nonlocal stopped
+        cause = error.__cause__ if isinstance(error, PRCommentError) else error
+        if isinstance(cause, HTTPError):
+            stopped = cause.code in (403, 429)
+        elif isinstance(cause, URLError):
+            stopped = isinstance(cause.reason, TimeoutError)
+        else:
+            stopped = isinstance(cause, TimeoutError)
+
     def pages(path: str) -> list | None:
+        if stopped:
+            return None
         try:
             rows, more = _github_pages(
                 f"{repo_url}/{path}?per_page={_PAGE_SIZE}", token, _REVIEW_PAGES, opener,
             )
             return None if more else rows
-        except errors:
+        except errors as exc:
+            stop_on_limit(exc)
             return None
 
     timeline = pages(f"issues/{number}/timeline")
     comments = pages(f"pulls/{number}/comments")
+    dismissed = {}
+    for event in timeline or ():
+        if not isinstance(event, dict) or event.get("event") != "review_dismissed":
+            continue
+        row = event.get("dismissed_review")
+        if isinstance(row, dict) and _is_count(row.get("review_id")) and isinstance(row.get("state"), str):
+            dismissed[row["review_id"]] = row["state"].upper()
     dates = {}
     for row in commits:
         if isinstance(row, dict) and isinstance(row.get("commit"), dict):
@@ -864,19 +893,20 @@ def _approval_facts(
     for login, submitted in approved.items():
         decision = decisions[login]
         sha = (decision["commit_id"] or "").lower()
-        if sha and base and sha not in sizes and len(sizes) <= 10:
+        if not stopped and sha and base and sha not in sizes and len(sizes) <= 10:
             sizes[sha] = (None, None)
             try:
                 diff = _request_json("GET", f"{repo_url}/compare/{base}...{sha}?per_page=1",
                                      token, platform="github", opener=opener)
-            except errors:
+            except errors as exc:
+                stop_on_limit(exc)
                 diff = None
             files = diff.get("files") if isinstance(diff, dict) else None
             if isinstance(files, list) and len(files) < 300:
                 lines = [_lines_changed(f) if isinstance(f, dict) else None for f in files]
                 sizes[sha] = (sum(lines) if None not in lines else None, len(files))
         lines, files_changed = sizes.get(sha, (None, None))
-        count, earlier = _activity(login, sha, submitted, reviews, comments)
+        count, earlier = _activity(login, sha, submitted, reviews, comments, dismissed)
         decision["facts"] = {
             "minutes_to_approve": _minutes(pull, timeline, dates.get(sha), submitted),
             "lines_changed": lines,
@@ -1149,11 +1179,23 @@ def _approval(
     }
 
 
+_MAX_APPROVAL_BYTES = 4 * 1024 * 1024
+
+
+def _open_record(path: str, flags: int) -> int:
+    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
+
+
 def approval_summary(path: str, change: Mapping[str, Any]) -> str:
     """Render only facts on this head from the action's existing record."""
     try:
-        with open(path, encoding="utf-8") as handle:
-            record = json.load(handle)
+        with open(path, "rb", opener=_open_record) as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return ""
+            data = handle.read(_MAX_APPROVAL_BYTES + 1)
+        if len(data) > _MAX_APPROVAL_BYTES:
+            return ""
+        record = json.loads(data.decode("utf-8"))
     except (OSError, ValueError, RecursionError):
         return ""
     if not isinstance(record, dict) or record.get("schema") != CHANGE_RECORD_SCHEMA:
@@ -1172,7 +1214,7 @@ def approval_summary(path: str, change: Mapping[str, Any]) -> str:
         return ""
 
     def number(value: Any) -> str:
-        return str(value) if _is_count(value) else "—"
+        return str(value) if _is_count(value) else "unknown"
 
     rows = []
     for item in block["approvals"]:
@@ -1185,7 +1227,7 @@ def approval_summary(path: str, change: Mapping[str, Any]) -> str:
             continue
         values = [number(item.get(k)) for k in ("minutes_to_approve", "lines_changed", "files_changed", "comments")]
         earlier = item.get("earlier_reviews")
-        values.append("yes" if earlier is True else "no" if earlier is False else "—")
+        values.append("yes" if earlier is True else "no" if earlier is False else "unknown")
         rows.append(f"| `{login}` | " + " | ".join(values) + " |")
     if not rows:
         return ""
@@ -1215,6 +1257,11 @@ def _approval_limits(
         "driven_by can be an email or a name, so a different format is a non-match, "
         "not proof of a different person.",
     ]
+    if any("minutes_to_approve" in item for item in approval["approvals"]):
+        limits.append(
+            "The committer date is set by whoever made the commit and may precede the push. "
+            "The reviewer may have had less time."
+        )
     if approval["independent"] == "unknown":
         limits.append(
             "A bot opened the pull request, and no human assignee, Co-authored-by trailer "
