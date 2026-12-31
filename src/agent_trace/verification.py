@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Sequence
 
 from .check_selection import Selection, SelectionReader, ran_no_tests
-from .coverage_report import is_code_path, is_test_path
+from .coverage_report import is_test_path
 from .event_data import event_arguments
 from .file_writes import written_paths
 from .health import reply_state, tool_evidence_for
@@ -213,8 +213,8 @@ def _edits_test(event: TraceEvent, cwd: str) -> bool:
                 # A removed folder takes its files with it.
                 paths += [change.path, f"{change.path}/_"]
             else:
-                # A shell also saves logs under tests/, so only code counts.
-                paths += [path for path in (change.path, change.inside) if is_code_path(path)]
+                # A shell also saves logs under tests/, but a fixture or an expected output is part of the test.
+                paths += [path for path in (change.path, change.inside) if path and not path.endswith(".log")]
     return any(is_test_path(normalise_path(path, cwd)) for path in paths)
 
 
