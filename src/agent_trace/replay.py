@@ -38,6 +38,7 @@ from .models import (
 )
 from .stated_purpose import command_intent, display_text, stated_purpose
 from .store import TraceStore
+from .style import pad, style_for
 from .subagent import _returned_preview, _event_agent_id, subagent_label
 from .tickets import names_ticket
 
@@ -571,6 +572,9 @@ def list_sessions(
     )
     out.write(f"{C.GRAY}{'─' * 70}{C.RESET}\n")
 
+    # The table above is coloured even in a pipe, as it always was. Session
+    # IDs get colour only on a terminal, so piped output stays the same.
+    style = style_for(out)
     for meta in sessions:
         # Display in local time with timezone abbreviation (e.g. "06:45:46 IST")
         started = usable_time(meta.started_at)
@@ -594,7 +598,7 @@ def list_sessions(
         err_color = C.RED if errors > 0 else C.DIM
 
         out.write(
-            f"  {meta.session_id:<18} "
+            f"  {pad(meta.session_id, 18, style.cyan(meta.session_id))} "
             f"{started_str:<26} "
             f"{duration_str} "
             f"{usable_count(meta.tool_calls):>6} "

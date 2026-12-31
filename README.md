@@ -162,6 +162,8 @@ from agent_trace import trace_tool, start_session, end_session
 
 Traces stay local by default in `.agent-traces/`, with secret redaction on ([security](docs/security.md)). Anonymous CLI telemetry is on after a [one-time notice](docs/telemetry.md#when-sending-starts) and off in CI and test environments. It never sends prompts, arguments, paths, repository data, or trace contents. Turn it off with `agent-strace telemetry disable` or `DO_NOT_TRACK=1`.
 
+[`agent-strace update`](docs/commands.md#update) shows what changed in a newer release and upgrades. Interactive commands ask PyPI once a day and print a one-line notice; this is not telemetry, and `agent-strace update --disable-check` turns it off ([update check](docs/security.md#update-check)).
+
 Use [`export --anonymize --relative-tags`](docs/security.md#number-repeated-identifiers) to follow the same invoice or receipt across a prompt, tool result and recommendation in a local JSON export.
 
 [`agent-strace login`](docs/commands.md#login) saves a machine key for a collector you choose. [Opt in to automatic metadata uploads](docs/setup.md#upload-sessions-across-repositories) for new hook sessions across repositories at login or later with `agent-strace push on --all`. Use [`push`](docs/commands.md#push) to review and upload older recordings. Add `--verification` for check outcomes and retry comparisons, with optional [Git revision and CI evidence](docs/commands.md#push). Preview one standalone summary without event rows with [`push --evidence-only SESSION_ID --dry-run --show`](docs/commands.md#push). `logout` removes the key.

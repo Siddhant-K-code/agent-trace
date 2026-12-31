@@ -488,6 +488,7 @@ at once, for example a hook and a CLI command:
 | `~/.agent-strace/push.json` | This machine's collector key and project choices from `agent-strace login`, mode `0600`, lock wait 2 s |
 | `.agent-traces/push-ledger.json` | What `agent-strace push` has confirmed at each collector, with no key and no session content, mode `0600`, lock wait 2 s for the whole run |
 | `~/.agent-strace/telemetry.json` | Telemetry preference, anonymous ID, current analytics session, and whether the research invite was shown (path can be set with `AGENT_STRACE_TELEMETRY_CONFIG`) |
+| `~/.agent-strace/update.json` | The [update check](#update-check) cache: the latest version, when it was checked, whether the check is on, and which one-time lines were shown. Beside `telemetry.json`, mode `0600`, lock wait 0.1 s for a notice and 2 s otherwise |
 | `.agent-traces/rbac.json` | RBAC assignments |
 | `.agent-traces/identities.json`, `.agent-traces/team_budgets.json` | Entries written by `agent-strace apply` |
 | `.agent-traces/.config-snapshots.json` | `config-watch` snapshots |
@@ -503,6 +504,53 @@ other's changes. The lock files are left in place on purpose.
 cannot be locked within 10 seconds, `auth login` and `auth logout` exit with
 an error instead of writing. Telemetry waits at most 2 seconds and then skips
 the update silently, so it never blocks or fails a command or hook.
+
+---
+
+## Update check
+
+agent-strace asks two services about new versions. Each request is a plain
+`GET`; the only headers agent-strace sets are `User-Agent:
+agent-strace/<version>` and `Accept`. It carries no token, cookie,
+installation ID, trace content or repository data.
+
+| When | Request |
+|---|---|
+| An interactive command, at most once a day, in a background thread with a 3-second timeout | `GET https://pypi.org/pypi/agent-strace/json` |
+| `agent-strace update`, with a 10-second timeout | The same, then `GET https://api.github.com/repos/Siddhant-K-code/agent-trace/releases?per_page=100` when a newer version exists |
+
+- The GitHub request never reads `GITHUB_TOKEN`, `GH_TOKEN` or any other
+  credential, so it counts against GitHub's limit of 60 unauthenticated
+  requests an hour per address. When it is refused or GitHub cannot be
+  reached, `update` prints the releases page instead and still upgrades.
+- Redirects are followed only to the same scheme, host and port. A response
+  over 4 MiB is refused, not cut, and a response that takes longer than the
+  timeout in total is dropped. Proxy variables such as `HTTPS_PROXY` and
+  `NO_PROXY` apply as they do for other requests.
+- Release notes are untrusted text. Before anything is printed, agent-strace
+  removes escape sequences (OSC 8 hyperlinks included), C0 and C1 control
+  characters, lone surrogates and format characters (bidirectional controls,
+  zero-width characters and the invisible tag characters), shows a markdown
+  link as its text and URL, and caps each line at 160 characters, the list
+  at 40 changes and the upgrade notes at 20. A release body is split into
+  lines only at `\n`, `\r\n` and `\r`, as GitHub renders it, so a line
+  separator such as U+2028 in a pull request title cannot start a forged
+  heading, change or upgrade note.
+- The automatic check never runs in CI or another
+  [throwaway environment](telemetry.md#throwaway-environments), for hooks,
+  `mcp`, plumbing commands or output for programs such as JSON, or when
+  stdout or stderr is not a terminal. Its answer is cached in
+  `~/.agent-strace/update.json`, so other runs make no request.
+- Turn it off with `agent-strace update --disable-check`,
+  `AGENT_STRACE_NO_UPDATE_CHECK=1` or `DO_NOT_TRACK=1`. `agent-strace update`
+  itself always asks PyPI, since you asked it to.
+- `update` upgrades only through `uv tool upgrade`, `pipx upgrade` or
+  `python -m pip install --upgrade`, run without a shell, and confirms the
+  result with the installed `agent-strace --version`.
+
+The update check is not [product telemetry](telemetry.md): it sends no event,
+and `agent-strace telemetry disable` and `AGENT_STRACE_TELEMETRY=0` do not turn
+it off. `DO_NOT_TRACK=1` turns off both.
 
 ---
 

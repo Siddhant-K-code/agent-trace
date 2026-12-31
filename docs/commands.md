@@ -27,6 +27,18 @@ The store is chosen in this order:
 
 An empty `AGENT_TRACE_DIR` is treated as unset. Relative paths resolve against the current working directory.
 
+### Colour
+
+On a terminal, `--help`, `labs`, the [`update`](#update) screens, the [new version notice](#new-version-notice) and the text output of `setup`, `health`, `list` and `review` use colour: status words such as pass, partial and fail, session IDs and section headings. Output to a pipe or a file gets none of that colour and is byte for byte the output of earlier releases. JSON, markdown, CSV, SARIF and every file a command writes never have colour.
+
+| Variable | Effect |
+|---|---|
+| `NO_COLOR` | Any non-empty value turns that colour off |
+| `TERM=dumb` | Turns it off |
+| `FORCE_COLOR` | A non-empty value other than `0` or `false` turns it on, even in a pipe. `NO_COLOR` and `TERM=dumb` still win |
+
+On Windows, agent-strace turns on virtual terminal processing for the console and prints no colour where it cannot. On Python 3.14, help uses these rules instead of Python's own help colour, so help looks the same on Python 3.10 to 3.14. `replay` and the `list` table print the colours they always printed, also in a pipe and with `NO_COLOR`; only the session IDs that `list` now colours follow the rules above.
+
 ---
 
 ## Help and labs
@@ -2524,6 +2536,64 @@ opt-out and deletes the local anonymous installation ID. `DO_NOT_TRACK=1` or
 `AGENT_STRACE_TELEMETRY=1` explicitly enables it, including in CI and those
 environments. See
 [telemetry.md](telemetry.md) for the exact event schema and maintainer setup.
+
+### `update`
+```
+agent-strace update [--check] [--yes] [--disable-check | --enable-check]
+```
+Ask PyPI for the latest agent-strace, show what changed since the installed version, and upgrade with the tool that installed it. When a newer release exists, `update` lists its changes from the GitHub release notes, newest first: **Upgrade notes** in red, then **Features**, **Bug fixes**, **Docs** and **Other changes**, one line each, such as `- #1054 [hooks] record working-tree changes at session start and end`. Release pull requests and Dependabot dependency bumps are left out. Then it asks `Update agent-strace X to Y? [Y/n]` (Enter means yes), runs the upgrade, and confirms it.
+
+| Flag | Description |
+|---|---|
+| `--check` | Report only: say whether a newer release exists and what changed, and upgrade nothing |
+| `--yes`, `-y` | Upgrade without asking |
+| `--disable-check` | Turn off the automatic check and the [new version notice](#new-version-notice) on other commands. `update` still checks when you run it. Contacts nothing |
+| `--enable-check` | Turn them on again (the default). Contacts nothing |
+
+The prompt shows only when stdin and stdout are terminals. Without a terminal and without `--yes`, `update` prints the command it would run and changes nothing.
+
+`update` finds the installer from where agent-strace runs:
+
+| Installed with | How it is recognised | What `update` does |
+|---|---|---|
+| `uv tool install` | Its environment is `uv/tools/agent-strace`, or holds `uv-receipt.toml` | Runs `uv tool upgrade agent-strace` |
+| `pipx install` | Its environment is `pipx/venvs/agent-strace`, or holds `pipx_metadata.json` | Runs `pipx upgrade agent-strace` |
+| pip in a virtual environment | A virtual environment's `site-packages` | Runs `python -m pip install --upgrade agent-strace` with the Python that runs agent-strace |
+| `pip install --user` | The user `site-packages` | Runs the same with `--user` |
+| `uvx` | An environment in uv's cache | Nothing; says to run `uvx agent-strace@latest` |
+| A source checkout or an editable install | The package is not in a `site-packages` directory | Nothing; says to `git pull` |
+| Anything else, such as a system Python or a virtual environment without pip | | Nothing; prints the commands for uv, pipx and pip |
+
+The upgrade runs without a shell, with its output on your terminal. This process still holds the old version, so `update` then runs the installed `agent-strace --version` in a new process, and prints the banner and `agent-strace has been updated to Y.` only when that reports the new version. If an upgrade on Windows fails because `agent-strace.exe` is in use, run the printed command from a new terminal.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Up to date, updated, declined at the prompt, or no terminal and no `--yes` (nothing changed). With `--check`: up to date |
+| 1 | The upgrade failed or reported another version, or this install cannot be upgraded from here. With `--check`: a newer release exists |
+| 2 | PyPI could not be reached or gave no version, or `--disable-check` or `--enable-check` was combined with `--check` or `--yes` |
+
+`update` sends `GET https://pypi.org/pypi/agent-strace/json` and, only when a newer release exists, `GET https://api.github.com/repos/Siddhant-K-code/agent-trace/releases?per_page=100`. Neither carries a token; GitHub allows 60 such requests an hour from one address, and past that, or when GitHub cannot be reached, `update` prints the [releases page](https://github.com/Siddhant-K-code/agent-trace/releases) instead and the update still works. Text from the release notes loses escape sequences and control characters before it is printed. See [Update check](security.md#update-check).
+
+#### New version notice
+
+When a newer release is out, an interactive command ends with one line on stderr:
+
+```text
+agent-strace 0.162.0 is available (you have 0.161.0). Run 'agent-strace update' to see what changed.
+```
+
+The first notice ever adds a line on how to turn it off. The line comes from a cached answer, so the command never waits for the network: once a day at most, a command starts a background request to PyPI (3-second timeout) and waits at most 0.3 seconds for it at exit; a later run shows the result. A notice for one version shows at most once a day.
+
+It never shows, and nothing is requested, when:
+
+- stdout or stderr is not a terminal;
+- the command is `hook`, `mcp`, `telemetry`, `update` or a [plumbing](#plumbing) command, or prints JSON, CSV, markdown or another format for programs;
+- it runs in CI or another [throwaway environment](telemetry.md#throwaway-environments);
+- `DO_NOT_TRACK=1` or `AGENT_STRACE_NO_UPDATE_CHECK=1` is set, or after `agent-strace update --disable-check`.
+
+It also stays quiet in a run that showed the telemetry notice or the research invite. After the first successful interactive `setup` that configures hooks, agent-strace prints one line, once ever, asking for a star on the repository; `setup --verify`, `--managed`, `--disable-here` and `--enable-here` never show it.
+
+The cache is `~/.agent-strace/update.json`, beside the telemetry config (the directory of `AGENT_STRACE_TELEMETRY_CONFIG` when that is set), with mode `0600`. It holds the latest version, when it was checked, whether the check is on, and which one-time lines were shown.
 
 `labs` is under [Help and labs](#help-and-labs).
 

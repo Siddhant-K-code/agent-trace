@@ -19,6 +19,7 @@ import csv
 import json
 import math
 import os
+import re
 import shlex
 import shutil
 import sys
@@ -173,6 +174,9 @@ from .otlp_proto import PROTOCOL_JSON, resolve_protocol
 from .proxy import MCPProxy
 from .replay import format_event, format_summary, list_sessions, replay_session
 from .review_hint import maybe_print_review_hint
+from .style import Style, style_for
+from . import update as _update_notice
+from .update import cmd_update
 from .store import (
     AmbiguousSessionPrefixError,
     CorruptSessionMetaError,
@@ -1501,6 +1505,11 @@ def _claude_settings_target() -> str:
     return str(_claude_config_dir() / "settings.json")
 
 
+def _label(stream: TextIO, text: str, colour: str) -> str:
+    """Return a status label, in bold *colour* when *stream* is a terminal."""
+    return style_for(stream).paint(text, "bold", colour)
+
+
 def _verify_claude_setup(args: argparse.Namespace) -> int:
     settings_path = _claude_config_dir() / "settings.json"
     details: dict = {}
@@ -1513,12 +1522,13 @@ def _verify_claude_setup(args: argparse.Namespace) -> int:
         details=details,
     )
     if not ok:
+        failed = _label(sys.stderr, "Setup verification failed:", "red")
         for message in messages:
-            sys.stderr.write(f"Setup verification failed: {message}\n")
+            sys.stderr.write(f"{failed} {message}\n")
         _note_grok_build_double_hooks("claude")
         return 1
     lines = [
-        "Claude Code static hook setup verified.",
+        _label(sys.stdout, "Claude Code static hook setup verified.", "green"),
         f"settings:   {settings_path} ({details['event_count']}/{details['event_total']} events, "
         f"redaction: {details['redaction']})",
     ]
@@ -2345,12 +2355,16 @@ def _setup_managed(args: argparse.Namespace, cli: str, verify: bool, live: bool)
                 "Project hooks and the --bare flag are not checked."
             )
         for warning in warnings:
-            sys.stderr.write(f"Warning: {warning}\n")
+            sys.stderr.write(f"{_label(sys.stderr, 'Warning:', 'yellow')} {warning}\n")
         if not ok:
+            failed = _label(sys.stderr, "Managed setup verification failed:", "red")
             for problem in problems:
-                sys.stderr.write(f"Managed setup verification failed: {problem}\n")
+                sys.stderr.write(f"{failed} {problem}\n")
             return 1
-        lines = [f"{product} managed hook setup verified (metadata-only, redaction: on)."]
+        lines = [
+            _label(sys.stdout, f"{product} managed hook setup verified", "green")
+            + " (metadata-only, redaction: on)."
+        ]
         lines += [f"file:       {path}" for path in details["files"]]
         lines += [
             f"events:     {details['event_count']}/{details['event_total']}",
@@ -2372,7 +2386,7 @@ def _setup_managed(args: argparse.Namespace, cli: str, verify: bool, live: bool)
 
     executable, problem = _managed_executable(args)
     if problem:
-        sys.stderr.write(f"Setup failed: {problem}\n")
+        sys.stderr.write(f"{_label(sys.stderr, 'Setup failed:', 'red')} {problem}\n")
         return 1
     home = Path.home()
     try:
@@ -2659,7 +2673,7 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
         config_dir = _codex_config_dir()
         problem = _codex_dir_problem(config_dir)
         if problem:
-            sys.stderr.write(f"Setup verification failed: {problem}\n")
+            sys.stderr.write(f"{_label(sys.stderr, 'Setup verification failed:', 'red')} {problem}\n")
             return 1
         hooks_path = config_dir / "hooks.json"
         config_path = config_dir / "config.toml"
@@ -2676,7 +2690,7 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
             warnings=warnings,
         )
         for warning in warnings:
-            sys.stderr.write(f"Warning: {warning}\n")
+            sys.stderr.write(f"{_label(sys.stderr, 'Warning:', 'yellow')} {warning}\n")
         plugin_files = ", ".join(str(path) for path in plugins[0].hooks_files) if plugins else ""
         if ok:
             if plugins:
@@ -2684,7 +2698,7 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
             else:
                 checked = f"hooks:      {hooks_path}"
             sys.stdout.write(
-                "Codex static hook setup verified.\n"
+                f"{_label(sys.stdout, 'Codex static hook setup verified.', 'green')}\n"
                 f"{checked}\n"
                 f"config:     {config_path} ({details['hooks_feature']})\n"
                 f"executable: {details['executable']} ({details['version']})\n"
@@ -2703,8 +2717,9 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
             sys.stderr.write(
                 f"Checked the hooks of the agent-trace Codex plugin {plugins[0].key}: {plugin_files}\n"
             )
+        failed = _label(sys.stderr, "Setup verification failed:", "red")
         for message in messages:
-            sys.stderr.write(f"Setup verification failed: {message}\n")
+            sys.stderr.write(f"{failed} {message}\n")
         if "event_count" in details:
             _report_codex_trust(details, sys.stderr, plugin=bool(plugins), live=live)
         if details.get("missing_events"):
@@ -2741,7 +2756,7 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
     if cli in ("codex", "all"):
         problem = _codex_dir_problem(_codex_config_dir())
         if problem:
-            sys.stderr.write(f"Setup failed: {problem}\n")
+            sys.stderr.write(f"{_label(sys.stderr, 'Setup failed:', 'red')} {problem}\n")
             return 1
         codex_plugins = find_codex_plugins(_codex_config_dir())
         if codex_plugins:
@@ -2848,7 +2863,7 @@ HELP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Review an agent pull request", ("review", "share", "cognitive-debt")),
     ("Capture sessions", ("setup", "health", "import", "login", "logout", "push")),
     ("Look at a session", ("list", "replay", "explain", "blame")),
-    ("Other", ("mcp", "telemetry", "labs")),
+    ("Other", ("mcp", "telemetry", "update", "labs")),
 )
 
 # Stable commands that agent hooks, the GitHub Action, share and other tools
@@ -2941,6 +2956,51 @@ class _RootHelpFormatter(argparse.RawDescriptionHelpFormatter):
         if isinstance(action, argparse._SubParsersAction):
             return
         yield from super()._iter_indented_subactions(action)
+
+
+# A command or positional name, at the indent help lists them at.
+_HELP_NAME = re.compile(r"^( {2}| {4})([a-z][a-z0-9_-]*)(?= {2}|$)")
+# An option's flags and metavar, before the two spaces that start its help.
+_HELP_OPTION = re.compile(r"^( {2})(-\S.*?)(?= {2}|$)")
+
+
+def _colour_help(text: str, style: Style) -> str:
+    """Colour the headings, command names and options of help *text*.
+
+    Returns *text* unchanged when *style* has colour off.
+    """
+    if not style.enabled:
+        return text
+    lines = []
+    for line in text.split("\n"):
+        if line.startswith("usage: "):
+            line = style.bold("usage:") + line[len("usage:"):]
+        elif line and not line[0].isspace() and line.endswith(":"):
+            line = style.paint(line, "bold", "yellow")
+        elif match := _HELP_OPTION.match(line):
+            line = match.group(1) + style.cyan(match.group(2)) + line[match.end():]
+        elif match := _HELP_NAME.match(line):
+            line = match.group(1) + style.green(match.group(2)) + line[match.end():]
+        lines.append(line)
+    return "\n".join(lines)
+
+
+class _Parser(argparse.ArgumentParser):
+    """An ArgumentParser whose printed help is coloured on a terminal.
+
+    Colour follows style.py's rules on every Python version. Python 3.14's
+    own help colour is turned off, so 3.10 to 3.14 look the same.
+    ``format_help()`` stays plain text. Subparsers use this class too.
+    """
+
+    def __init__(self, *args, **kwargs):
+        if sys.version_info >= (3, 14):
+            kwargs.setdefault("color", False)
+        super().__init__(*args, **kwargs)
+
+    def print_help(self, file=None):
+        file = sys.stdout if file is None else file
+        self._print_message(_colour_help(self.format_help(), style_for(file)), file)
 
 
 def _command_summaries(parser: argparse.ArgumentParser) -> dict[str, str]:
@@ -3045,14 +3105,17 @@ def cmd_labs(args: argparse.Namespace) -> int:
     print("flags and output, but is left out of 'agent-strace --help'.")
     print(f"Docs: {LABS_DOCS_URL}")
     print()
-    print(_format_command_groups(LABS_GROUPS, summaries, _deprecated_commands(parser)))
+    print(_colour_help(
+        _format_command_groups(LABS_GROUPS, summaries, _deprecated_commands(parser)),
+        style_for(sys.stdout),
+    ))
     print()
     print("Run 'agent-strace <command> -h' for a command's options.")
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="agent-strace",
         description=JOB_SENTENCE,
         epilog=_HELP_EPILOG,
@@ -3387,6 +3450,30 @@ def build_parser() -> argparse.ArgumentParser:
     telemetry_sub.add_parser("status", help="show telemetry status and collected fields")
     telemetry_sub.add_parser("enable", help="explicitly enable anonymous product telemetry")
     telemetry_sub.add_parser("disable", help="opt out and delete the anonymous installation ID")
+
+    # update (check PyPI for a newer release and upgrade)
+    p_update = sub.add_parser(
+        "update",
+        help="show what changed in a newer agent-strace release and upgrade to it",
+        description=(
+            "Ask PyPI for the latest agent-strace, show what changed since this version, "
+            "and upgrade with the tool that installed it (uv tool, pipx or pip)."
+        ),
+    )
+    p_update.add_argument(
+        "--check", action="store_true",
+        help="only report: exit 0 when up to date, 1 when a newer release exists, 2 on error",
+    )
+    p_update.add_argument("--yes", "-y", action="store_true", help="upgrade without asking")
+    update_check = p_update.add_mutually_exclusive_group()
+    update_check.add_argument(
+        "--disable-check", action="store_true",
+        help="stop other commands checking for a new version and printing a notice",
+    )
+    update_check.add_argument(
+        "--enable-check", action="store_true",
+        help="let interactive commands check PyPI once a day and print a one-line notice (default)",
+    )
 
     # import (Claude Code, gh-aw, GitHub Copilot and Codex session logs)
     p_import = sub.add_parser(
@@ -5078,6 +5165,46 @@ def _run_with_product_telemetry(args: argparse.Namespace, handler):
     return result
 
 
+# Commands that never check for a new version or print the notice: agent
+# hooks, the MCP server, plumbing other tools parse, and update itself.
+NO_UPDATE_NOTICE_COMMANDS = frozenset({"hook", "mcp", "telemetry", "update", *PLUMBING_COMMANDS})
+_HUMAN_FORMATS = frozenset({"text", "table", "terminal"})
+
+
+def _machine_output(args: argparse.Namespace) -> bool:
+    """Whether the command prints a format for programs, such as JSON or markdown."""
+    fmt = getattr(args, "format", None)
+    return (fmt is not None and fmt not in _HUMAN_FORMATS) or getattr(args, "json", False) is True
+
+
+def _start_update_notice(args: argparse.Namespace):
+    """Prepare the new version notice for this command, or return None."""
+    try:
+        return _update_notice.start_notice_check(
+            args.command,
+            excluded=NO_UPDATE_NOTICE_COMMANDS,
+            machine_output=_machine_output(args),
+        )
+    except Exception:
+        return None
+
+
+def _setup_star_applies(args: argparse.Namespace) -> bool:
+    """Whether this setup run configured hooks, as opposed to checking or printing them."""
+    return not any(
+        getattr(args, name, False)
+        for name in ("verify", "managed", "disable_here", "enable_here")
+    )
+
+
+def _after_command(args: argparse.Namespace, shown: bool, pending, exit_code: int) -> None:
+    """Print at most one of the one-time lines after a command finishes."""
+    shown = _product_telemetry.maybe_show_research_invite(args.command) or shown
+    if not shown and args.command == "setup" and exit_code == 0 and _setup_star_applies(args):
+        shown = _update_notice.maybe_show_setup_star()
+    _update_notice.finish_notice(pending, show=not shown)
+
+
 _EVAL_EXPLICIT_SUBCOMMANDS = {"gate", "run", "compare", "ci", "dataset"}
 _POLICY_EXPLICIT_SUBCOMMANDS = {"generate", "backtest", "diff", "coverage"}
 
@@ -5252,7 +5379,8 @@ def main() -> None:
     if args.command == "import" and (args.grade_firewall or args.format is not None):
         sys.exit(cmd_import(args))
 
-    _product_telemetry.maybe_show_telemetry_notice()
+    one_time_line = _product_telemetry.maybe_show_telemetry_notice()
+    pending_notice = _start_update_notice(args)
 
     handlers = {
         "setup": cmd_setup,
@@ -5336,6 +5464,7 @@ def main() -> None:
         "sample": cmd_sample,
         "server": cmd_server,
         "labs": cmd_labs,
+        "update": cmd_update,
     }
 
     handler = handlers.get(args.command)
@@ -5343,10 +5472,10 @@ def main() -> None:
         _warn_if_deprecated(raw_argv, args.command)
         try:
             result = _run_with_product_telemetry(args, handler)
-        except SystemExit:
-            _product_telemetry.maybe_show_research_invite(args.command)
+        except SystemExit as exc:
+            _after_command(args, one_time_line, pending_notice, _normalise_exit_code(exc.code))
             raise
-        _product_telemetry.maybe_show_research_invite(args.command)
+        _after_command(args, one_time_line, pending_notice, _normalise_exit_code(result))
         sys.exit(result)
     else:
         parser.print_help()

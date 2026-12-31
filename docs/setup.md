@@ -4,6 +4,8 @@ Three ways to capture agent sessions. Pick the one that matches your agent.
 
 For [Amp](amp.md), use the project plugin example to record threads and check one Python test run before a push, or connect the MCP server to read existing traces.
 
+To upgrade later, run `agent-strace update`: it shows what changed and upgrades through uv, pipx or pip, whichever installed it ([update](commands.md#update)).
+
 ---
 
 ## Option 1: CLI hooks (recommended)
