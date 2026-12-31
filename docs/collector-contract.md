@@ -520,6 +520,34 @@ selection establishes neither identical test execution nor the revision
 tested. Commands, test IDs, names, text and their digests have no place
 in this object.
 
+### Optional revision evidence
+
+Only a result with a valid `data.verification` can also carry
+`data.verification_revision`. Omitting it means no revision report was
+requested or recorded. Its three permitted shapes have exactly the fields
+below. The [illustrative fixture](https://github.com/Siddhant-K-code/agent-trace/blob/main/tests/fixtures/verification-revision.ndjson) combines reports from different options.
+
+| `state` | Other required fields | Meaning |
+| --- | --- | --- |
+| `missing`, `unavailable`, `changed`, `dirty`, `different`, `unverified` | None | Missing snapshot, unsupported evidence or session origin, changed revision or tree, local edits, repository or run mismatch, or unverified local chain, respectively |
+| `local` | `commit`, `tree` | Both snapshots report the same clean revision. No run was requested. |
+| `matched` | `commit`, `tree`, `repository_id`, `run_id`, `attempt`, `ci`, `event` | Local snapshots match one GitHub Actions run's reported head and tree. Its repository matches the session origin. |
+
+The commit and tree are distinct, nonzero, lowercase 40-digit hexadecimal
+Git object IDs. The three numeric fields are plain decimal integers from
+1 through 9007199254740991. `ci` is `success`, `failure`, `pending` or
+`inconclusive`. `event` is `pull_request`, `push` or `other`.
+The IDs can identify a project. Only send them with explicit consent.
+
+The client compares the state captured on the linked call and result.
+This says nothing about changes between or after those snapshots, such
+as a command that edits files, runs the check and restores them. Files
+that Git ignores are not part of the tree.
+The workflow outcome describes one attempt at lookup time. A pull request
+workflow may check out a merge commit. Independently verify the checkout,
+required jobs, test selection and authorization before using this client
+report to settle a review.
+
 ## Bodies and lines a receiver may refuse
 
 This section is about a `POST /sessions` body, for a create or an update,

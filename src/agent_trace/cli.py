@@ -4316,8 +4316,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("logout", help="remove this machine's saved collector key")
 
     # push (upload sessions with this machine's collector key)
+    # Short prefixes must not opt into identifier sharing or a GitHub lookup.
     p_push = sub.add_parser(
-        "push", help="upload sessions to the collector this machine is signed in to",
+        "push", allow_abbrev=False, help="upload sessions to the collector this machine is signed in to",
     )
     p_push.add_argument("push_action", nargs="?", choices=("on", "off"),
                         help="allow or exclude this project, or toggle automatic uploads with --all")
@@ -4334,7 +4335,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_push.add_argument(
         "--dry-run", action="store_true",
-        help="print what would be sent, and send nothing",
+        help="preview without uploading to the collector (--github-run still queries GitHub)",
     )
     p_push.add_argument(
         "--show", action="store_true",
@@ -4344,6 +4345,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_push.add_argument(
         "--verification", action="store_true",
         help="include local check outcomes and retry comparisons on linked metadata results",
+    )
+
+    p_push.add_argument(
+        "--revision", action="store_true",
+        help="with --verification, include local revision evidence and clean commit and tree IDs when available",
+    )
+    p_push.add_argument(
+        "--github-run", metavar="URL",
+        help="with --verification, query a GitHub Actions run once, even on dry runs, and include --revision",
     )
 
     # auth (SSO login/logout/status)

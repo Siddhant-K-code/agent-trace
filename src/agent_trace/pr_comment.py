@@ -1087,6 +1087,7 @@ def _request_json(
     payload: dict[str, Any] | None = None,
     opener: Callable[..., Any] | None = None,
     token_header: str = "",
+    max_bytes: int | None = None,
 ) -> Any:
     if token and not printable_ascii(token):
         raise PRCommentError(
@@ -1122,7 +1123,9 @@ def _request_json(
         open_url = same_origin_opener().open
     try:
         with open_url(request, timeout=_HTTP_TIMEOUT) as response:
-            raw = response.read()
+            # A caller that expects one small object reads at most one byte
+            # past its limit, so an oversized body never sits in memory.
+            raw = response.read() if max_bytes is None else response.read(max_bytes + 1)
     except urllib.error.HTTPError as exc:
         exc.close()
         hint = redirect_hint(exc) if no_redirect else ""
@@ -1135,6 +1138,8 @@ def _request_json(
         # response cut short raises IncompleteRead, an HTTPException.
         raise PRCommentError(f"{platform.title()} API request failed: {inert(exc)}") from exc
 
+    if max_bytes is not None and len(raw) > max_bytes:
+        raise PRCommentError(f"{platform.title()} API response exceeded {max_bytes} bytes")
     if not raw:
         return None
     try:
