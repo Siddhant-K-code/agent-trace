@@ -183,12 +183,57 @@ class TestParseYaml(unittest.TestCase):
 
     def test_section_line_with_a_value_or_quotes_is_refused(self):
         for line in ("rbac: []", "rbac: ~", "rbac: [{user: alice, role: admin}]",
-                     "rbac: &a", "rbac: # note\nrbac: []", '"rbac":', "'rbac' :"):
+                     "rbac: &a", "rbac: # note\nrbac: []", '"rbac":', "'rbac' :",
+                     "&a rbac:", "!!str rbac:", '!!str &a "rbac":'):
             with self.subTest(line):
                 number = 3 + line.count("\n")
                 with self.assertRaisesRegex(ConfigError, f"^line {number}: write 'rbac:' alone"):
                     _parse_yaml(f"workspaces:\n  - name: prod\n{line}\n"
                                 "  - user: alice\n    role: admin\n")
+
+    def _assert_refused(self, message: str, cases: dict[str, tuple[int, str]]) -> None:
+        for name, (number, block) in cases.items():
+            with self.subTest(name):
+                with self.assertRaisesRegex(ConfigError, f"^line {number}: {message} in rbac$"):
+                    _parse_yaml("rbac:\n" + block)
+
+    def test_value_without_its_closing_quote_is_refused(self):
+        self._assert_refused("expected the closing quote at the end of the value", {
+            "string over three lines": (3, '  - user: alice\n    note: "multi\n'
+                                           '    role: admin\n    by: ops"\n'),
+            "double quote": (2, '  - user: "alice\n    role: admin\n'),
+            "single quote": (3, "  - user: alice\n    role: 'admin\n"),
+            "other quote at the end": (2, "  - user: \"alice'\n    role: admin\n"),
+            "only a quote": (2, '  - user: "\n    role: admin\n'),
+            "escaped quote at the end": (2, '  - user: "alice\\"\n    role: admin\n'),
+            "text after the quote": (2, '  - user: "alice" bob\n    role: admin\n'),
+        })
+
+    def test_anchor_or_alias_value_is_refused(self):
+        self._assert_refused("anchors, aliases, tags and '<<' are not supported", {
+            "alias": (2, "  - group: *ops\n    role: admin\n"),
+            "anchor": (3, "  - user: alice\n    role: &r admin\n"),
+            "merged alias": (3, "  - user: alice\n    <<: *defaults\n"),
+            "merged map": (3, "  - user: alice\n    <<: {role: admin}\n"),
+        })
+
+    def test_tag_value_is_refused(self):
+        self._assert_refused("anchors, aliases, tags and '<<' are not supported", {
+            "core tag": (2, "  - user: !!str alice\n    role: admin\n"),
+            "local tag": (3, "  - user: alice\n    role: !role admin\n"),
+        })
+
+    def test_quotes_and_indicators_in_a_valid_value_are_kept(self):
+        for value, expected in (
+            ('"*ops"', "*ops"), ("'&ops'", "&ops"), ('"!ops"  # note', "!ops"),
+            ("a*b&c!", "a*b&c!"), ("ops *", "ops *"), ("o'brien", "o'brien"), ('5"', '5"'),
+            ("<<", "<<"), ('""', ""), ("''", ""), ("'C:\\'", "C:\\"),
+            # Escaped quotes are not supported, but do not end the value.
+            ("'it''s'", "it''s"), ('"a\\"b"', 'a\\"b'),
+        ):
+            with self.subTest(value):
+                self.assertEqual(_parse_yaml(f"rbac:\n  - user: {value}\n    role: admin\n"),
+                                 {"rbac": [{"user": expected, "role": "admin"}]})
 
     def test_bare_dash_starts_a_new_item(self):
         yaml = "rbac:\n  - user: alice\n    role: admin\n  -\n    user: bob\n"
@@ -415,10 +460,13 @@ class TestCLIApply(unittest.TestCase):
         args = {"config": str(cfg_file), "server": "", "auth_key": "",
                 "dry_run": False, "dir": str(store)}
         for number, rbac in ((5, "rbac:\n  - user: alice\n   role: admin\n"),
-                             (3, "rbac: []\n")):
+                             (3, "rbac: []\n"),
+                             (4, 'rbac:\n  - user: "alice\n    role: admin\n'),
+                             (4, "rbac:\n  - group: *ops\n    role: admin\n"),
+                             (4, "rbac:\n  - user: !!str alice\n    role: admin\n")):
             cfg_file.write_text("workspaces:\n  - name: prod\n" + rbac)
             for cmd in (cmd_apply, cmd_config_diff):
-                with self.subTest(cmd.__name__, line=number):
+                with self.subTest(cmd.__name__, rbac=rbac):
                     with mock.patch("sys.stderr", new_callable=StringIO) as err:
                         rc, out = _run(cmd, args)
                     self.assertEqual((rc, out), (1, ""))

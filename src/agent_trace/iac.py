@@ -88,6 +88,9 @@ _SECTIONS = ("workspaces", "identities", "team_budgets", "rbac")
 # ``key: value`` or ``key:``. The key may not start with a YAML indicator.
 _ITEM_KEY_RE = re.compile(r"""([^\s\-?:,\[\]{}#&*!|>'"%@`][^:]*):(?:\s+(.*))?""")
 
+# A quoted value that ends at its closing quote. ``\"`` and ``''`` do not close one.
+_QUOTED_RE = re.compile(r""""(?:[^"\\]|\\.)*"|'(?:[^']|'')*'""")
+
 
 def _parse_yaml(text: str) -> dict:
     """Minimal YAML parser for the subset used in .agent-strace.yaml.
@@ -102,8 +105,9 @@ def _parse_yaml(text: str) -> dict:
 
     Any other line in one of ``_SECTIONS`` raises ``ConfigError``, so a line
     that YAML refuses or nests under another key never changes an item. So does
-    a section key in quotes or with a value on its line. Lines in other blocks
-    are skipped.
+    a section key in quotes, with an anchor or a tag, or with a value on its
+    line, and an item value that does not close its quote or uses an anchor, an
+    alias, a tag or ``<<``. Lines in other blocks are skipped.
 
     Does NOT support: anchors, multi-line strings, flow style, nested dicts.
     """
@@ -132,7 +136,8 @@ def _parse_yaml(text: str) -> dict:
             if colon:
                 k = k.strip()
                 v = v.strip()
-                name = k.strip("\"'")
+                # YAML also reads ``&anchor rbac:`` and ``!tag rbac:`` as this section.
+                name = re.sub(r"^(?:[&!]\S*\s+)+", "", k).strip("\"'")
                 if name in _SECTIONS and (v or k != name):
                     raise ConfigError(
                         f"line {number}: write '{name}:' alone on its line, without quotes, "
@@ -170,7 +175,17 @@ def _parse_yaml(text: str) -> dict:
             raise ConfigError(
                 f"line {number}: this key is not in the column of the item's first key in {section}"
             )
-        item[match[1].strip()] = _coerce((match[2] or "").strip())
+        key = match[1].strip()
+        value = (match[2] or "").strip()
+        if value.startswith(('"', "'")) and not _QUOTED_RE.fullmatch(value):
+            raise ConfigError(
+                f"line {number}: expected the closing quote at the end of the value in {section}"
+            )
+        if key == "<<" or value.startswith(("&", "*", "!")):
+            raise ConfigError(
+                f"line {number}: anchors, aliases, tags and '<<' are not supported in {section}"
+            )
+        item[key] = _coerce(value)
 
     return result
 
