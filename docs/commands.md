@@ -2706,7 +2706,8 @@ compare it with the file events.
   command that the repository's own config names, and with the same
   unsupported repositories. Its limits are 1 second at the start, 0.8 seconds
   at the end and 1,000 changed files. On Linux and macOS, git and the temporary
-  copy do not outlive a hook that the agent stops or kills.
+  copies do not outlive a hook that the agent stops, and are gone about a
+  second after one that it kills with SIGKILL.
 - Set `AGENT_STRACE_WORKING_TREE=0` in the environment of the hooks to turn it
   off, such as in a very large repository.
 - Nothing is recorded outside a git repository, for a directory that no longer
