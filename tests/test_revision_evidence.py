@@ -55,10 +55,18 @@ class RevisionEvidenceTests(unittest.TestCase):
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
                     read_github_run(bad)
             fetch.assert_not_called()
-            with patch.dict(os.environ, GITHUB_TOKEN="abc"), self.assertRaises(ValueError):
+            # GITHUB_TOKEN wins over GH_TOKEN, and GITHUB_API_URL, which CI
+            # always sets, never moves the token to another host.
+            with patch.dict(os.environ, GITHUB_TOKEN="abc", GH_TOKEN="other",
+                            GITHUB_API_URL="https://api.example.invalid"), self.assertRaises(ValueError):
                 read_github_run(URL)
             fetch.assert_called_once_with("GET", "https://api.github.com/repos/Acme/Widget/actions/runs/345",
                                           "abc", platform="github", max_bytes=1 << 20)
+            # An empty GITHUB_TOKEN counts as unset, as commands.md says.
+            fetch.reset_mock()
+            with patch.dict(os.environ, GITHUB_TOKEN="", GH_TOKEN="other"), self.assertRaises(ValueError):
+                read_github_run(URL)
+            self.assertEqual(fetch.call_args.args[2], "other")
             fetch.side_effect = pr_comment.PRCommentError("private diagnostic")
             with self.assertRaises(ValueError) as cm:
                 read_github_run(URL)

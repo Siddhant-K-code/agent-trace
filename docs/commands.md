@@ -1671,7 +1671,9 @@ A `local` state includes the commit and tree IDs from matching clean snapshots
 at the start and end of the check. Missing snapshots cannot be reconstructed
 from the current checkout. [Other states](collector-contract.md#optional-revision-evidence)
 explain gaps and mismatches. Git IDs can identify a project. Inspect them
-before sharing.
+before sharing. The bundled [`agent-strace server`](server.md) keeps the
+object but stores both IDs as `[REDACTED:hex-token]`, because its secret
+redaction treats any long hex string as a secret.
 
 The snapshots are taken just before and just after the whole shell call.
 A call that edits a file, runs the check and restores the file, such as
@@ -1688,7 +1690,7 @@ agent-strace push --verification --github-run https://github.com/OWNER/REPO/acti
 
 **This preview contacts GitHub.** `--github-run` implies `--revision` and
 looks up the run once per command, even with `--all`. The lookup uses
-`GITHUB_TOKEN` or, if absent, `GH_TOKEN` when available, and never reads
+`GITHUB_TOKEN` or, if it is unset or empty, `GH_TOKEN`, and never reads
 the credentials `gh` stores. Any other URL shape, such as a job page,
 exits 2 before any lookup. If the lookup fails, the batch stops before
 upload. Use a run whose head and base repositories are the same. A
