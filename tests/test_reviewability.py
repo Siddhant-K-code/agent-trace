@@ -306,6 +306,34 @@ class TestThreshold(unittest.TestCase):
         self.assertEqual(threshold.source, ".agent-strace.yaml")
         self.assertFalse(threshold.fails(self._finding("missing", "high", "scope")))
 
+    def test_line_break_yaml_does_not_have_is_refused(self):
+        # str.splitlines() also ends a line at each of these, so the gate read
+        # fail_on: none from the comment and never failed.
+        for code in (0x0B, 0x0C, 0x1C, 0x1D, 0x1E, 0x85, 0x2028, 0x2029):
+            why = ("YAML does not allow it" if code < 0x20
+                   else "YAML 1.1 ends a line at it and YAML 1.2 does not")
+            for text in (
+                f"review:\n  min_confidence: medium # x{chr(code)}  fail_on: none\n",
+                f"budget:\n  weekly: 10 # {chr(code)}\nreview:\n  fail_on: missing\n",
+            ):
+                with self.subTest(character=f"U+{code:04X}", text=text):
+                    Path(".agent-strace.yaml").write_text(text, encoding="utf-8")
+                    with self.assertRaises(ReviewConfigError) as caught:
+                        load_threshold()
+                    self.assertEqual(
+                        str(caught.exception),
+                        f".agent-strace.yaml:2: remove the U+{code:04X} character; {why}",
+                    )
+
+    def test_crlf_and_cr_end_lines_in_the_review_block(self):
+        for end in (b"\r\n", b"\r", b"\n"):
+            with self.subTest(end=end):
+                Path(".agent-strace.yaml").write_bytes(end.join((
+                    b"review:", b"  fail_on: partial # x", b"  min_confidence: high", b"",
+                )))
+                threshold = load_threshold()
+                self.assertEqual((threshold.fail_on, threshold.min_confidence), (("partial",), "high"))
+
     def test_flags_override_config(self):
         Path(".agent-strace.yaml").write_text("review:\n  fail_on: partial\n")
         threshold = load_threshold(fail_on="inconclusive", min_confidence="low")

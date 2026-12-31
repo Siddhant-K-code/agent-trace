@@ -24,6 +24,7 @@ from typing import Any
 from urllib.parse import quote
 from xml.etree import ElementTree
 
+from .capture_settings import config_lines
 from .installed_packages import (
     _LOCAL_SCHEMES,
     _NAMES,
@@ -293,9 +294,16 @@ def _package_json(text: str) -> _Manifest:
     return manifest
 
 
+# pip reads requirements files with str.splitlines(), so _requirements does
+# too. npm ends a line at CR or LF, and Go and Ruby at LF. None of them ends
+# one at U+000C or the other characters str.splitlines() also ends a line
+# at: they keep such a character inside a comment, and elsewhere read it as
+# a space or as text, or refuse it. So their readers here split with
+# config_lines: a gem written as gem<U+000C>"name" is kept, and text those
+# tools keep in a comment is not read as a line.
 def _npmrc(text: str) -> _Manifest:
     manifest = _Manifest()
-    for line in text.splitlines():
+    for line in config_lines(text):
         key, _, value = line.partition("=")
         if key.strip().rpartition(":")[2] == "registry":
             manifest.index(value.strip().strip("\"'"), "npm")
@@ -305,7 +313,7 @@ def _npmrc(text: str) -> _Manifest:
 def _go_mod(text: str) -> _Manifest:
     manifest = _Manifest()
     block = False
-    for raw in text.splitlines():
+    for raw in config_lines(text):
         line, _, comment = raw.partition("//")
         words = line.split()
         if block and words[:1] == [")"]:
@@ -340,7 +348,7 @@ def _gemfile(text: str) -> _Manifest:
     manifest = _Manifest()
     # The names of the groups that apply in each open block.
     blocks = [""]
-    for line in text.splitlines():
+    for line in config_lines(text):
         words = line.partition("#")[0].replace("(", " ").split()
         if "do" in words:
             named = " ".join(words[1:words.index("do")]) if words[0] == "group" else ""

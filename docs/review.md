@@ -1586,7 +1586,9 @@ review:
 
 The config fails closed. An empty or null value, an empty list, an unknown key,
 a nested mapping other than `review.numeric` or `review.network`, or any
-unsupported YAML is an error (exit `2`). The optional `review.numeric.paths`
+unsupported YAML is an error (exit `2`). So is a YAML file that holds, anywhere,
+U+000B, U+000C, U+001C to U+001E, NEL, U+2028 or U+2029: lines end only at
+CRLF, CR or LF, as in YAML. The optional `review.numeric.paths`
 accepts an empty list to check all supported paths, and `review.network.allow`
 accepts an empty list when no allowlist is set. Quote wildcard entries such as
 `"*.corp.example"` in YAML because an unquoted `*` starts a YAML alias. Only

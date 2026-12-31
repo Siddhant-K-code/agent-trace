@@ -15,8 +15,11 @@ from agent_trace.capture_settings import (
     MIN_CHARS,
     TOOL_ERROR_CHARS,
     TOOL_OUTPUT_CHARS,
+    LineBreakError,
     ToolOutputLimits,
+    config_lines,
     load_tool_output_limits,
+    strict_config_lines,
 )
 
 DEFAULT = ToolOutputLimits(TOOL_OUTPUT_CHARS, TOOL_ERROR_CHARS)
@@ -155,6 +158,49 @@ class TestLoadToolOutputLimits(unittest.TestCase):
                 limits = self.load(f"capture:\n  {line}\n")
                 self.assertLess(time.thread_time() - start, 1.0)
                 self.assertEqual(limits.result, result)
+
+    def test_form_feed_stays_in_its_line(self):
+        limits = self.load("capture:\n  tool_output_chars: 3000 # x\x0c  tool_output_chars: 9000\n")
+        self.assertEqual(limits.result, 3000)
+
+
+# Each character str.splitlines() ends a line at, other than CR and LF.
+_OTHER_BREAKS = (0x0B, 0x0C, 0x1C, 0x1D, 0x1E, 0x85, 0x2028, 0x2029)
+
+
+class TestConfigLines(unittest.TestCase):
+    def test_only_crlf_cr_and_lf_end_a_line(self):
+        self.assertEqual(config_lines("a\r\nb\rc\nd"), ["a", "b", "c", "d"])
+        self.assertEqual(config_lines("a\n"), ["a", ""])
+        self.assertEqual(config_lines(""), [""])
+        self.assertEqual(config_lines("a\r\r\nb"), ["a", "", "b"])
+        for code in _OTHER_BREAKS:
+            with self.subTest(character=f"U+{code:04X}"):
+                text = f"key: 1 # x{chr(code)}key: 2"
+                self.assertEqual(config_lines(text + "\n"), [text, ""])
+                self.assertEqual(len(text.splitlines()), 2)
+
+    def test_strict_lines_refuse_the_other_line_breaks(self):
+        self.assertEqual(strict_config_lines("a\r\nb\rc\td\n"), ["a", "b", "c\td", ""])
+        for code in _OTHER_BREAKS:
+            why = ("YAML does not allow it" if code < 0x20
+                   else "YAML 1.1 ends a line at it and YAML 1.2 does not")
+            with self.subTest(character=f"U+{code:04X}"):
+                with self.assertRaises(LineBreakError) as caught:
+                    strict_config_lines(f"a: 1\r\nb: 2\rc: secret{chr(code)}value\nd: 4\n")
+                error = caught.exception
+                self.assertIsInstance(error, ValueError)
+                self.assertEqual(error.number, 3)
+                self.assertEqual(str(error), f"line 3: remove the U+{code:04X} character; {why}")
+                self.assertNotIn("secret", str(error))
+
+    def test_other_characters_are_not_refused(self):
+        # A tab, a byte order mark, other controls and a no-break space are
+        # not line ends to str.splitlines(); other checks handle them.
+        for char in ("\t", chr(0xFEFF), "\x1f", "\x00", chr(0xA0), chr(0x2027)):
+            with self.subTest(character=f"U+{ord(char):04X}"):
+                self.assertEqual(strict_config_lines(f"a: {char}\n"), [f"a: {char}", ""])
+                self.assertEqual(len(f"a: {char}".splitlines()), 1)
 
 
 if __name__ == "__main__":

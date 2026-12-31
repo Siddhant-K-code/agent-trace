@@ -57,6 +57,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from .capture_settings import LineBreakError, strict_config_lines
 from .fileutil import file_lock, write_atomic
 from .http_post import (
     no_redirect_opener,
@@ -78,7 +79,8 @@ DEFAULT_CONFIG = ".agent-strace.yaml"
 # ---------------------------------------------------------------------------
 
 class ConfigError(ValueError):
-    """A config that is not UTF-8, or whose sections are not plain lists of items."""
+    """A config that is not UTF-8, holds a line-breaking character that YAML
+    readers refuse or disagree on, or whose sections are not plain lists of items."""
 
 
 # The sections that ``apply`` and ``config-diff`` read. Other blocks belong to
@@ -109,6 +111,12 @@ def _parse_yaml(text: str) -> dict:
     line, and an item value that does not close its quote or uses an anchor, an
     alias, a tag or ``<<``. Lines in other blocks are skipped.
 
+    Lines end only at CRLF, CR or LF, as in YAML. A file that holds another
+    character str.splitlines() ends a line at (U+000B, U+000C, U+001C to
+    U+001E, NEL, U+2028 or U+2029) raises ``ConfigError`` naming its line,
+    wherever it is: YAML does not allow the first five, and YAML 1.1 and 1.2
+    readers disagree on whether the last three end a line.
+
     Does NOT support: anchors, multi-line strings, flow style, nested dicts.
     """
     result: dict[str, Any] = {}
@@ -120,7 +128,12 @@ def _parse_yaml(text: str) -> dict:
     key_column: int | None = None
 
     # Editors such as Notepad write a byte order mark before the first key.
-    for number, raw_line in enumerate(text.removeprefix("\ufeff").splitlines(), start=1):
+    try:
+        lines = strict_config_lines(text.removeprefix("\ufeff"))
+    except LineBreakError as exc:
+        raise ConfigError(str(exc)) from None
+
+    for number, raw_line in enumerate(lines, start=1):
         line = _strip_yaml_comment(raw_line).rstrip()
         if not line:
             continue
@@ -213,8 +226,9 @@ def _coerce(v: str) -> Any:
 def load_config(path: str | Path) -> dict:
     """Load and parse an .agent-strace.yaml file. Returns empty dict if missing.
 
-    Raises ``ConfigError`` when the file is not UTF-8 or a declared section holds
-    a line it cannot read.
+    Raises ``ConfigError`` when the file is not UTF-8, holds a character such as
+    U+000C or U+2028 that str.splitlines() ends a line at and YAML does not, or
+    a declared section holds a line it cannot read.
     """
     p = Path(path)
     if not p.exists():

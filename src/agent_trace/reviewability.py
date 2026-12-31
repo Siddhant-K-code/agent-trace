@@ -122,6 +122,7 @@ from .models import (
     usable_time,
 )
 from .capture_config import capture_config_changes
+from .capture_settings import LineBreakError, strict_config_lines
 from .masked_exit import call_command
 from .opencode_shell import ShellEvidence, shell_evidence
 from .own_scripts import own_script_runs
@@ -722,11 +723,18 @@ def _parse_review_yaml(text: str, path: Path) -> dict[str, Any]:
     """Parse the top-level ``review:`` block of a YAML file.
 
     Supports ``key: value``, ``key: [a, b]``, and block lists of ``- item``.
-    Anything else inside the block raises, so the check fails closed.
+    Anything else inside the block raises, so the check fails closed. Lines
+    end only at CRLF, CR or LF, as in YAML, and a file that holds another
+    character str.splitlines() ends a line at, such as U+000C or U+2028,
+    raises wherever it is.
     """
+    try:
+        raw_lines = strict_config_lines(text)
+    except LineBreakError as exc:
+        raise ReviewConfigError(f"{path}:{exc.number}: {exc.reason}") from None
     lines = [
         (number, _strip_yaml_comment(raw).rstrip())
-        for number, raw in enumerate(text.splitlines(), start=1)
+        for number, raw in enumerate(raw_lines, start=1)
     ]
     block: list[tuple[int, str]] = []
     inside = False
