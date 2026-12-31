@@ -26,11 +26,13 @@ write that file. A repository that does so is ``unsupported``. The config is rea
 once, and the capture runs on that copy, so a later change to it has no effect.
 
 A capture runs on the agent's critical path. It never raises, and it gives up
-after ``TIME_LIMIT`` seconds.
+after ``TIME_LIMIT`` seconds. On POSIX, git and the temporary directory do not
+outlive it, even when the agent stops the hook: see :func:`_workspace`.
 """
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import signal
@@ -40,7 +42,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 from .check_selection import DIRECTORY_KEYS
 from .global_scope import git_root
@@ -102,6 +104,15 @@ _OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 # marked skip-worktree (as in a sparse checkout) or assume-unchanged.
 _HIDDEN_ENTRY = re.compile(rb"^(?:[a-zS] |. 160000 )", re.MULTILINE)
 _KILL_WAIT = 0.2
+# Signals that end the process unless it handles them.
+_STOP_SIGNALS = ("SIGTERM", "SIGINT", "SIGHUP")
+# The first process of the process group that every git command of a capture
+# joins. Its standard input is a pipe that only the capture holds open, so it
+# reads the end of the file when the process exits without killing the group
+# first, even by SIGKILL. It then stops the group, removes the temporary
+# directory once git has had a second to exit, and kills what is left with
+# itself.
+_WATCHDOG = 'trap "" HUP INT TERM; read _; kill -TERM 0; sleep 1; rm -rf -- "$1"; kill -KILL 0'
 
 
 class _Unavailable(Exception):
@@ -273,8 +284,8 @@ def _capture(directory: Path, trace_dir: Path, deadline: float) -> dict[str, Any
     found = git_root(Path(os.path.realpath(directory)))
     if found is None:
         raise _Unavailable(NOT_A_REPOSITORY)
-    with tempfile.TemporaryDirectory(prefix="agent-strace-", ignore_cleanup_errors=True) as temporary:
-        git = _Git(str(found), Path(temporary), deadline)
+    with _workspace() as (temporary, group):
+        git = _Git(str(found), temporary, deadline, group)
         root, base = git.open()
         traces = _inside(root, trace_dir)
         if _HIDDEN_ENTRY.search(git.run("ls-files", "-s", "-v")):
@@ -419,10 +430,13 @@ def _file_entries(raw: bytes) -> list[dict[str, Any]]:
 class _Git:
     """Run git on a temporary index and a snapshot of the config, until the deadline."""
 
-    def __init__(self, directory: str, temporary: Path, deadline: float) -> None:
+    def __init__(self, directory: str, temporary: Path, deadline: float, group: int | None = None) -> None:
         self._directory = directory
         self._temporary = temporary
         self._deadline = deadline
+        # The process group from _workspace. Without one, each command starts
+        # a session of its own, so a timeout can still kill its children.
+        self._group = group
         self._copied = 0
         hooks = temporary / "hooks"
         hooks.mkdir()
@@ -523,15 +537,15 @@ class _Git:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             env=self._env,
-            start_new_session=os.name == "posix",
+            **(_in_group(self._group) if self._group else {"start_new_session": os.name == "posix"}),
         )
         try:
             output, _ = process.communicate(stdin, timeout=remaining)
         except subprocess.TimeoutExpired:
-            _kill_group(process)
+            _kill_group(process, self._group)
             raise _Unavailable(TIMEOUT) from None
         except BaseException:
-            _kill_group(process)
+            _kill_group(process, self._group)
             raise
         reason = (statuses or {}).get(process.returncode, GIT_ERROR if process.returncode else "")
         if reason:
@@ -539,8 +553,11 @@ class _Git:
         return output
 
 
-def _kill_group(process: subprocess.Popen) -> None:
-    """Kill git and its children, such as a clean filter that holds the pipe."""
+def _kill_group(process: subprocess.Popen, group: int | None = None) -> None:
+    """Kill git and its children, such as a clean filter that holds the pipe.
+
+    With *group*, kill that process group instead of the one *process* leads.
+    """
     try:
         if sys.platform == "win32":
             subprocess.run(
@@ -548,13 +565,129 @@ def _kill_group(process: subprocess.Popen) -> None:
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=TIME_LIMIT, check=False,
             )
         else:
-            os.killpg(process.pid, signal.SIGKILL)
+            target = process.pid if group is None else group
+            # Never 0 or the group of this process, which would also reach
+            # the agent that started the hook, nor init's.
+            if target <= 1 or target == os.getpgrp():
+                process.kill()
+            else:
+                os.killpg(target, signal.SIGKILL)
     except (OSError, subprocess.SubprocessError):
         process.kill()
     try:
         process.communicate(timeout=_KILL_WAIT)
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
+
+
+def _in_group(group: int) -> dict[str, Any]:
+    """Return the Popen arguments that start a process in *group*, or in a new group for 0."""
+    if sys.version_info >= (3, 11):
+        return {"process_group": group}
+    return {"preexec_fn": lambda: os.setpgid(0, group)}
+
+
+@contextlib.contextmanager
+def _workspace() -> Iterator[tuple[Path, int | None]]:
+    """Yield a temporary directory for one capture and, on POSIX, a process group for its git commands.
+
+    The directory holds a copy of the index and of the config, the user's
+    settings included. Neither the directory nor a process in the group
+    outlives the capture:
+
+    - When the capture ends, the group is killed before the directory is
+      removed.
+    - A stop signal that would end the process ends the capture first, and
+      then the process, as it would have without a capture (_StopSignals).
+    - When the process ends in any other way, as by SIGKILL, the first
+      process of the group does the same (_WATCHDOG).
+
+    The group is in the session of the process, as setpgid requires. When
+    the shell for _WATCHDOG cannot start, git runs as it did before, each
+    command in a session of its own.
+    """
+    stop = _StopSignals()
+    try:
+        stop.install()
+        with tempfile.TemporaryDirectory(prefix="agent-strace-", ignore_cleanup_errors=True) as temporary:
+            watchdog = None
+            try:
+                if os.name == "posix":
+                    # Bash, which /bin/sh is on some systems, reads options and
+                    # functions from the environment, so the shell gets a PATH
+                    # only. The system's directories come first, so sleep and
+                    # rm are the system's own, and then the absolute ones of
+                    # the hook's PATH, for a system that keeps them elsewhere.
+                    path = [os.defpath, *filter(os.path.isabs, os.environ.get("PATH", "").split(os.pathsep))]
+                    with contextlib.suppress(OSError, subprocess.SubprocessError):
+                        watchdog = subprocess.Popen(
+                            ["/bin/sh", "-c", _WATCHDOG, "sh", temporary],
+                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            env={"PATH": os.pathsep.join(path)}, **_in_group(0),
+                        )
+                stop.interrupt()
+                yield Path(temporary), None if watchdog is None else watchdog.pid
+            finally:
+                stop.defer()
+                if watchdog is not None:
+                    _kill_group(watchdog, watchdog.pid)
+    finally:
+        stop.restore()
+
+
+class _Stopped(Exception):
+    """A stop signal arrived during a capture."""
+
+
+class _StopSignals:
+    """Turn a stop signal during a capture into :class:`_Stopped`, then into the signal again.
+
+    Only a signal that still has its default action is handled, and only in
+    the main thread, where Python runs handlers. SIGINT usually has Python's
+    own handler, whose KeyboardInterrupt ends the capture as before. While
+    the workspace is made or removed, a signal waits until that is done.
+    """
+
+    def __init__(self) -> None:
+        self._installed: list[int] = []
+        self._received: list[int] = []
+        self._deferred = True
+
+    def install(self) -> None:
+        if os.name != "posix":
+            return
+        for name in _STOP_SIGNALS:
+            signum = getattr(signal, name)
+            try:
+                if signal.getsignal(signum) is signal.SIG_DFL:
+                    # First: the handler can run before signal.signal returns.
+                    self._installed.append(signum)
+                    signal.signal(signum, self._on_signal)
+            except (OSError, ValueError):  # outside the main thread
+                pass
+
+    def _on_signal(self, signum: int, frame: Any) -> None:
+        self._received.append(signum)
+        if len(self._received) == 1 and not self._deferred:
+            raise _Stopped(signum)
+
+    def interrupt(self) -> None:
+        """Let the next stop signal raise, or raise for one that already arrived."""
+        self._deferred = False
+        if self._received:
+            raise _Stopped(self._received[0])
+
+    def defer(self) -> None:
+        self._deferred = True
+
+    def restore(self) -> None:
+        """Put the default actions back, and stop the process if a stop signal arrived."""
+        self._deferred = True
+        for signum in self._installed:
+            with contextlib.suppress(OSError, ValueError):
+                signal.signal(signum, signal.SIG_DFL)
+        if self._received:
+            os.kill(os.getpid(), self._received[0])
 
 
 __all__ = ["MAX_FILES", "REASONS", "TIME_LIMIT", "VERSION", "after_check", "before_check", "capture"]
