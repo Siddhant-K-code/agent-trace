@@ -79,7 +79,10 @@ class OutcomesCase(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(text.encode("utf-8"))
         self.git("add", "-A")
-        self.git("commit", "-q", "-m", message, when=when)
+        # From a file: Linux takes no argument over 128 KB, and one test has a longer message.
+        message_file = self.root / "message.txt"
+        message_file.write_bytes(message.encode("utf-8"))
+        self.git("commit", "-q", "-F", str(message_file), when=when)
         return self.git("rev-parse", "HEAD")
 
     def session(self, *writes, start=START, cwd=None):
