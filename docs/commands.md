@@ -563,7 +563,7 @@ permissions:
   pull-requests: write
 
 steps:
-  - uses: Siddhant-K-code/agent-trace@v0.160.0
+  - uses: Siddhant-K-code/agent-trace@v0.161.0
     with:
       config: .agent-evals.yaml
       baseline: .agent-evals-baseline.json
