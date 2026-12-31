@@ -127,6 +127,19 @@ def _words(rows: Iterable[str]) -> int:
     return sum(1 for row in rows if _WORD.search(row))
 
 
+def _wording(message: str, *, merged: bool) -> list[str]:
+    """Return the subject, or for a merge the title that the forges put below it.
+
+    The subject git or a forge gives a merge names the branch, which is no wording.
+    Only a whole subject is matched: a search at every place in it takes quadratic time.
+    """
+    rows = [row for row in message.split("\n") if row.strip()]
+    if merged and _MERGE_SUBJECT.match(message):
+        return rows[1:2]
+    titled = _TITLED_MERGE.fullmatch(rows[0]) if merged and rows else None
+    return [titled[1]] if titled else rows[:1]
+
+
 # ---------------------------------------------------------------------------
 # What a session wrote
 # ---------------------------------------------------------------------------
@@ -263,16 +276,8 @@ class _Step:
 
     @property
     def headline(self) -> str:
-        """The subject, or for a merge the title that the forges put below it.
-
-        The subject git or a forge gives a merge names the branch, which is no wording.
-        """
-        rows = [row for row in self.message.split("\n") if row.strip()]
-        named = self.merged and _MERGE_SUBJECT.match(self.message) is not None
-        titled = _TITLED_MERGE.fullmatch(rows[0]) if self.merged and rows else None
-        if titled:
-            rows[0] = titled[1]
-        return "\n".join((*(rows[1:2] if named else rows[:1]), self.title))
+        """The subject's wording, and the title of the pull request when a token was given."""
+        return "\n".join((*_wording(self.message, merged=bool(self.merged)), self.title))
 
     @property
     def text(self) -> str:
@@ -473,7 +478,7 @@ class _History:
         return Counter(_plain(split_lf_lines(data.decode("utf-8", "replace"))))
 
     def subjects(self, step: _Step, path: str) -> str:
-        """Return the subjects of the commits *step* merged that changed the file."""
+        """Return the wording of the commits *step* merged that changed the file."""
         if not step.merged:
             return ""
         key = (step.commit, path)
@@ -483,10 +488,10 @@ class _History:
                 self.cwd, "--literal-pathspecs", "log", "--no-color", "--format=%H",
                 step.commit, f"^{step.parent}", "--", *names,
             ).split()
-            subjects = (step.merged[commit].partition("\n")[0] for commit in listed if commit in step.merged)
-            # A merge inside the pull request names a branch too.
+            # A merge inside the pull request is read as the one on the branch is.
             self._subjects[key] = "\n".join(
-                _TITLED_MERGE.sub(r"\1", subject) for subject in subjects if not _MERGE_SUBJECT.match(subject)
+                row for commit in listed if commit in step.merged
+                for row in _wording(step.merged[commit], merged=True)
             )
         return self._subjects[key]
 

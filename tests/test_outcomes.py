@@ -568,6 +568,22 @@ class TestLinking(OutcomesCase):
                 self.setUp()
                 self.assertEqual(self.merge(message), expected)
 
+    def inner_merge(self, message):
+        """Return the outcome when a merge inside the pull request changes the file."""
+        self.write()
+        self.commit("feat: total (#7)", START + 60, {"app.py": _text(LINES)})
+        self.git("checkout", "-q", "-b", "x")
+        self.commit("Add notes", START + 100, {"notes.md": "x\n"})
+        self.git("checkout", "-q", "main")
+        self.commit("Add a guide", START + 200, {"guide.md": "x\n"})
+        self.git("checkout", "-q", "x")
+        # The merge itself changes the file, as one that resolves a conflict does.
+        self.git("merge", "-q", "--no-ff", "--no-commit", "main")
+        self.commit(message, START + 300, {"app.py": self.changed(1, "    amount = 1")})
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "x", "-m", "Merge pull request #9 from o/x", when=START + DAY)
+        return self.outcome().outcome
+
     def test_a_branch_name_in_a_merge_inside_the_pull_request(self):
         for message, expected in (
             ("Merge branch 'main' into bugfix/zero", "rewritten"),
@@ -576,19 +592,31 @@ class TestLinking(OutcomesCase):
         ):
             with self.subTest(message=message):
                 self.setUp()
-                self.write()
-                self.commit("feat: total (#7)", START + 60, {"app.py": _text(LINES)})
-                self.git("checkout", "-q", "-b", "x")
-                self.commit("Add notes", START + 100, {"notes.md": "x\n"})
-                self.git("checkout", "-q", "main")
-                self.commit("Add a guide", START + 200, {"guide.md": "x\n"})
-                self.git("checkout", "-q", "x")
-                # The merge itself changes the file, as one that resolves a conflict does.
-                self.git("merge", "-q", "--no-ff", "--no-commit", "main")
-                self.commit(message, START + 300, {"app.py": self.changed(1, "    amount = 1")})
-                self.git("checkout", "-q", "main")
-                self.git("merge", "-q", "--no-ff", "x", "-m", "Merge pull request #9 from o/x", when=START + DAY)
-                self.assertEqual(self.outcome().outcome, expected)
+                self.assertEqual(self.inner_merge(message), expected)
+
+    def test_the_title_below_a_merge_inside_the_pull_request(self):
+        for message, expected in (
+            ("Merge pull request #8 from o/x\n\nFix the zero case", "fixed"),
+            ("Merge branch 'x' into 'develop'\n\nFix the zero case\n\nSee merge request g/p!8", "fixed"),
+            ("Merge pull request #8 from o/bugfix-zero\n\nImprove total", "rewritten"),
+        ):
+            with self.subTest(message=message):
+                self.setUp()
+                self.assertEqual(self.inner_merge(message), expected)
+
+    def test_a_long_subject_inside_the_pull_request_takes_linear_time(self):
+        self.write()
+        self.commit("feat: total (#7)", START + 60, {"app.py": _text(LINES)})
+        self.git("checkout", "-q", "-b", "x")
+        # Messages are untrusted, and a search for Gitea's subject at every place in this one is quadratic.
+        self.commit("Merge pull request 'a' (#1) from " * 16000, START + 100, {
+            "app.py": self.changed(1, "    amount = 1"),
+        })
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "x", "-m", "Merge pull request #9 from o/x", when=START + DAY)
+        started = time.perf_counter()
+        self.assertEqual(self.outcome().outcome, "rewritten")
+        self.assertLess(time.perf_counter() - started, 2.0)
 
     def test_a_rebase_merge_in_two_commits(self):
         self.write()
