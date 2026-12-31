@@ -74,8 +74,20 @@ the output is cut and the call is a check. First measurements on one laptop:
 ## Not in this ADR
 
 - **Labels in automatic uploads.** An opt-in follow-up once this lands.
-- **Labels for risky actions.** A team can already name risky commands in
-  `.agent-scope.json`. Sending them in uploads needs its own issue first, to
-  agree on the words.
 - **Replacing tool and field names.** A collector is the team's own server.
   `export --anonymize` covers sharing outside the team.
+- **Labels for other actions.** Only tests and checks get a label today. In 259
+  public Claude Code sessions, that was 363 of 10,399 actions. An upload shows
+  the rest as a tool name and `[OMITTED]`, so an edit to a test looks the same
+  as an edit to the code. A short fixed list of words could tell them apart
+  without sending any text:
+
+| What the agent did | Sent today | With a label |
+|---|---|---|
+| Edited `refund.py` | `Edit`, `[OMITTED]` | `edited_code` |
+| Edited `test_refund.py` | `Edit`, `[OMITTED]` | `edited_test` |
+| Deleted a folder | `Bash`, `[OMITTED]` | `deleted_files` |
+| Ran `git push --force` | `Bash`, `[OMITTED]` | `force_pushed` |
+
+A team can already name risky commands in `.agent-scope.json`. Sending labels
+for them needs its own issue first, to agree on the words.
