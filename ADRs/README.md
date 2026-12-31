@@ -45,6 +45,7 @@ What are the trade-offs, limitations, and follow-on effects?
 | [0016](0016-analytics-session-ids-in-product-telemetry.md) | Analytics Session IDs in Product Telemetry | Accepted |
 | [0017](0017-review-evidence-git-notes.md) | Review Evidence in a Git Note | Accepted |
 | [0018](0018-collector-wire-contract.md) | Collector Wire Contract v1 | Accepted |
+| [0019](0019-label-before-cut.md) | Make the Label Before Cutting the Output | Proposed |
 
 ## Adding a new ADR
 
