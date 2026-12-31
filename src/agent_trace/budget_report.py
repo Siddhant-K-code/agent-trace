@@ -399,20 +399,27 @@ def format_report_json(report: BudgetReport) -> str:
 # ---------------------------------------------------------------------------
 
 def _parse_date(s: str) -> float:
-    """Parse ISO date string or relative duration (7d, 24h) to Unix timestamp."""
+    """Parse an ISO date/time or duration ('7d', '24h', '15m', '30s') to a UTC Unix timestamp."""
+    import datetime
+    import math
+    import re
+
     s = s.strip()
     multipliers = {"d": 86400, "h": 3600, "m": 60, "s": 1}
-    if s and s[-1] in multipliers:
-        try:
-            return _time.time() - float(s[:-1]) * multipliers[s[-1]]
-        except ValueError:
-            pass
-    import datetime
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([dhms])", s, re.IGNORECASE)
+    if match is not None:
+        offset = float(match.group(1)) * multipliers[match.group(2).lower()]
+        if math.isfinite(offset):
+            return _time.time() - offset
+    # Python 3.10 does not read a trailing Z.
+    iso = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
     try:
-        dt = datetime.datetime.fromisoformat(s)
-        return dt.timestamp()
+        dt = datetime.datetime.fromisoformat(iso)
     except ValueError:
         raise ValueError(f"Cannot parse date: {s!r}. Use ISO format (2026-05-01) or duration (7d).")
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.timestamp()
 
 
 # ---------------------------------------------------------------------------

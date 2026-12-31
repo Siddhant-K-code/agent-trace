@@ -105,6 +105,46 @@ class TestParseDate(unittest.TestCase):
         with self.assertRaises(ValueError):
             _parse_date("not-a-date")
 
+    def test_durations_and_utc_iso_dates(self):
+        from datetime import datetime, timezone
+
+        now = 1_765_000_000.0
+        with patch("time.time", return_value=now):
+            for value, expected_delta in (
+                ("7d", 7 * 86400),
+                ("7D", 7 * 86400),
+                (" 24H ", 24 * 3600),
+                ("0.5d", 0.5 * 86400),
+                ("15m", 15 * 60),
+                ("30s", 30),
+            ):
+                with self.subTest(value=value):
+                    self.assertEqual(_parse_date(value), now - expected_delta)
+
+        expected_iso = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc).timestamp()
+        for value in (
+            "2026-12-05T12:00:00Z",
+            "2026-12-05t12:00:00z",
+            "2026-12-05T12:00:00",
+            "2026-12-05T12:00:00+00:00",
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(_parse_date(value), expected_iso)
+
+        self.assertEqual(
+            _parse_date("2026-12-05"),
+            datetime(2026, 12, 5, 0, 0, tzinfo=timezone.utc).timestamp(),
+        )
+
+    def test_non_finite_negative_and_empty_durations_raise(self):
+        for bad in (
+            "", "   ", "d", "xd", "infd", "nand", "-5d",
+            "1e2d", "\u0661d", "1" + "0" * 400 + "d", "2026-13-01",
+        ):
+            with self.subTest(bad=bad[:16]):
+                with self.assertRaises(ValueError):
+                    _parse_date(bad)
+
 
 # ---------------------------------------------------------------------------
 # _read_postmortem
