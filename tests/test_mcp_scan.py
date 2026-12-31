@@ -7,6 +7,7 @@ import re
 import tempfile
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,6 +20,7 @@ from agent_trace.mcp_scan import (
     extract_tool_descriptions,
     finding_to_dict,
     format_report,
+    _parse_since,
     _watch_session,
     scan_behavioural_anomalies,
     scan_description_patterns,
@@ -505,3 +507,93 @@ class TestMcpScanReportShowsTraceTextAsText(unittest.TestCase):
                 for key in path:
                     value = value[key]
                 self.assertIn(_escapes.PAYLOAD, value)
+
+
+# The clock that --since is read against, and the start of each session as an
+# age in days.
+SINCE_NOW = datetime(2026, 12, 8, tzinfo=timezone.utc).timestamp()
+SINCE_AGES = {"day1": 1, "day5": 5, "day40": 40}
+
+SINCE_REFUSAL = (
+    "invalid --since value: use a duration such as 7d or 24h, "
+    "or an ISO date such as 2026-06-01\n"
+)
+
+# Each value that --since reads, and the days it covers.
+SINCE_READ = [
+    ("7", 7),
+    ("7d", 7),
+    ("7D", 7),
+    (" 7d ", 7),
+    ("0.5d", 0.5),
+    ("36h", 1.5),
+    ("0d", 0),
+    ("2026-12-05", 3),
+    ("2026-12-05T12:00:00", 2.5),
+    ("2026-12-05T12:00:00Z", 2.5),
+    ("2026-12-05t12:00:00z", 2.5),
+    ("2026-12-05T12:00:00+12:00", 3),
+    ("2099-01-01T00:00:00Z", 0),
+]
+
+SINCE_REFUSED = [
+    "", " ", "d", "xd", "12dh", "bogus", "7w", "infd", "nand", "inf", "nan",
+    "-5d", "1e2d", "\u0661d", "2026-13-01", "1" + "0" * 400 + "d",
+]
+
+
+def _since_cli(trace_dir, since, session=None):
+    """Run mcp-scan at SINCE_NOW and return its exit code, stdout and stderr."""
+    args = argparse.Namespace(
+        trace_dir=str(trace_dir),
+        session=session,
+        since=since,
+        watch=False,
+        patterns=str(Path(trace_dir) / "no-patterns.txt"),
+        project_root=".",
+        format="json",
+    )
+    with patch("agent_trace.mcp_scan.time.time", return_value=SINCE_NOW), \
+            patch("sys.stdout", new_callable=io.StringIO) as out, \
+            patch("sys.stderr", new_callable=io.StringIO) as err:
+        code = cmd_mcp_scan(args)
+    return code, out.getvalue(), err.getvalue()
+
+
+class TestMcpScanSince(unittest.TestCase):
+    """--since is a duration or an ISO date, and any other value is refused."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.traces = self.root / "traces"
+        store = TraceStore(str(self.traces), redact=False)
+        for session_id, age in SINCE_AGES.items():
+            _create_session(store, session_id, SINCE_NOW - age * 86400)
+
+    def scanned(self, since):
+        code, out, err = _since_cli(self.traces, since)
+        self.assertEqual((code, err), (0, ""))
+        return set(json.loads(out)["sessions"])
+
+    def test_reads_durations_and_iso_dates(self):
+        for value, days in SINCE_READ:
+            with self.subTest(value=value):
+                expected = {sid for sid, age in SINCE_AGES.items() if age <= days}
+                with patch("agent_trace.mcp_scan.time.time", return_value=SINCE_NOW):
+                    self.assertEqual(_parse_since(value), days * 86400)
+                self.assertEqual(self.scanned(value), expected)
+
+    def test_refuses_any_other_value_before_it_opens_the_store(self):
+        bare = self.root / "bare"
+        bare.mkdir()
+        for value in SINCE_REFUSED:
+            with self.subTest(value=value[:12]):
+                self.assertEqual(_since_cli(bare, value), (1, "", SINCE_REFUSAL))
+                self.assertEqual(list(bare.iterdir()), [])
+
+    def test_session_does_not_read_since(self):
+        code, out, err = _since_cli(self.traces, "bogus", session="day40")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(json.loads(out)["sessions"], ["day40"])
