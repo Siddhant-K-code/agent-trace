@@ -1642,10 +1642,11 @@ agent-strace push --verification --dry-run --show
 Look for `data.verification` on the **result**, or on the **error** line
 that hooks record for a failed call. Read `outcome` with
 `source` and `reply`. A zero exit code and a runner's final summary are
-different observations. A conflict or incomplete reply leaves the outcome
+different observations. A conflict or missing reply leaves the outcome
 unknown. When a command runs a test and a separate check, only a unique
 test summary can supply evidence about that test.
-Hooks cut a long reply, so a failure with long output often reads unknown.
+Hooks cut a long reply. A failure still reads `failed` from its exit code,
+but a pass reads unknown, because the cut can hide that no test ran.
 A request for help, a listing, an option that skips every test or an
 exit-zero option gets no object. A pytest, unittest, `go test -json`,
 Cargo, Jest, Vitest, Mocha, RSpec, Deno or Bun run that reports no passing

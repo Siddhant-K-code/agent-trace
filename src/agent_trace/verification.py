@@ -364,8 +364,11 @@ def verification_for(events: Sequence[TraceEvent], seqs: Sequence[int]) -> dict[
                    reader.ran_in.get(label), _setup(command, label), shell)
         reply = link.reply or reply_state(result)
         outcome, source = "unknown", "none"
-        if reply == "recorded" and not result.redacted:
+        if reply in ("recorded", "truncated") and not result.redacted:
             outcome, source = _outcome(shape, label, result, summary_only=summary_only)
+            # A cut reply can hide that no test ran, so it never shows a pass.
+            if reply == "truncated" and (outcome, source) != ("failed", "exit_code"):
+                outcome, source = "unknown", "none"
         if summary_only and source != "runner_summary":
             continue
         previous[label] = run

@@ -556,7 +556,8 @@ command or independently establish its outcome from these labels.
 
 The object has exactly these seven keys. An unknown outcome has source
 `none` or `conflict`. A pass or failure requires a recorded reply and
-source `exit_code` or `runner_summary`. Zero means there is no comparable
+source `exit_code` or `runner_summary`, except that a failure from
+`exit_code` can have a `truncated` reply. Zero means there is no comparable
 prior call. Both comparisons must then be `unknown`. Otherwise the
 previous call of this runner must have a linked result or error line before this call.
 A receiver reading one chunk may have neither call in its window.
