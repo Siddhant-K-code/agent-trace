@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sys
 import unittest
 from unittest import mock
 
@@ -17,7 +18,7 @@ except ImportError:
     from tests.test_push import PushCase, forward, http_answer, no_network
     from tests.test_verification import pair
 
-from agent_trace import push
+from agent_trace import cli, push
 from agent_trace.evidence_only import envelope, project
 from agent_trace.models import EventType, TraceEvent
 
@@ -85,6 +86,17 @@ class TestSummary(unittest.TestCase):
         events[2].data["code_state"]["files"] = [{"path": "a"}]
         self.assertEqual(summarize(events)["clean_passes"], 0)
 
+    def test_compound_result_cannot_clear_a_failure_on_one_runner_summary(self):
+        for command, code in (("pytest && ruff check .", 1), ("pytest && ruff check .", 0),
+                              ("pytest && ./next-step", 1)):
+            with self.subTest(command=command, code=code):
+                events = pair(command=command, result="1 failed in 0.1s", exit_code=1)
+                retry = pair(1, command=command, result="1 passed in 0.1s", exit_code=code)
+                report = summarize(events + retry + [ending()])
+                self.assertEqual(report["passed"], 1)
+                self.assertGreaterEqual(report["unclassified"], 1)
+                self.assertEqual(report["matched_retries"], 0)
+
     def test_unclassified_errors_and_unknown_are_visible(self):
         events = pair(exit_code=0) + pair(1) + pair(2)
         events[0].redacted = True
@@ -123,6 +135,23 @@ class TestEvidenceOnlyPush(PushCase):
     def record(self):
         self.make_session(SID)
         self.store.append_events(SID, cases() + [edit(), ending()])
+
+    def test_main_bypasses_product_telemetry_for_previews_refusals_and_uploads(self):
+        self.record()
+        argv = ["agent-strace", "--trace-dir", str(self.traces), "push", *FLAG]
+        with mock.patch.object(cli, "_product_telemetry") as telemetry, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with no_network():
+                for flags, succeeds in [(["--dry-run", "--show"], True), ([], False)]:
+                    with mock.patch.object(sys, "argv", argv + flags), self.assertRaises(SystemExit) as stop:
+                        cli.main()
+                    self.assertEqual(stop.exception.code == 0, succeeds)
+            proxy, _, _ = self.proxied(forward)
+            with mock.patch.object(sys, "argv", argv), self.assertRaises(SystemExit) as stop:
+                cli.main()
+            self.assertEqual(stop.exception.code, 0)
+            self.assertEqual([s.path for s in proxy.seen], ["/evidence"])
+            self.assertFalse(telemetry.mock_calls)
 
     def test_preview_and_wire_differ_only_by_fresh_code(self):
         self.record()

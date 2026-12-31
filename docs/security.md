@@ -181,7 +181,8 @@ Enrichment never stores content less redacted than the session already holds. A 
 ## Standalone reports
 
 `push --evidence-only SESSION_ID` sends a random case code and fixed
-counts and flags. The request body excludes source identifiers, timestamps,
+counts and flags. This mode skips product telemetry, including during
+preview and on errors. The request body excludes source identifiers, timestamps,
 commands, prompts, outputs, file paths, Git IDs and workflow IDs. The
 collector still sees the authenticated connection. A distinctive combination
 of counters may identify a case to someone with other records. Treat the

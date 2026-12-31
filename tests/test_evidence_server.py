@@ -195,6 +195,7 @@ class TestEvidenceServer(unittest.TestCase):
             self.request("/evidence", 400, report(command="private-value"))
             self.request(PATH, 404)
             self.request("/evidence/private-value", 400)
+            self.request("http://collector.invalid" + PATH, 404)
         self.assertIn("/evidence", errors.getvalue())
         self.assertNotIn(SID, errors.getvalue())
         self.assertNotIn("private-value", errors.getvalue())
@@ -212,6 +213,14 @@ class TestEvidenceServer(unittest.TestCase):
         self.httpd.RequestHandlerClass._max_body_bytes = len(raw) - 1
         self.request("/evidence", 413, raw)
         self.assertFalse(self.path.exists())
+
+    def test_unrelated_legacy_evidence_extensions_are_accepted(self):
+        for i, value in enumerate(("legacy", {}, {"version": 1, "note": "legacy"})):
+            session = {"session_id": f"ordinary{i}", "evidence": value}
+            self.request("/sessions", 200, session)
+            event = {**session, "event_type": "tool_call", "event_id": "one", "timestamp": 123, "data": {}}
+            answer = self.request("/events", 200, event)
+            self.assertEqual((answer["accepted"], answer["errors"]), (1, 0))
 
     def test_no_mixing_with_old_session_or_regular_writes(self):
         event = {"session_id": SID, "event_type": "tool_call", "data": {"command": "private-value"}}

@@ -641,7 +641,7 @@ class CollectorHandler(BaseHTTPRequestHandler):
 
     def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
         # A request for a single report includes its private lookup handle.
-        if getattr(self, "path", "").startswith("/evidence"):
+        if "/evidence" in getattr(self, "path", ""):
             self.log_message('"%s /evidence" %s %s', self.command, code, size)
         else:
             super().log_request(code, size)
@@ -1322,7 +1322,7 @@ class CollectorHandler(BaseHTTPRequestHandler):
             session_id = validate_session_id(event.session_id)
             if evidence_contract.valid_id(session_id.lower()):
                 return INVALID_SESSION_ID, seq
-            if extra_fields(event).get("upload_tier") == evidence_contract.TIER or "evidence" in extra_fields(event):
+            if evidence_contract.reserved_fields(extra_fields(event)):
                 return INVALID_EVENT, seq
         except ValueError as exc:
             sys.stderr.write(f"[server] event parse error: {exc}\n")
@@ -1360,8 +1360,7 @@ class CollectorHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "session_id required"})
                 return
             session_id = validate_session_id(session_id)
-            if (evidence_contract.valid_id(session_id.lower()) or data.get("upload_tier") == evidence_contract.TIER
-                    or "evidence" in data):
+            if evidence_contract.valid_id(session_id.lower()) or evidence_contract.reserved_fields(data):
                 self._send_json(400, {"error": "evidence requires a separate upload"})
                 return
 

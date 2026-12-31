@@ -166,7 +166,7 @@ The exact members of `evidence` follow.
 | `ended` | Boolean. The last complete event was a session end |
 | `gaps` | Tool calls with no unique outcome plus unpaired result events |
 | `errors` | Recorded error events, separate from failed check results |
-| `unclassified` | Recognized test or check calls with linked results but no classification |
+| `unclassified` | Calls with incomplete check evidence, including multiple runners or a passing test inside a failed shell command. They can overlap classified results and cannot earn retry credit |
 | `passed`, `failed`, `unknown` | Linked locally classified check outcomes |
 | `matched_retries` | Failures followed directly for that runner by a passing comparison with the same recorded command, explicit context fields and literal test selection |
 | `later_edits` | Matched retries with a visible write after the retry began, including overlapping edits |
@@ -608,6 +608,13 @@ same way:
 - a `tenant_id` of more than 256 Unicode code points, with a character of
   general category Cc, or of only Unicode White_Space characters;
 - a line without `event_id` or `timestamp`.
+
+Collectors supporting [standalone reports](#standalone-check-reports)
+may also refuse a reserved case code (including case variants on
+case-insensitive stores), the `evidence-only` tier or a top-level
+`evidence` object with all four report markers `version`, `chain_ok`,
+`matched_retries` and `clean_passes`. Unrelated extensions named
+`evidence` remain valid.
 
 A line without `event_type` is always refused (see
 [POST /events](#post-events)).

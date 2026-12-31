@@ -11,21 +11,20 @@ from .file_writes import writes_files
 from .event_data import event_arguments
 from .models import EventType, TraceEvent
 from .revision_evidence import revisions_for
+from .session_outcome import tool_result_status
 from .session_paths import command_text, runs_command
 from .validation_commands import segment_label, shell_shape
 from .verification import _inspection, verification_for
 
 
-def _check_candidate(call: TraceEvent) -> bool:
-    if call.data.get("is_test") is True:
-        return True
-    if not runs_command(call):
-        return False
-    for words in shell_shape(command_text(call)).segments:
-        runner = segment_label(words)
-        if runner and runner[1] in ("test", "check") and not _inspection(runner[0], words):
-            return True
-    return False
+def _check_count(call: TraceEvent) -> int:
+    count = 0
+    if runs_command(call):
+        for words in shell_shape(command_text(call)).segments:
+            runner = segment_label(words)
+            if runner and runner[1] in ("test", "check") and not _inspection(runner[0], words):
+                count += 1
+    return max(count, int(call.data.get("is_test") is True))
 
 
 def _same_context(first: TraceEvent, second: TraceEvent) -> bool:
@@ -58,7 +57,7 @@ def project(events: Sequence[TraceEvent], seqs: Sequence[int], *, chain_ok: bool
     facts = verification_for(events, seqs)
     revisions = revisions_for(events, facts, chain_ok=chain_ok, attribution={}, github_run=None)
     last_write = -1
-    gaps = errors = unclassified = 0
+    gaps = errors = 0
     for i, event in enumerate(events):
         if writes_files(event):
             last_write = max(last_write, results.get(i, i))
@@ -66,14 +65,21 @@ def project(events: Sequence[TraceEvent], seqs: Sequence[int], *, chain_ok: bool
             errors += 1
         if event.event_type == EventType.TOOL_RESULT and i not in links.outcome_calls:
             gaps += 1
+    incomplete = set()
     for i, state in links.call_outcomes.items():
         if i not in results:
             gaps += 1
-        elif state == "recorded_result" and results[i] not in facts:
-            # Count recognized test calls whose result we could not classify.
-            # Never trust a preexisting verification object in the input.
-            if _check_candidate(events[i]):
-                unclassified += 1
+        elif state == "recorded_result":
+            # A single test summary can describe only part of a shell call.
+            # Never let it hide another runner or a failed enclosing command.
+            result = results[i]
+            fact = facts.get(result)
+            checks = _check_count(events[i])
+            if (checks > 1 or (checks and not fact)
+                    or (fact and fact["outcome"] == "passed"
+                        and tool_result_status(events[result], read_exit_text=True)[0] == "failed")):
+                incomplete.add(result)
+    unclassified = len(incomplete)
 
     counts = Counter()
     failed = {}
@@ -95,6 +101,8 @@ def project(events: Sequence[TraceEvent], seqs: Sequence[int], *, chain_ok: bool
                 or fact["invocation"] != "same" or fact["selection"] != "same"):
             continue
         previous, kind = failed[prior]
+        if result in incomplete or previous in incomplete:
+            continue
         if kind != fact["kind"] or call <= previous or events[call].timestamp < events[previous].timestamp:
             continue
         if not _same_context(events[links.outcome_calls[previous]], events[call]):

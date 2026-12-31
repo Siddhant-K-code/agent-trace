@@ -5240,6 +5240,10 @@ def main() -> None:
     if args.command == "telemetry":
         sys.exit(_product_telemetry.cmd_telemetry(args))
 
+    # A standalone report must be the only possible request, even on refusal.
+    if args.command == "push" and args.evidence_only is not None:
+        sys.exit(_run_handler(args, cmd_push))
+
     # Keep private tag policies local, including previews and failed requests.
     if args.command == "export" and args.relative_tags is not None:
         sys.exit(_run_handler(args, cmd_export))
