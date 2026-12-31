@@ -5309,6 +5309,15 @@ Scan recorded sessions for runtime MCP tool poisoning indicators. Checks include
 | `--project-root DIR` | Root used to detect writes outside the project (default: `.`) |
 | `--format text\|json` | Output format (default: `text`) |
 
+`--since` is a duration as `N`, `Nd` or `Nh`, such as `7d` or `24h`, or an ISO
+date or time, such as `2026-06-01` or `2026-06-01T09:00:00Z`. N alone is days,
+and N is ASCII digits with at most one `.` between digits. A time with no zone
+is UTC. `0d` and a time in the future select nothing. Any other value, an empty
+one too, prints
+`invalid --since value: use a duration such as 7d or 24h, or an ISO date such as 2026-06-01`
+on stderr and exits 1. That check runs before the store is read. With
+`--session` or `--watch`, `--since` is not read.
+
 Custom patterns are read from `~/.agent-strace/mcp-patterns.txt` by default. Add one case-insensitive regex per line; blank lines and `#` comments are ignored.
 
 ### `policy`
