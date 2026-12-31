@@ -7,11 +7,11 @@ from unittest import mock
 
 try:
     import _no_telemetry  # noqa: F401
-    from test_push import PushCase, forward, no_network
+    from test_push import PushCase, forward, no_network, stored_events
     from test_verification import pair
 except ImportError:
     from tests import _no_telemetry  # noqa: F401
-    from tests.test_push import PushCase, forward, no_network
+    from tests.test_push import PushCase, forward, no_network, stored_events
     from tests.test_verification import pair
 
 from agent_trace import push, revision_evidence
@@ -96,6 +96,22 @@ class TestPushRevision(PushCase):
         self.assertEqual(proxy.events_posts()[0].body.decode().splitlines(),
                          [line for line in out.splitlines() if '"seq":' in line])
         self.assertNotIn("example/repo", self.ledger_file.read_text())
+
+    def test_bundled_collector_stores_the_ids_redacted(self):
+        # docs/collector-contract.md says so. Its secret redaction reads a
+        # 40-digit hex ID as a token, as it does on every earlier version.
+        meta, _ = self.record()
+        _proxy, port, _storage = self.proxied(forward)
+        with mock.patch.object(revision_evidence, "read_github_run", return_value=RUN):
+            self.assertEqual(self.run_push(*CHECK)[0], 0)
+        stored = [e for e in stored_events(port, meta.session_id) if "verification_revision" in e["data"]]
+        self.assertEqual(len(stored), 1)
+        hidden = "[REDACTED:hex-token]"
+        self.assertEqual(stored[0]["data"]["verification_revision"], {
+            "state": "matched", "commit": hidden, "tree": hidden, "repository_id": 12, "run_id": 345,
+            "attempt": 2, "ci": "success", "event": "pull_request",
+        })
+        self.assertIs(stored[0]["redacted"], True)
 
     def test_short_flag_prefixes_cannot_enable_identifiers_or_a_lookup(self):
         with no_network(), contextlib.redirect_stderr(io.StringIO()):
