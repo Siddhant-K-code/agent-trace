@@ -270,11 +270,13 @@ class ChangelogParseTest(unittest.TestCase):
                 shown = render_changelog([release("v99.0.0", body)], "0.161.0", "99.0.0", Style(False))
                 self.assertNotIn("Upgrade notes", shown)
                 self.assertTrue(any("@attacker" in line and "#999" in line for line in shown))
-        # \r\n and a lone \r end a line, as they do on GitHub.
+        # \r\n and a lone \r end a line, as they do on GitHub. \r\n is one
+        # line end, not two: a blank line between would split a wrapped note.
         for end in ("\r\n", "\r"):
             with self.subTest(end=end):
-                notes, changes = parse_release_body(end.join(["## Upgrade notes", "- Re-run setup.", "## What's Changed", pull("fix: x", 5)]))
-                self.assertEqual((notes, [c.pr for c in changes]), (["Re-run setup."], ["5"]))
+                notes, changes = parse_release_body(end.join(
+                    ["## Upgrade notes", "- Re-run setup", "  once.", "## What's Changed", pull("fix: x", 5)]))
+                self.assertEqual((notes, [c.pr for c in changes]), (["Re-run setup once."], ["5"]))
 
     def test_a_pr_number_is_ascii_digits(self):
         arabic_123 = "".join(chr(0x0661 + i) for i in range(3))
