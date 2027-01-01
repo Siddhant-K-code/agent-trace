@@ -81,6 +81,7 @@ from .models import (
 from .pairing import hook_call_timestamp, link_response, match_hook_tool_call
 from .read_context import (
     OUTPUT_CHARS_KEY,
+    OUTPUT_COUNTS_KEY,
     OUTPUT_SHA256_KEY,
     extract_read_metadata,
     pop_content_digests,
@@ -2244,6 +2245,38 @@ def _redact_tool_output_with_status(tool_output: object) -> tuple[object, bool]:
         return redact_data_with_status(_tool_output_text(tool_output))
 
 
+def _output_counts(tool_name: str, tool_input: object, tool_output: object) -> dict | None:
+    """Count the test results in a whole output that the cut is about to shorten.
+
+    None when the call runs no test that a label can name, when the agent cut
+    the output itself, or when the output reports a failing exit code: the cut
+    can drop that code, and the counts alone could then read as a pass. See
+    ADR-0019.
+    """
+    # Most cut results are file reads. They must not pay for the imports below.
+    if not isinstance(tool_input, dict) or not (tool_input.get("command") or tool_input.get("cmd")):
+        return None
+    try:
+        from .runner_summary import count_summaries, received_text
+        from .session_outcome import tool_result_status
+        from .session_paths import command_text, is_shell_call
+        from .validation_commands import segment_label, shell_shape
+
+        call = TraceEvent(EventType.TOOL_CALL, data={"tool_name": tool_name, "arguments": tool_input})
+        labels = map(segment_label, shell_shape(command_text(call)).segments) if is_shell_call(call) else ()
+        if not any(label and label[1] == "test" for label in labels):
+            return None
+        whole = TraceEvent(EventType.TOOL_RESULT, data={"result": _tool_output_text(tool_output)})
+        status, _, reason = tool_result_status(whole)
+        if status != "passed" and reason != "no exit status":
+            return None
+        text = received_text(tool_output)
+        return None if text is None else count_summaries(text)
+    except Exception:
+        # A count is extra. Recording the result matters more.
+        return None
+
+
 def handle_shell_completion(input_data: dict, provider: str) -> None:
     """Record OpenCode's terminal metadata separately from its launch acknowledgement."""
     if provider != "opencode":
@@ -2346,6 +2379,11 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
             cut_fields[OUTPUT_SHA256_KEY] = hashlib.sha256(
                 full_text.encode("utf-8", "surrogatepass"),
             ).hexdigest()
+        # Counted before redaction: only numbers and fixed words are kept.
+        if not failed and not metadata_only:
+            counts = _output_counts(tool_name, input_data.get("tool_input"), tool_output)
+            if counts is not None:
+                cut_fields[OUTPUT_COUNTS_KEY] = counts
 
     check_redaction = store_redacts or metadata_only
     # Pass output_was_redacted so secrets anywhere in large outputs (even past

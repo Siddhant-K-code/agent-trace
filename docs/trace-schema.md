@@ -90,6 +90,7 @@ Each line of `events.ndjson` is one event. agent-trace leaves out a field that i
 | `working_tree` | `session_start` and `session_end` in a git repository, except with `--metadata-only`, `AGENT_STRACE_ENDPOINT` or `AGENT_STRACE_WORKING_TREE=0` | What differs from `HEAD`, with line counts, and at the end what changed since the start | [Recorded working tree](commands.md#recorded-working-tree) |
 | `code_state` | A test's `tool_call` and its `tool_result` or `error`, with `--code-state` | The git tree the test or check ran on | [Code state around checks](setup.md#code-state-around-checks) |
 | `output_chars`, `output_sha256` | A `tool_result` or `error` whose output was cut | The length and SHA-256 of the whole output. `--metadata-only` records no `output_sha256` | [`hook`](commands.md#hook) |
+| `output_counts` | A `tool_result` of a test whose output was cut, except with `--metadata-only` | What the runner summaries in the whole output counted | [`hook`](commands.md#hook) |
 | `background_shell` | The `tool_result` of an OpenCode or Amp shell command that went on in the background | `true`: the result is the launch, not the end. OpenCode records the end as `shell_completion` | [OpenCode](setup.md#opencode) |
 | `read` | The `tool_result` of a file read or web fetch | The path or URL, line and byte counts, and `sha256` | [`hook`](commands.md#hook) |
 | `exit_code` | An Amp `tool_result` or `error` | The command's exit code | [Amp](amp.md#record-threads) |

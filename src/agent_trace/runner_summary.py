@@ -10,6 +10,10 @@ itself prints counts. A summary that is absent, repeated, cut off, or that
 contradicts itself gives no outcome. Output that was redacted, omitted, or
 cut short by the recorder or an import is not read.
 
+A hook sees the whole output before it cuts it. :func:`count_summaries` saves
+what the summaries in it say as numbers and fixed words, and
+:func:`counted_outcome` reads them with the same rules (ADR-0019).
+
 Supported runners: unittest, pytest, jest, vitest. Runners without one
 run-wide summary line (``go test``, ``cargo test``) print one line per package
 or binary, and a ``tail`` can drop a failing one, so they are not read.
@@ -58,8 +62,11 @@ def _unwrap_mapping(text: str) -> str | None:
             value = ast.literal_eval(stripped)
         except (ValueError, SyntaxError, MemoryError, RecursionError, TypeError):
             return text
-    if not isinstance(value, dict):
-        return text
+    return _streams(value) if isinstance(value, dict) else text
+
+
+def _streams(value: dict) -> str | None:
+    """Return the streams of a result object, or None when it has none or the agent cut it."""
     if value.get("truncated") or value.get("output_truncated") or value.get("content_omitted"):
         return None
     streams = [value[key] for key in _STREAM_KEYS if isinstance(value.get(key), str)]
@@ -100,6 +107,20 @@ def output_text(result: TraceEvent | None) -> str | None:
     if text is None or "[REDACTED" in text:
         return None
     return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def received_text(tool_output: object) -> str | None:
+    """Return the readable output in a hook payload, as :func:`output_text` reads a stored one.
+
+    None when the payload holds no text or says that the agent already cut it.
+    """
+    if isinstance(tool_output, dict):
+        text = _streams(tool_output)
+    elif isinstance(tool_output, str) and not tool_output.rstrip().endswith(_TRUNCATION_SUFFIXES):
+        text = _unwrap_mapping(tool_output)
+    else:
+        text = None
+    return None if text is None else text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _lines(text: str) -> list[str]:
@@ -148,6 +169,30 @@ def _count(value: str) -> int:
     return int(value)
 
 
+def _unittest_counts(detail: str | None) -> dict[str, int] | None:
+    counts: dict[str, int] = {}
+    for part in (detail.split(", ") if detail else []):
+        match = _UNITTEST_COUNT.match(part)
+        if match is None or match.group(1) in counts:
+            return None
+        counts[match.group(1)] = _count(match.group(2))
+    return counts
+
+
+def _unittest_outcome(total: int, word: object, counts: dict[str, int]) -> str | NoPass | None:
+    bad = counts.get("failures", 0) + counts.get("errors", 0) + counts.get("unexpected successes", 0)
+    ran_ok = total - counts.get("skipped", 0) - counts.get("expected failures", 0)
+    if word == "OK" and not bad and ran_ok <= 0 and not counts.get("expected failures"):
+        return NoPass(counts.get("skipped", 0))
+    if word == "NO TESTS RAN" and not total and not counts:
+        return NoPass(0)
+    if word == "OK" and bad == 0 and ran_ok > 0:
+        return "passed"
+    if word == "FAILED" and bad > 0:
+        return "failed"
+    return None
+
+
 def _unittest(text: str) -> _Summary:
     if len(_UNITTEST_RAN.findall(text)) != 1:
         return None
@@ -155,15 +200,11 @@ def _unittest(text: str) -> _Summary:
     if summary is None:
         return None
     total, word, detail = _count(summary.group(1)), summary.group(2), summary.group(3)
-    counts: dict[str, int] = {}
-    for part in (detail.split(", ") if detail else []):
-        match = _UNITTEST_COUNT.match(part)
-        if match is None or match.group(1) in counts:
-            return None
-        counts[match.group(1)] = _count(match.group(2))
-    bad = counts.get("failures", 0) + counts.get("errors", 0) + counts.get("unexpected successes", 0)
-    ran_ok = total - counts.get("skipped", 0) - counts.get("expected failures", 0)
-    if word == "OK" and not bad and ran_ok <= 0 and not counts.get("expected failures"):
+    counts = _unittest_counts(detail)
+    if counts is None:
+        return None
+    outcome = _unittest_outcome(total, word, counts)
+    if isinstance(outcome, NoPass) and word == "OK":
         # Fixture and subtest skips are counted separately from test methods.
         # A fixture skip and a passing test can also give Ran 1 / skipped=1.
         # Only use progress to withhold this qualification, never to infer
@@ -176,21 +217,15 @@ def _unittest(text: str) -> _Summary:
                 return None
             if any(re.fullmatch(r"\S+ \([^)]+\) \.\.\. ok", line) for line in lines):
                 return None
-        return NoPass(counts.get("skipped", 0))
-    if word == "NO TESTS RAN" and not total and not counts:
-        return NoPass(0)
+    if not isinstance(outcome, str):
+        return outcome
     # Skips and failures can be counted per fixture or subtest. Do not
     # subtract them from a method count or accept an unfinished "(...".
     comparable = (
         counts.keys() <= {"failures"} and counts.get("failures", 0) <= total
         and not text[summary.end():].lstrip().startswith("(")
     )
-    count = total if comparable else None
-    if word == "OK" and bad == 0 and ran_ok > 0:
-        return _Run("passed", count)
-    if word == "FAILED" and bad > 0:
-        return _Run("failed", count)
-    return None
+    return _Run(outcome, total if comparable else None)
 
 
 # pytest ---------------------------------------------------------------------
@@ -222,6 +257,13 @@ def _counts(items: list[str], words: dict[str, str]) -> dict[str, int] | None:
     return counts
 
 
+def _pytest_stopped(line: str) -> bool:
+    return line.startswith("INTERNALERROR>") or (line.startswith("!!!") and (
+        line.endswith("!!!")
+        or line.lstrip("! ").startswith(("KeyboardInterrupt", "Interrupted:", "_pytest.outcomes.Exit"))
+    ))
+
+
 def _pytest_totals(text: str) -> tuple[dict[str, int] | None, bool]:
     lines = _lines(text)
     matches = [match for match in map(_PYTEST_LINE.match, lines) if match]
@@ -229,14 +271,7 @@ def _pytest_totals(text: str) -> tuple[dict[str, int] | None, bool]:
         return None, False
     # An interrupted run can print a passing subset just before exiting 2.
     # Retain explicit failures, but never infer a pass or compare these totals.
-    gated = any(
-        _PYTEST_GATE.search(line) or line.startswith("INTERNALERROR>")
-        or (line.startswith("!!!") and (
-            line.endswith("!!!")
-            or line.lstrip("! ").startswith(("KeyboardInterrupt", "Interrupted:", "_pytest.outcomes.Exit"))
-        ))
-        for line in lines
-    )
+    gated = any(_PYTEST_GATE.search(line) or _pytest_stopped(line) for line in lines)
     if matches[0].group("items") == "no tests ran":
         return {}, gated
     return _counts(matches[0].group("items").split(", "), _PYTEST_WORDS), gated
@@ -244,8 +279,10 @@ def _pytest_totals(text: str) -> tuple[dict[str, int] | None, bool]:
 
 def _pytest(text: str) -> _Summary:
     counts, gated = _pytest_totals(text)
-    if counts is None:
-        return None
+    return None if counts is None else _pytest_outcome(counts, gated)
+
+
+def _pytest_outcome(counts: dict[str, int], gated: bool) -> _Summary:
     if not counts:
         return None if gated else NoPass(0)
     count = None
@@ -269,14 +306,17 @@ _JEST_LINE = re.compile(
     r"^(?P<name>Test Suites|Tests):\s+(?P<items>(?:\d+ [a-z]+, )*)"
     r"(?P<count>\d+)(?: of (?P<total>\d+))? total$"
 )
+_JEST_NAMES = ("Test Suites", "Tests")
 _JEST_WORDS = {word: word for word in ("failed", "passed", "skipped", "todo")}
-_JEST_GATE = re.compile(r"coverage threshold for .* not met")
+# Stop at the next start, so a long line that repeats it is still read in one pass.
+_JEST_GATE = re.compile(r"coverage threshold for (?:(?!coverage threshold for (?!not met)).)* not met")
 # Vitest: "Tests  1 failed | 2 passed (3)".
 _VITEST_LINE = re.compile(
     r"^(?P<name>Test Files|Tests)\s+(?P<items>\d+ [a-z]+(?: \| \d+ [a-z]+)*) \((?P<count>\d+)\)$"
 )
+_VITEST_NAMES = ("Test Files", "Tests")
 _VITEST_WORDS = {word: word for word in ("failed", "passed", "skipped", "todo")}
-_VITEST_ERRORS = re.compile(r"^Errors\s+\d+ errors?$")
+_VITEST_ERRORS = re.compile(r"^Errors\s+(\d+) errors?$")
 _VITEST_GATE = re.compile(r"Coverage for \w+ \([\d.]+%\) does not meet (global )?threshold", re.IGNORECASE)
 
 
@@ -293,37 +333,61 @@ def has_summary_marker(runner: str, result: TraceEvent | None) -> bool:
     return any(pattern.search(line) for line in _lines(text) for pattern in markers)
 
 
-def _jest_adds_up(counts: dict[str, int], match: re.Match[str]) -> bool:
-    count = _count(match.group("count"))
-    if match.group("total") is None:
-        return sum(counts.values()) == count
-    if match.group("name") == "Tests":
-        return False  # "of N" only makes sense for suites.
-    ran = counts.get("failed", 0) + counts.get("passed", 0)
-    return ran == count and sum(counts.values()) <= _count(match.group("total"))
+def _split_jest(items: str) -> list[str]:
+    return [item for item in items.split(", ") if item]
 
 
-def _vitest_adds_up(counts: dict[str, int], match: re.Match[str]) -> bool:
-    return sum(counts.values()) == _count(match.group("count"))
+def _split_vitest(items: str) -> list[str]:
+    return items.split(" | ")
+
+
+def _suite_counts(
+    match: re.Match[str], split: Callable[[str], list[str]], words: dict[str, str],
+) -> dict[str, int] | None:
+    """Return the counts of one line with its ``total``, and ``ran`` for "ran of total"."""
+    counts = _counts(split(match.group("items")), words)
+    if counts is None:
+        return None
+    total = match.groupdict().get("total")
+    if total is None:
+        return {**counts, "total": _count(match.group("count"))}
+    return {**counts, "ran": _count(match.group("count")), "total": _count(total)}
+
+
+def _adds_up(name: str, counts: dict[str, int]) -> bool:
+    listed = sum(number for word, number in counts.items() if word not in ("ran", "total"))
+    if counts.get("total") is None:
+        return False
+    if "ran" not in counts:
+        return listed == counts["total"]
+    # "of N" only makes sense for suites.
+    return (name == "Test Suites" and counts.get("failed", 0) + counts.get("passed", 0) == counts["ran"]
+            and listed <= counts["total"])
 
 
 def _suite_lines(
     lines: list[str], pattern: re.Pattern[str], split: Callable[[str], list[str]],
     words: dict[str, str], names: tuple[str, str],
-    adds_up: Callable[[dict[str, int], re.Match[str]], bool],
 ) -> tuple[dict[str, int], dict[str, int]] | None:
-    found: dict[str, list[dict[str, int]]] = {name: [] for name in names}
-    for line in lines:
-        match = pattern.match(line)
-        if match is None:
-            continue
-        counts = _counts(split(match.group("items")), words)
-        if counts is None or not adds_up(counts, match):
-            return None
-        found[match.group("name")].append(counts)
-    if any(len(entries) != 1 for entries in found.values()):
+    found: list[tuple[str, dict[str, int] | None]] = [
+        (match.group("name"), _suite_counts(match, split, words))
+        for match in map(pattern.match, lines) if match
+    ]
+    return _one_of_each(found, names)
+
+
+def _one_of_each(
+    found: list[tuple[str, dict[str, int] | None]], names: tuple[str, str],
+) -> tuple[dict[str, int], dict[str, int]] | None:
+    """Return the suite and the test counts when each is there once and adds up."""
+    if sorted(name for name, _ in found) != sorted(names):
         return None
-    return found[names[0]][0], found[names[1]][0]
+    entries = {}
+    for name, counts in found:
+        if counts is None or not _adds_up(name, counts):
+            return None
+        entries[name] = {word: number for word, number in counts.items() if word not in ("ran", "total")}
+    return entries[names[0]], entries[names[1]]
 
 
 def _suite_outcome(files: dict[str, int], tests: dict[str, int], gated: bool) -> _Summary:
@@ -348,8 +412,7 @@ def _suite_outcome(files: dict[str, int], tests: dict[str, int], gated: bool) ->
 def _jest(text: str) -> _Summary:
     lines = _lines(text)
     parsed = _suite_lines(
-        lines, _JEST_LINE, lambda items: [item for item in items.split(", ") if item],
-        _JEST_WORDS, ("Test Suites", "Tests"), _jest_adds_up,
+        lines, _JEST_LINE, _split_jest, _JEST_WORDS, _JEST_NAMES,
     )
     if parsed is None:
         return None
@@ -366,8 +429,7 @@ def _jest(text: str) -> _Summary:
 def _vitest(text: str) -> _Summary:
     lines = _lines(text)
     parsed = _suite_lines(
-        lines, _VITEST_LINE, lambda items: items.split(" | "), _VITEST_WORDS,
-        ("Test Files", "Tests"), _vitest_adds_up,
+        lines, _VITEST_LINE, _split_vitest, _VITEST_WORDS, _VITEST_NAMES,
     )
     if parsed is None:
         return None
@@ -376,6 +438,8 @@ def _vitest(text: str) -> _Summary:
     gated = any(_VITEST_GATE.search(line) for line in lines)
     return _suite_outcome(*parsed, gated)
 
+
+_COVERAGE_GATES = {"pytest": _PYTEST_GATE, "jest": _JEST_GATE, "vitest": _VITEST_GATE}
 
 _PARSERS: dict[str, Callable[[str], _Summary]] = {
     "unittest": _unittest,
@@ -533,4 +597,151 @@ def skipped_tests(runner: str, result: TraceEvent | None) -> int | None:
 def summary_outcome(runner: str, result: TraceEvent | None) -> str | None:
     """Return the runner summary outcome in one linked tool result, or None."""
     parsed = linked_summary(runner, result)
+    return parsed if isinstance(parsed, str) else None
+
+
+# counts a hook saves ---------------------------------------------------------
+
+MAX_SUMMARIES = 8
+_SUMMARY_STARTS = ("=", "no tests ran", "Test", "Errors", *"0123456789")
+_LINE_NAMES = {
+    "jest": frozenset(_JEST_NAMES),
+    "vitest": frozenset({*_VITEST_NAMES, "Errors"}),
+}
+
+
+def _read_line(line: str) -> dict[str, Any] | None:
+    """Return what one pytest, Jest or Vitest summary line says, or None for any other line."""
+    runner = name = counts = None
+    try:
+        if match := _PYTEST_LINE.match(line):
+            runner = "pytest"
+            items = match.group("items")
+            counts = {} if items == "no tests ran" else _counts(items.split(", "), _PYTEST_WORDS)
+        elif match := _JEST_LINE.match(line):
+            runner, name = "jest", match.group("name")
+            counts = _suite_counts(match, _split_jest, _JEST_WORDS)
+        elif match := _VITEST_LINE.match(line):
+            runner, name = "vitest", match.group("name")
+            counts = _suite_counts(match, _split_vitest, _VITEST_WORDS)
+        elif match := _VITEST_ERRORS.match(line):
+            runner, name, counts = "vitest", "Errors", {"error": _count(match.group(1))}
+    except ValueError:
+        counts = None
+    if runner is None:
+        runner = next((
+            other for other in ("pytest", "jest", "vitest") if _RETRY_FOOTERS[other].search(line)
+        ), None)
+        if runner is None:
+            return None
+        name = next((known for known in _LINE_NAMES.get(runner, ()) if line.startswith(known)), None)
+    entry: dict[str, Any] = {"runner": runner}
+    if name is not None:
+        entry["line"] = name
+    return {**entry, "unparsed": True} if counts is None else {**entry, "counts": counts}
+
+
+def _read_unittest(text: str, start: int) -> dict[str, Any]:
+    """Return what the unittest summary that starts at *start* says."""
+    counts = match = None
+    if match := _UNITTEST_SUMMARY.match(text, start):
+        try:
+            counts = _unittest_counts(match.group(3))
+            if counts is not None:
+                counts["ran"] = _count(match.group(1))
+        except ValueError:
+            counts = None
+    if match is None or counts is None:
+        return {"runner": "unittest", "unparsed": True}
+    return {"runner": "unittest", "result": match.group(2), "counts": counts}
+
+
+def count_summaries(text: str) -> dict[str, Any]:
+    """Return the runner summaries in the whole *text* as numbers and fixed words.
+
+    ``found`` is how many there are and ``summaries`` holds the first
+    :data:`MAX_SUMMARIES`, in order. No other text from the output is kept.
+    """
+    text = _ANSI_RE.sub("", text)
+    found = [
+        (match.start(), _read_unittest(text, match.start()))
+        for match in _RETRY_FOOTERS["unittest"].finditer(text)
+    ]
+    stopped = False
+    start = 0
+    for raw in text.split("\n"):
+        line = raw.strip()
+        # Skip the lines that start like none of the summaries.
+        if line.startswith(_SUMMARY_STARTS) and (entry := _read_line(line)):
+            found.append((start, entry))
+        stopped = stopped or _pytest_stopped(line)
+        start += len(raw) + 1
+    found.sort(key=lambda item: item[0])
+    summaries = [entry for _, entry in found[:MAX_SUMMARIES]]
+    missed = {runner for runner, gate in _COVERAGE_GATES.items() if gate.search(text)}
+    # A runner prints these on lines of their own, so they belong to each of its summaries.
+    for entry in summaries:
+        if stopped and entry["runner"] == "pytest":
+            entry["stopped_early"] = True
+        if entry["runner"] in missed:
+            entry["coverage_missed"] = True
+    return {"found": len(found), "summaries": summaries}
+
+
+def _is_count(value: object) -> bool:
+    return type(value) is int and 0 <= value < 10**15
+
+
+def _counted(runner: str, saved: object) -> list[dict[str, Any]] | None:
+    """Return the saved summaries of *runner*, or None when they do not show its whole run."""
+    if not isinstance(saved, dict) or not _is_count(saved.get("found")):
+        return None
+    summaries = saved.get("summaries")
+    if not isinstance(summaries, list) or len(summaries) != saved["found"]:
+        return None
+    entries = []
+    for entry in summaries:
+        if not isinstance(entry, dict):
+            return None
+        if entry.get("runner") != runner:
+            continue
+        counts = entry.get("counts")
+        if "unparsed" in entry or not isinstance(counts, dict) or not all(map(_is_count, counts.values())):
+            return None
+        entries.append(entry)
+    return entries
+
+
+def counted_outcome(runner: str, saved: object) -> str | None:
+    """Return ``"passed"`` or ``"failed"`` from what :func:`count_summaries` saved.
+
+    None when the counts are missing or malformed, show no run or more than
+    one, do not add up, or report neither a failure nor a pass that counts.
+    """
+    entries = _counted(runner, saved)
+    if not entries:
+        return None
+    gated = any("stopped_early" in entry or "coverage_missed" in entry for entry in entries)
+    parsed: _Summary | str = None
+    if runner in _LINE_NAMES:
+        errors = [entry for entry in entries if entry.get("line") == "Errors"]
+        lines = _one_of_each(
+            [(str(entry.get("line")), entry["counts"]) for entry in entries if entry not in errors],
+            _JEST_NAMES if runner == "jest" else _VITEST_NAMES,
+        )
+        if lines is None or len(errors) > 1:
+            return None
+        if errors:
+            return "failed"
+        parsed = _suite_outcome(*lines, gated)
+    elif len(entries) != 1:
+        return None
+    elif runner == "pytest":
+        parsed = _pytest_outcome(entries[0]["counts"], gated)
+    else:
+        counts = dict(entries[0]["counts"])
+        total = counts.pop("ran", None)
+        parsed = None if total is None else _unittest_outcome(total, entries[0].get("result"), counts)
+    if isinstance(parsed, _Run):
+        return parsed.outcome
     return parsed if isinstance(parsed, str) else None

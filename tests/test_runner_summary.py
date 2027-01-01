@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import json
+import time
 import unittest
 
 from agent_trace.models import EventType, TraceEvent
-from agent_trace.runner_summary import output_text, parse_summary, skipped_tests, summary_outcome
+from agent_trace.runner_summary import (
+    MAX_SUMMARIES, count_summaries, counted_outcome, output_text, parse_summary, received_text, skipped_tests,
+    summary_outcome,
+)
 
 RULE = "-" * 70
 UNITTEST_OK = f"..\n{RULE}\nRan 2 tests in 0.000s\n\nOK\n"
@@ -223,8 +228,156 @@ class TestOutputText(unittest.TestCase):
         self.assertEqual(summary_outcome("unittest", _result(UNITTEST_OK, output_truncated=False)),
                          "passed")
 
+    def test_a_hook_payload_reads_like_its_stored_result(self):
+        for payload in (
+            UNITTEST_OK, "a\r\nb", "", "cut...", "cut... (truncated)", '{"output": "a\\nb", "exit_code": 0}',
+            {"stdout": UNITTEST_OK, "stderr": "warn"}, {"output": "a\nb", "metadata": {"exit_code": 0}},
+            {"stdout": "a", "truncated": True}, {"stdout": "a", "output_truncated": True},
+            {"stdout": "a", "content_omitted": True}, {"stdout": "a...", "stderr": "b"}, {"exit_code": 0},
+        ):
+            with self.subTest(payload=payload):
+                stored = payload if isinstance(payload, str) else json.dumps(payload)
+                # An empty result is stored as no text at all.
+                self.assertEqual(received_text(payload) or None, output_text(_result(stored)) or None)
+        for payload in (None, 3, ["a"]):
+            self.assertIsNone(received_text(payload))
+
     def test_unsupported_runner(self):
         self.assertIsNone(summary_outcome("npm test", _result("Tests: 1 passed, 1 total")))
+
+
+class TestCounts(unittest.TestCase):
+    JEST = "Test Suites: 1 passed, 1 total\nTests:       2 passed, 2 total\n"
+    VITEST = " Test Files  1 passed (1)\n      Tests  2 passed (2)\n"
+
+    def test_what_is_saved(self):
+        for text, summaries in [
+            ("=== 212 passed, 3 skipped, 2 warnings in 4.10s ===",
+             [{"runner": "pytest", "counts": {"passed": 212, "skipped": 3, "warning": 2}}]),
+            ("no tests ran in 0.01s", [{"runner": "pytest", "counts": {}}]),
+            ("\x1b[32m2 passed\x1b[0m in 0.01s", [{"runner": "pytest", "counts": {"passed": 2}}]),
+            (UNITTEST_FAILED, [{"runner": "unittest", "result": "FAILED", "counts": {"failures": 1, "ran": 2}}]),
+            ("Ran 3 tests in 0.1s\n\nOK (skipped=1, expected failures=1)",
+             [{"runner": "unittest", "result": "OK", "counts": {"skipped": 1, "expected failures": 1, "ran": 3}}]),
+            ("Ran 0 tests in 0.000s\n\nNO TESTS RAN",
+             [{"runner": "unittest", "result": "NO TESTS RAN", "counts": {"ran": 0}}]),
+            ("Test Suites: 1 skipped, 1 passed, 1 of 2 total\nTests: 2 passed, 2 total", [
+                {"runner": "jest", "line": "Test Suites", "counts": {"skipped": 1, "passed": 1, "ran": 1, "total": 2}},
+                {"runner": "jest", "line": "Tests", "counts": {"passed": 2, "total": 2}}]),
+            (self.VITEST + "     Errors  2 errors", [
+                {"runner": "vitest", "line": "Test Files", "counts": {"passed": 1, "total": 1}},
+                {"runner": "vitest", "line": "Tests", "counts": {"passed": 2, "total": 2}},
+                {"runner": "vitest", "line": "Errors", "counts": {"error": 2}}]),
+            ("private words only", []),
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(count_summaries(text), {"found": len(summaries), "summaries": summaries})
+
+    def test_a_line_that_only_looks_like_a_summary_is_kept_without_its_text(self):
+        for line, entry in [
+            ("3 passed, 1 private in 0.1s", {"runner": "pytest"}),
+            ("3 passed, 1 fai", {"runner": "pytest"}),
+            ("9999999999999999 passed in 0.1s", {"runner": "pytest"}),
+            ("Ran 3 tests in 0.1s", {"runner": "unittest"}),
+            ("Ran 3 tests in 0.1s\n\nOK (private=1)", {"runner": "unittest"}),
+            ("Tests: private", {"runner": "jest", "line": "Tests"}),
+            ("Test Files  1 private", {"runner": "vitest", "line": "Test Files"}),
+        ]:
+            with self.subTest(line=line):
+                saved = count_summaries(line)
+                self.assertEqual(saved, {"found": 1, "summaries": [{**entry, "unparsed": True}]})
+                self.assertIsNone(counted_outcome(entry["runner"], saved))
+
+    def test_a_stop_or_a_missed_coverage_limit_is_on_every_summary_of_that_runner(self):
+        text = f"!!! Interrupted: stopping !!!\n1 passed in 0.1s\n2 passed in 0.1s\n{self.JEST}"
+        saved = count_summaries(text + 'Jest: "global" coverage threshold for lines (80%) not met: 10%')
+        self.assertEqual([entry.get("stopped_early") for entry in saved["summaries"]], [True, True, None, None])
+        self.assertEqual([entry.get("coverage_missed") for entry in saved["summaries"]], [None, None, True, True])
+
+    def test_only_the_first_summaries_are_kept_and_all_are_counted(self):
+        saved = count_summaries(f"{UNITTEST_OK}" + "1 passed in 0.1s\n" * 20)
+        self.assertEqual((saved["found"], len(saved["summaries"])), (21, MAX_SUMMARIES))
+        self.assertEqual(saved["summaries"][0]["runner"], "unittest")
+        self.assertIsNone(counted_outcome("unittest", saved))
+
+    def test_counts_give_the_outcome_that_the_whole_output_gives(self):
+        gate = "ERROR: Required test coverage of 90% not reached. Total coverage: 10%\n"
+        jest_gate = 'Jest: "global" coverage threshold for lines (80%) not met: 10%\n'
+        vitest_gate = "ERROR: Coverage for lines (10%) does not meet global threshold (80%)\n"
+        vitest_failed = "Test Files  1 failed (1)\nTests  1 failed | 1 passed (2)\n"
+        for runner, text, outcome in [
+            ("unittest", UNITTEST_OK, "passed"),
+            ("unittest", UNITTEST_FAILED, "failed"),
+            ("unittest", "Ran 2 tests in 0.1s\n\nOK (skipped=2)", None),
+            ("unittest", "Ran 2 tests in 0.1s\n\nOK (failures=1)", None),
+            ("unittest", "Ran 2 tests in 0.1s\n\nFAILED (unexpected successes=1)", "failed"),
+            ("unittest", "Ran 0 tests in 0.1s\n\nNO TESTS RAN", None),
+            ("unittest", UNITTEST_OK * 2, None),
+            ("pytest", "5 passed, 1 xfailed in 0.1s", "passed"),
+            ("pytest", "5 passed, 1 error in 0.1s", "failed"),
+            ("pytest", "3 skipped in 0.1s", None),
+            ("pytest", "no tests ran in 0.1s", None),
+            ("pytest", gate + "5 passed in 0.1s", None),
+            ("pytest", gate + "1 failed, 5 passed in 0.1s", "failed"),
+            ("pytest", "INTERNALERROR> boom\n5 passed in 0.1s", None),
+            ("pytest", "!!! KeyboardInterrupt\n1 failed in 0.1s", "failed"),
+            ("pytest", "1 passed in 0.1s\n1 passed in 0.1s", None),
+            ("pytest", self.JEST, None),
+            ("pytest", "", None),
+            ("jest", self.JEST, "passed"),
+            ("jest", "Test Suites: 1 skipped, 1 passed, 1 of 2 total\nTests: 2 passed, 2 total", "passed"),
+            ("jest", "Test Suites: 1 failed, 1 total\nTests: 1 failed, 1 passed, 2 total", "failed"),
+            ("jest", "Test Suites: 1 passed, 1 total\nTests: 2 passed, 3 total", None),
+            ("jest", "Test Suites: 1 passed, 1 total\nTests: 2 passed, 2 of 3 total", None),
+            ("jest", "Test Suites: 1 skipped, 0 of 1 total\nTests: 2 skipped, 2 total", None),
+            ("jest", self.JEST + jest_gate, None),
+            ("jest", self.JEST * 2, None),
+            ("jest", "Tests: 2 passed, 2 total", None),
+            ("vitest", self.VITEST, "passed"),
+            ("vitest", vitest_failed, "failed"),
+            ("vitest", self.VITEST + "Errors  1 error", "failed"),
+            ("vitest", self.VITEST + vitest_gate, None),
+            ("vitest", "Test Files  1 passed (2)\nTests  2 passed (2)", None),
+        ]:
+            with self.subTest(runner=runner, text=text):
+                self.assertEqual(parse_summary(runner, text), outcome)
+                # The saved field goes through the trace file before push reads it.
+                saved = json.loads(json.dumps(count_summaries(text)))
+                self.assertEqual(counted_outcome(runner, saved), outcome)
+
+    def test_a_long_line_that_repeats_a_phrase_is_read_in_one_pass(self):
+        phrase = "coverage threshold for "
+        started = time.monotonic()
+        self.assertEqual(count_summaries(phrase * 40_000)["found"], 0)
+        self.assertLess(time.monotonic() - started, 5)
+        saved = count_summaries(f"{self.JEST}{phrase * 3}lines (80%) not met: 10%")
+        self.assertTrue(saved["summaries"][0]["coverage_missed"])
+
+    def test_a_malformed_field_gives_nothing(self):
+        good = {"runner": "pytest", "counts": {"passed": 1}}
+        self.assertEqual(counted_outcome("pytest", {"found": 1, "summaries": [good]}), "passed")
+        # A later version can save a runner or a key that this one does not know.
+        newer = {"found": 2, "summaries": [{"runner": "new", "counts": "?"}, {**good, "new": 1}], "new": 1}
+        self.assertEqual(counted_outcome("pytest", newer), "passed")
+        for saved in (
+            None, [], {}, "text", {"summaries": [good]}, {"found": True, "summaries": [good]},
+            {"found": 2, "summaries": [good]}, {"found": 1, "summaries": good}, {"found": 1, "summaries": ["x"]},
+            *({"found": 1, "summaries": [entry]} for entry in (
+                {"runner": "pytest"}, {**good, "unparsed": True}, {**good, "counts": {"passed": "1"}},
+                {**good, "counts": {"passed": True}}, {**good, "counts": {"passed": -1}}, {**good, "counts": []},
+                {**good, "counts": {"passed": 10**15}},
+            )),
+        ):
+            with self.subTest(saved=saved):
+                self.assertIsNone(counted_outcome("pytest", saved))
+        for runner, entry in [
+            ("unittest", {"result": "OK", "counts": {}}), ("unittest", {"result": ["OK"], "counts": {"ran": 1}}),
+            ("unittest", {"counts": {"ran": 1}}), ("jest", {"line": "Tests", "counts": {"passed": 1}}),
+        ]:
+            with self.subTest(runner=runner, entry=entry):
+                self.assertIsNone(counted_outcome(runner, {"found": 1, "summaries": [{"runner": runner, **entry}]}))
+        lines = [{"runner": "jest", "line": name, "counts": {"passed": 1}} for name in ("Test Suites", "Tests")]
+        self.assertIsNone(counted_outcome("jest", {"found": 2, "summaries": lines}))
 
 
 if __name__ == "__main__":

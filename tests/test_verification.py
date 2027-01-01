@@ -308,6 +308,60 @@ class VerificationTests(unittest.TestCase):
         fact = reports(events)[3]
         self.assertEqual((fact["prior_seq"], fact["invocation"], fact["selection"]), (1, "same", "same"))
 
+    def test_counts_label_a_cut_result(self):
+        def saved(*counts, **flags):
+            return {"found": len(counts), "summaries": [{"runner": "pytest", "counts": c, **flags} for c in counts]}
+
+        passed, failed = saved({"passed": 212}), saved({"passed": 211, "failed": 1})
+        for command, counts, extra, expected in [
+            ("pytest", passed, {}, ("passed", "runner_summary")),
+            ("pytest", passed, {"exit_code": 0}, ("passed", "runner_summary")),
+            ("pytest", failed, {}, ("failed", "runner_summary")),
+            ("pytest", failed, {"exit_code": 0}, ("unknown", "conflict")),
+            ("pytest", passed, {"exit_code": 1}, ("unknown", "conflict")),
+            ("pytest", failed, {"exit_code": 1}, ("failed", "exit_code")),
+            ("pytest", passed, {"is_error": True}, ("unknown", "conflict")),
+            ("pytest", failed, {"is_error": True}, ("failed", "runner_summary")),
+            # The status is not the status of the test.
+            ("pytest | tail", failed, {"exit_code": 0}, ("failed", "runner_summary")),
+            ("cd src && pytest", passed, {"exit_code": 1}, ("passed", "runner_summary")),
+            ("cd src && pytest", failed, {"exit_code": 0}, ("unknown", "conflict")),
+            ("pytest; ruff check .", passed, {"exit_code": 1}, ("passed", "runner_summary")),
+            # No tests, a stop, a missed coverage limit, two runs and a changed field read as without counts.
+            *((("pytest", counts, extra, expected)) for counts in (
+                saved({"skipped": 2}), saved({}), saved({"passed": 2}, stopped_early=True),
+                saved({"passed": 2}, coverage_missed=True), saved({"passed": 2}, {"passed": 2}),
+                {**passed, "found": 9}, {"found": 0, "summaries": []}, None, "passed",
+            ) for extra, expected in (({"exit_code": 0}, ("unknown", "none")), ({"exit_code": 1}, ("failed", "exit_code")))),
+            ("pytest", passed, {"exit_code": 0, "success": False}, ("unknown", "none")),
+            ("pytest", passed, {"background_shell": True}, ("unknown", "none")),
+            ("go test ./...", passed, {"exit_code": 0}, ("unknown", "none")),
+            ("npm test", passed, {"exit_code": 0}, ("unknown", "none")),
+        ]:
+            for redacted in (False, True):
+                with self.subTest(command=command, counts=counts, extra=extra, redacted=redacted):
+                    events = pair(command=command, result="private... (truncated)", output_counts=counts, **extra)
+                    events[1].redacted = redacted
+                    fact = reports(events)[1]
+                    want = ("unknown", "none") if redacted and counts not in (passed, failed) else expected
+                    self.assertEqual((fact["reply"], fact["outcome"], fact["source"]), ("truncated", *want))
+
+    def test_a_printed_exit_line_is_not_the_report_of_the_tool(self):
+        counts = {"found": 1, "summaries": [{"runner": "pytest", "counts": {"failed": 1}}]}
+        fact = reports(pair(result="Exit code 1\nFF... (truncated)", output_counts=counts))[1]
+        self.assertEqual((fact["outcome"], fact["source"]), ("failed", "runner_summary"))
+        counts["summaries"][0]["counts"] = {"passed": 1}
+        fact = reports(pair(result="Exit code 1\nFF... (truncated)", output_counts=counts))[1]
+        self.assertEqual((fact["outcome"], fact["source"]), ("unknown", "conflict"))
+
+    def test_counts_on_a_reply_that_is_not_cut_are_ignored(self):
+        counts = {"found": 1, "summaries": [{"runner": "pytest", "counts": {"passed": 1}}]}
+        events = pair(output_counts=counts)
+        self.assertEqual(reports(events)[1]["outcome"], "unknown")
+        events = pair(result="1 passed in 0.01s", output_counts=counts)
+        events[1].redacted = True
+        self.assertEqual(reports(events)[1]["outcome"], "unknown")
+
     def comparison(self, first, second, *between):
         events, index = pair(command=first[0], call_extra=first[1]), 1
         for command in between:
@@ -516,7 +570,9 @@ class VerificationPushTests(PushCase):
     def test_fixture_preview_and_upload_agree_with_no_backfill(self):
         sid = "example-0001"
         self.make_session(sid)
-        self.store.append_events(sid, pair(exit_code=1) + pair(1, exit_code=0) + pair(2, "pytest other.py", exit_code=0))
+        counts = {"found": 1, "summaries": [{"runner": "pytest", "counts": {"passed": 212}}]}
+        self.store.append_events(sid, pair(exit_code=1) + pair(1, exit_code=0) + pair(2, "pytest other.py", exit_code=0)
+                                 + pair(3, "pytest other.py", "private output... (truncated)", output_counts=counts))
         proxy, _port, _storage = self.proxied(forward)
         fixture = Path(__file__).parent / "fixtures" / "verification.ndjson"
         expected = fixture.read_text(encoding="utf-8").splitlines()
@@ -576,6 +632,24 @@ class VerificationPushTests(PushCase):
         calls = [line["seq"] for line in sent if line["event_type"] == "tool_call"]
         self.assertEqual((facts[1][1]["prior_seq"], facts[1][1]["invocation"], facts[1][1]["selection"]),
                          (calls[0], "same", "same"))
+
+    def test_a_hooked_pass_that_is_cut(self):
+        sid = "hooked-0002"
+        output = "private output\n" * 300 + "212 passed in 4.10s\n" + "private output\n" * 300
+        with mock.patch.dict(os.environ, AGENT_TRACE_DIR=str(self.traces)):
+            self.hook(["session-start"], {"session_id": sid, "cwd": self.project, "source": "startup"})
+            call = {"session_id": sid, "cwd": self.project, "tool_name": "Bash", "tool_use_id": "toolu_1",
+                    "tool_input": {"command": "pytest private.py"}}
+            self.hook(["pre-tool"], call)
+            self.hook(["post-tool"], {**call, "tool_response": {"stdout": output, "stderr": ""}})
+        for verification in (False, True):
+            plan = push.plan_session(self.store, self.store.load_meta(sid), "", verification=verification)
+            sent = json.loads(plan.lines[-1].text)["data"]
+            self.assertNotIn("output_counts", sent)
+            self.assertNotIn("212", plan.lines[-1].text.replace(str(sent["output_chars"]), ""))
+            fact = sent.get("verification")
+            self.assertEqual(fact and (fact["reply"], fact["outcome"], fact["source"]),
+                             ("truncated", "passed", "runner_summary") if verification else None)
 
     def test_bounded_and_never_persisted_by_controls(self):
         meta = self.make_session("example-0001", 2)

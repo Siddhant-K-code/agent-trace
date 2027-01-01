@@ -37,9 +37,10 @@ _DIR_LISTING_PREFIXES = (
 
 # Set by hooks on a tool result or failure whose output was cut: the length,
 # in characters, and the SHA-256 of the whole output as text, after secret
-# redaction.
+# redaction. A test result also gets what its runner summaries counted.
 OUTPUT_CHARS_KEY = "output_chars"
 OUTPUT_SHA256_KEY = "output_sha256"
+OUTPUT_COUNTS_KEY = "output_counts"
 _DIGEST_EVENTS = (EventType.TOOL_RESULT, EventType.ERROR)
 _CODE_STATE_EVENTS = (EventType.TOOL_CALL, *_DIGEST_EVENTS)
 
