@@ -7,6 +7,98 @@ agent-trace publishes JSON Schema draft 2020-12 contracts for the two canonical 
 
 The schemas are language-neutral release assets. They also ship inside the Python wheel under `agent_trace/schemas/trace/v1/`.
 
+Use this page to read sessions from another tool, to write sessions that agent-trace commands can read, or to check a trace with [`validate`](#independent-validator). It lists the fields each record holds and links to the page that explains each one.
+
+## Where sessions are stored
+
+A trace store is a directory: `.agent-traces/` in the agent's working directory, or the directory that `AGENT_TRACE_DIR` or `--trace-dir` names (see [global options](commands.md#global-options)). Each session is a directory named by its session ID:
+
+```text
+.agent-traces/
+├── .gitignore
+├── .store.lock
+└── 11111111-2222-33/
+    ├── meta.json
+    └── events.ndjson
+```
+
+- A hook session ID is the first 16 characters of the agent's own session ID, which `meta.json` keeps whole as `conversation_id`. An Amp session ID is the whole thread ID, because its first 16 characters are only the time the thread was created.
+- With `AGENT_STRACE_WORKSPACE` set, sessions go under `workspaces/<workspace-id>/` in the store. See [Workspace isolation](security.md#workspace-isolation).
+- Names that start with a dot, such as `.store.lock`, `.active-session.*`, `.pending-calls.*` and `.working-tree.*`, are locks and hook state, not sessions. The hooks remove their state files when the session ends. Other files in the store, such as `push-ledger.json`, are listed in [Local config and credential files](security.md#local-config-and-credential-files).
+- A session ID that is empty, `.` or `..`, or holds `/`, `\` or a control character is refused, and on Windows so is one that path normalization would rewrite, such as one that ends in a dot or a space. See [Session IDs](commands.md#session-ids) and [tenancy](tenancy.md#tag-every-customer-session).
+
+## Session metadata
+
+`meta.json` is one JSON object. agent-trace leaves out a field that is an empty string, zero, `false`, `null` or an empty `tickets` list when it writes the file, so a missing count reads as 0.
+
+| Field | Contents |
+|---|---|
+| `session_id` | Required. The name of the session's directory |
+| `started_at`, `ended_at` | Required start, and the end, as Unix times in seconds. A session that has not ended has no `ended_at` |
+| `agent_name`, `command` | What recorded the session, such as `claude-code` and `claude-code (startup)` |
+| `tool_calls`, `llm_requests`, `errors`, `total_tokens`, `total_duration_ms` | Summaries of the events. `validate` checks them against the events ([rules](#rules)). Hooks record no `llm_request`, so `llm_requests` stays 0 for them |
+| `parent_session_id`, `parent_event_id`, `depth` | The link from a subagent's session to its parent. See [subagents](capture-matrix.md#github-copilot-cli) |
+| `team`, `workspace_id`, `tenant_id` | Grouping and isolation. See [tenancy](tenancy.md) |
+| `attribution` | Who and where: OS user, host name, process IDs and ancestry, the agent and its version, git remote, branch and commit, and the working directory |
+| `trace_id`, `parent_span_id`, `trace_flags` | Upstream W3C trace context. See [Temporal workflows](integrations.md#temporal-workflows) |
+| `redacted` | `true` when secret redaction changed the metadata |
+| `conversation_id` | The agent's own session ID in full, exported as `gen_ai.conversation.id` |
+| `tickets` | Ticket IDs, each with `id` and `source` (`env`, `branch` or `prompt`). See [`list`](commands.md#list) |
+| `inventory_digest` | The `digest` of the latest session start's `config_inventory`. See [Recorded setup](commands.md#recorded-setup) |
+
+## Event records
+
+Each line of `events.ndjson` is one event. agent-trace leaves out a field that is an empty string or `null`, and `redacted` when it is `false`.
+
+| Field | Contents |
+|---|---|
+| `event_type` | Required. One of the [event types](#event-types) |
+| `timestamp` | Required. Unix time in seconds |
+| `event_id` | Required. Unique in the session |
+| `session_id` | The session. Legacy events may omit it |
+| `parent_id` | The event this one answers: a `tool_result` or `error` names its `tool_call`, and an `llm_response` its `llm_request` |
+| `duration_ms` | How long the call took, such as the time from a `tool_call` to its `tool_result`. The hooks record a session's length in the `data` of `session_end` instead |
+| `data` | Required object. Its keys depend on the event type and on what recorded it |
+| `prev_hash` | SHA-256 of the previous line. See [Hash-chain states](#hash-chain-states) |
+| `redacted` | `true` when secret redaction changed this event |
+| `tenant_id` | The tenant, when one is set |
+
+### Event types
+
+| `event_type` | Written by | Main `data` keys |
+|---|---|---|
+| `session_start`, `session_end` | Hooks, importers, `record`, the SDK and framework integrations | Hooks: `mode`, `provider`, `source`, `model` and `redaction` on start, `reason` and `duration_ms` on end, and the fields below |
+| `user_prompt` | Hooks and importers | `prompt` |
+| `assistant_response` | The hooks' stop event, and importers | `text`, and the `model` for Claude Code |
+| `tool_call` | Hooks, the MCP proxy, `@trace_tool` and integrations | `tool_name`, `arguments`, `tool_use_id` |
+| `tool_result` | The same | `tool_name`, `result`, `tool_use_id` |
+| `error` | Failed tools, MCP errors and exceptions | `tool_name` and `error`, or `code` and `message` from the MCP proxy |
+| `shell_completion` | The OpenCode plugin | The end of a background shell. See [OpenCode](setup.md#opencode) |
+| `llm_request` | `@trace_llm_call`, integrations and MCP sampling | `model`, `message_count` |
+| `llm_response` | Codex `PostModelRequest`, OpenCode model steps and integrations | `model`, `status`, `token_usage`, `input_tokens`, `output_tokens`, `total_tokens`. See [Codex model requests](capture-matrix.md#openai-codex) |
+| `file_read` | The MCP proxy (`resources/read`) | `uri` |
+| `file_write` | Cursor's `afterFileEdit` hook, the MCP proxy and the Entire reader | `path` or `uri`, and `edits` for Cursor |
+| `decision` | `log_decision` and LangGraph nodes | `choice`, `reason`, `alternatives` |
+| `subagent_start`, `subagent_stop` | Codex, Copilot CLI and OpenCode hooks, in the parent's trace | `agent_id` or `child_session_id`, `agent_type`, and `child_link`. See [capture matrix](capture-matrix.md#github-copilot-cli) |
+
+### Fields the hooks add
+
+| Key | On | Contents | Reference |
+|---|---|---|---|
+| `hook_config` | `session_start`, except for Amp | The hook config files in use, each with `path`, `digest` and `agent_strace` | [`health`](commands.md#health) |
+| `config_inventory` | `session_start` of Claude Code, Codex and Copilot CLI | The instruction files, skills, plugins, hook settings and MCP servers, as digests | [Recorded setup](commands.md#recorded-setup) |
+| `working_tree` | `session_start` and `session_end` in a git repository | What differs from `HEAD`, with line counts, and at the end what changed since the start | [Recorded working tree](commands.md#recorded-working-tree) |
+| `code_state` | A test's `tool_call` and its `tool_result` or `error`, with `--code-state` | The git tree the test or check ran on | [Code state around checks](setup.md#code-state-around-checks) |
+| `output_chars`, `output_sha256` | A `tool_result` or `error` whose output was cut | The length and SHA-256 of the whole output | [`hook`](commands.md#hook) |
+| `read` | The `tool_result` of a file read or web fetch | The path or URL, line and byte counts, and `sha256` | [`hook`](commands.md#hook) |
+| `exit_code` | An Amp `tool_result` or `error` | The command's exit code | [Amp](amp.md#record-threads) |
+| `agent_id`, `agent_type` | Tool events of a Codex or Claude Code subagent | The subagent that made the call | [capture matrix](capture-matrix.md#openai-codex) |
+| `codex_patch_lines` | A Codex `session_end` | The original line numbers of changed assertions | [Codex assertion locations](security.md#codex-assertion-locations) |
+| `capture` | Every event of `hook --metadata-only` | `metadata-only` | [Metadata-only capture](platform-install.md#metadata-only-capture) |
+| `is_test`, `output_truncated` | `tool_call` and `tool_result` of `hook --metadata-only`, with `AGENT_STRACE_METADATA_FACTS` set | A recognized test command, and a cut reply | [`push`](commands.md#push) |
+
+v1 accepts any keys in `data`, so a reader must allow keys it does not know, and a missing key means the recorder did not supply it.
+
 ## Version and compatibility policy
 
 Schema v1 describes the existing on-disk session layout. It does not add a version field to stored records and does not rewrite a session.
@@ -26,8 +118,19 @@ The schema version is carried by the schema URI and validation report. It is not
 ## Independent validator
 
 ```bash
-agent-strace validate [TARGET] [--format text|json]
+agent-strace validate [TARGET] [--format text|json] [--allow-active] [--replay-baseline FILE]
 agent-strace validate --corpus [--format text|json]
+```
+
+For example, on a finished Claude Code session recorded by the hooks:
+
+```text
+Trace validation: valid
+Session: 11111111-2222-33
+Schema: 1.0.0
+Hash chain: unanchored
+Labels: complete, conformant, current, hash_chain_unanchored, schema_valid, usage_missing, valid
+Findings: 0
 ```
 
 `TARGET` can be a session ID, a session prefix, or a session directory. The default is the latest session in the selected trace store. The command exits `0` only for a conformant `valid` report. It exits `1` for `partial` or `invalid`.

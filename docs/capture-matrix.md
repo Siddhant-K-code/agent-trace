@@ -34,6 +34,9 @@ versioned, reproducible provider fixture for the adapter contract.
 | OpenCode | `agent-strace setup --cli opencode` | **partial**: start + end per run | captured | captured | provider-defined; errors captured | unverified |
 | Entire checkpoints | none: read by `agent-strace review --entire` and `import --entire` | written by agent-strace, not recorded | captured, from the compact transcript | captured | provider-defined | unverified |
 | Claude Code GitHub Action | none: read by `agent-strace import --claude-action FILE` | **partial**: written by agent-strace from the run's output | response only | captured | provider-defined | unverified |
+| Amp thread export | none: read by `agent-strace import FILE` | **partial**: written by agent-strace from the export | captured | captured | provider-defined | unverified |
+
+Gemini CLI, Cursor (now Grok Build) and the Amp plugin have no entry; see [Agents without an entry](#agents-without-an-entry).
 
 ## Background test runs
 
@@ -56,8 +59,8 @@ provider's hooks is tracked separately below.
 ## Claude Code
 
 - Config: `~/.claude/settings.json`
-- Setup only **prints** Claude hook JSON: manually copy or merge the generated `hooks` into `~/.claude/settings.json`; it does not write the file.
-- Rollback: remove only the agent-trace command hooks you manually merged into that file, retaining unrelated hooks.
+- Setup only **prints** Claude hook JSON: manually copy or merge the generated `hooks` into `~/.claude/settings.json`; it does not write the file. [`setup --global`](setup.md#global-setup) is the exception: it merges its hooks into the file and backs up an existing file once as `settings.json.agent-strace.bak`.
+- Rollback: remove only the agent-trace command hooks you manually merged into that file, retaining unrelated hooks. After `setup --global`, remove its hooks the same way or restore the backup.
 - Privacy: captured fields still pass through agent-trace redaction, but agent-trace cannot expose fields Claude Code never emits.
 - Coverage: session start and end, user prompts, the final response (`Stop`, recorded as an `assistant_response` with `last_assistant_message` as its text), tool calls and results paired by `tool_use_id`, and failed tools (`PostToolUseFailure`, recorded as `error` events). Setup registers 7 hooks: `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop` and `SessionEnd`.
 - Verified with Claude Code `2.1.353` on 2026-12-19 using the seven hooks printed by `agent-strace setup --cli claude`. Five `claude -p` sessions covered a plain prompt, a read followed by a shell command and an edit, two failed tools, a denied write and a `general-purpose` subagent running a shell command. The [sanitized recording](https://github.com/Siddhant-K-code/agent-trace/blob/main/tests/fixtures/capture_matrix/claude-2.1.353.json) uses synthetic values. Replay tests also cover `2.1.325`.
@@ -307,6 +310,23 @@ When the newest release fails, compare the kept repository's checkpoint with the
   - A thread can still be running, so the session ends at its last exported message.
   - A command that went on in the background, or timed out on a Mac satellite, has no exit code on its own call.
   - The export does not say which code a command ran on.
+
+## Agents without an entry
+
+Gemini CLI, Cursor (now Grok Build) and the [Amp plugin](amp.md#record-threads) record through `agent-strace hook`, but no entry describes what their hooks leave out. `health` assesses no provider limitations for their sessions and says so, so a session whose events all pair up reads `healthy`:
+
+```text
+Evidence health: healthy
+Provider:  gemini (from hook events)
+...
+Provider limitations (0):
+  not assessed
+
+Capture matrix: no entry applied
+Note: The capture matrix has no entry for provider 'gemini'; provider limitations were not assessed.
+```
+
+`healthy` here does not mean the agent sent every event. See [Gemini CLI hooks](setup.md#gemini-cli-hooks), [Cursor hooks](setup.md#cursor-hooks) and [Amp](amp.md#record-threads) for what each one records. An Amp thread read with `import` gets the [Amp thread export](#amp-thread-export) entry, also when the plugin later adds turns to it.
 
 ## Evidence from other tools
 

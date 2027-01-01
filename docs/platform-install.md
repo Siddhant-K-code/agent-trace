@@ -119,6 +119,10 @@ hook process. The setting does not turn on capture, upload or streaming.
 - tool names, tool call IDs, turn IDs, and durations;
 - subagent IDs, types, and names, and parent links;
 - token counts when the provider reports them;
+- the length of a tool output that was cut (`output_chars`), without its
+  digest;
+- ticket IDs that the [ticket patterns](commands.md#list) find in the branch
+  name, or that `AGENT_STRACE_TICKET` names, in `meta.json`;
 - the names and digests of the agent's hook config files at session start;
 - the kinds, scopes and digests of the agent's instruction files, skills,
   plugins and hook settings at session start, the reason for each digest that
@@ -132,7 +136,9 @@ Every other string value is replaced with `[OMITTED]` before it is written:
 prompts, responses, tool input and output, error text, file paths, diffs, the
 working directory, and transcript paths. Lists are written empty. Events with
 omitted values are marked `"redacted": true`, and every event carries
-`"capture": "metadata-only"`.
+`"capture": "metadata-only"`. The [working tree](commands.md#recorded-working-tree)
+and the [code state around checks](setup.md#code-state-around-checks) are not
+recorded in this mode.
 
 Secret redaction is always on in this mode. `AGENT_TRACE_NO_REDACT` and
 `AGENT_STRACE_NO_REDACT` in the user's environment are ignored, and
