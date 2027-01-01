@@ -554,7 +554,7 @@ command or independently establish its outcome from these labels.
 | `reply` | `recorded`, `truncated`, `omitted`, `absent` at the client before projection |
 | `prior_seq` | Integer zero or an earlier tool **call** line number in this session |
 | `invocation` | `same`, `different`, `unknown` for the parsed runner arguments; `same` only in the same known directory and environment |
-| `selection` | `same`, `different`, `unknown` for the literal test selection under the same variables, wrappers, program and earlier commands; `unknown` after a command such as `export` or `source` in the call, or in a call between them when the shell stays open |
+| `selection` | `same`, `different`, `unknown` for the literal test selection under the same variables, wrappers, program and earlier commands; `unknown` after a command such as `export` or `source` in the call, or in a call between them when the shell stays open, or when a test file visibly changed between them |
 
 The object has exactly these seven keys. An unknown outcome has source
 `none` or `conflict`. A pass or failure requires a recorded reply and

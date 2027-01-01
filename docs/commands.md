@@ -1830,6 +1830,14 @@ its tool names an absolute one. A call between the two runs that sets a
 variable, alias or function leaves both unknown, unless the tool records
 a directory for each call and so starts each in a fresh shell. A shell
 function in a call of its own, such as `conda activate`, goes undetected.
+If a test file was edited, moved or deleted between the two runs, `selection`
+reads `unknown`. A test file has a test name, such as `test_pay.py` or
+`conftest.py`, or sits under a test folder such as `tests/`, read from the
+session's starting folder. A shell command counts when it names the file it
+changes, as `sed -i`, `cp`, `mv`, `rm` and `>` do, unless it writes a `.log`
+file. A test setting in `pytest.ini`, `pyproject.toml`, `setup.cfg` or
+`tox.ini`, an edit made by a script, `perl -pi`, `patch` or a `git` command,
+and an edit recorded without its path go undetected.
 The runner arguments alone cannot prove which tests ran on which revision.
 
 Remove `--dry-run --show` only after reviewing what would be sent and
