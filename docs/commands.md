@@ -1693,7 +1693,10 @@ exits 0.
 **Send a check summary without events.** Choose a single recording by
 its full local ID. Previewing works offline without a saved key. A preview
 that an upload would refuse, as one without a saved key, also prints
-`An upload would stop:` and why, and exits 1, as the upload would.
+`An upload would stop:` and why, and still exits 0. `AGENT_STRACE_PUSH=0`,
+`push.enabled: false` in the current directory and, where the upload would
+read it, a recorded project's config that cannot be read or names another
+collector stop the preview with the upload's error and exit code.
 
 ```bash
 agent-strace push --evidence-only SESSION_ID --dry-run --show
@@ -1953,9 +1956,9 @@ stops discovery and `--all` before any request, with exit 2. When the config
 names another collector, or a collector that is not a usable URL, the error
 names the store or the project and the file, and for another collector also
 the collector the file names and the one this machine's key is for. A
-project turned off sends nothing, so
-its config is not read, and a store's config is read only for a session of
-a project that is not turned off.
+project turned off sends nothing, so its config is not read. Nor is the
+config of a store that holds only sessions of projects turned off, unless
+one of their directories is gone.
 
 **What is sent: the metadata tier.** Exactly this, and the two fields
 `push` adds below:
@@ -2352,15 +2355,13 @@ goes unseen.
 **`--dry-run`** prints the endpoint and where it came from, why a push would
 stop if it would, the tier, each session with the lines and bytes that would
 leave, the values left out or replaced by field, and the sessions left out.
-It exits as a push would: 1 when the push would stop, as without a saved key,
-or would leave out a session it cannot read or that the ledger holds back,
-with the plan printed all the same. `AGENT_STRACE_PUSH=0` and
-`push.enabled: false` in the current directory stop it before the plan, with
-the `Error:` line and exit code of a push. A push stops on a problem with its
-key or endpoint, such as no saved key or another endpoint named, before it
-checks anything else. So a dry run with such a problem that meets another
-stop before its plan reports the key or endpoint problem instead, as the
-push would.
+When a push would leave out a session it cannot read or that the ledger holds
+back, and exit 1 for it, the plan says so after those sessions, as in
+`A push would leave out 1 session and exit 1.` The dry run still exits 0 for
+these, and without a saved key, so the plan can be read before `login`.
+`AGENT_STRACE_PUSH=0` and `push.enabled: false` in the current directory turn
+uploads off: they stop the dry run before the plan, with the `Error:` line
+and exit 1 of a push.
 It makes no collector request, writes nothing and works without a collector
 key. It takes no lock on the ledger, so it cannot tell when another `push` is
 using the store. Only an explicit `--github-run` contacts GitHub. `--show` also
@@ -2388,8 +2389,8 @@ lines posts it.
 
 | Exit code | Meaning |
 |---|---|
-| `0` | Every session that can go is uploaded, up to date, streamed or settled by exact count, or the dry run found nothing that would stop the push or leave a session out. Also: `on`, `off` or a discovery review saved its choice or found nothing to change, or `--evidence-only` uploaded its case or, with `--dry-run`, found nothing that would stop the upload |
-| `1` | A session is not uploaded, or the run stopped: not logged in, another endpoint named, the key refused, the collector not reached or asking to wait too long, a requested GitHub run could not be read, another `push` running on the store, or a ledger of another version. Also `AGENT_STRACE_PUSH=0`, `push.enabled: false` in the current directory, no reviewed stores for `--all`, a `push.json` of another version, `push on` declined, outside a terminal or without a saved key, and, with `--evidence-only`, a session that cannot be read or summarized, automatic uploads on, a project not turned on, or a case the collector did not confirm. `--dry-run` exits 1 for each of these it can find without a collector request, as the push would: all but the key refused, the collector not reached or asking to wait, another `push` running on the store and a case not confirmed |
+| `0` | Every session that can go is uploaded, up to date, streamed or settled by exact count, or the dry run printed its plan, also when it says a push would stop or leave a session out. Also: `on`, `off` or a discovery review saved its choice or found nothing to change, or `--evidence-only` uploaded its case or printed its preview |
+| `1` | A session is not uploaded, or the run stopped: not logged in, another endpoint named, the key refused, the collector not reached or asking to wait too long, a requested GitHub run could not be read, another `push` running on the store, or a ledger of another version. Also `AGENT_STRACE_PUSH=0`, `push.enabled: false` in the current directory, no reviewed stores for `--all`, a `push.json` of another version, `push on` declined, outside a terminal or without a saved key, and, with `--evidence-only`, a session that cannot be read or summarized, automatic uploads on, a project not turned on, or a case the collector did not confirm. With `--dry-run`, a problem with the saved key or endpoint, such as not logged in or another endpoint named, a session left out, and, with `--evidence-only`, automatic uploads on or a project not turned on, are lines in the plan instead, with exit 0 |
 | `2` | `--endpoint`, `AGENT_STRACE_PUSH_ENDPOINT` or `push.endpoint` is not a usable URL; or, with neither of the first two set, the config file in the current directory cannot be read or has a `push` that is not a block or an object; or an invalid combination of push options, or a `--github-run` value that is not a run URL; or, with `--discover` or `--all`, a reviewed store's or project's config that cannot be read or names another collector, unless the project is turned off |
 | `130` | Stopped with Ctrl-C; the sessions confirmed before it are in the ledger. With `--evidence-only`, it says whether a report may have been sent: check the collector before running it again, since a new run makes a new case code |
 

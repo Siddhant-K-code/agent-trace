@@ -4,6 +4,7 @@ import argparse
 import io
 import json
 import os
+import shutil
 import sys
 import unittest
 from unittest import mock
@@ -248,6 +249,41 @@ class DiscoverySafety(PushCase):
         self.assertIn("Not sent: 1 session in projects turned off (run agent-strace push on in a project "
                       "to turn it on).", out)
         self.assertIn("Would send 1 session", out)
+
+    def test_all_with_nothing_to_send_and_a_key_problem(self):
+        store = self.record(self.a, "first")
+        self.discover()
+        shutil.rmtree(store / "first")
+        data = login.read_push_file(self.push_json)
+        data["key"] = "dev"
+        self.push_json.write_text(json.dumps(data), encoding="utf-8")
+        code, out, err = self.run_push("--all")
+        self.assertEqual(code, 1)
+        self.assertIn("is shorter than 16 characters", err)
+        # The dry run says why a push would stop, and exits 0.
+        code, out, err = self.run_push("--all", "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertIn("No sessions in reviewed projects to push.\nA push would stop: the key in ", out)
+
+    def test_a_store_turned_off_in_its_config_is_skipped_with_a_project_gone(self):
+        first = self.record(self.a, "first")
+        nested = self.b / "nested"
+        nested.mkdir(parents=True)
+        self.record(self.b, "second", project=nested)
+        self.discover()
+        (self.b / ".agent-strace.json").write_text('{"push":{"enabled":false}}', encoding="utf-8")
+        nested.rmdir()
+        # The store's own config turns it off, so the missing project does not stop the rest,
+        # with the project on or turned off.
+        for upload in (True, False):
+            with self.subTest(upload=upload):
+                data = login.read_push_file(self.push_json)
+                data["projects"][str(nested)] = {"upload": upload}
+                self.push_json.write_text(json.dumps(data), encoding="utf-8")
+                self.assertEqual(self.reviewed(), {first: {"first": str(self.a)}})
+        (self.b / ".agent-strace.json").unlink()
+        with self.assertRaisesRegex(push.PushError, "missing or unsafe project directory"):
+            self.reviewed()
 
     def test_check_both_store_and_project_config_even_with_explicit_endpoint(self):
         a = self.record(self.a, "first")

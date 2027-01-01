@@ -2631,8 +2631,8 @@ class TestDryRun(PushCase):
         self.content_like()
         with no_network():
             code, out, _err = self.run_push("--dry-run")
-            # The plan is printed, and the dry run exits 1 as the push does.
-            self.assertEqual(code, 1)
+            # The plan is printed before login, with exit 0; the push exits 1.
+            self.assertEqual(code, 0)
             self.assertIn("Endpoint: none\n", out)
             self.assertIn("A push would stop: not logged in", out)
             self.assertIn("Not sent: 1 session in projects login has not listed", out)
@@ -2654,10 +2654,13 @@ class TestDryRun(PushCase):
         self.save_login("http://127.0.0.1:9")
         with mock.patch.dict(os.environ, {"AGENT_STRACE_PUSH": "0"}):
             self.assert_stops_as_a_push("uploads disabled by AGENT_STRACE_PUSH")
-            # A push without a login stops on that first, and so does its dry run.
+            # Without a login, the push stops on that first; the dry run names the switch.
             self.push_json.unlink()
-            self.assert_stops_as_a_push(
-                "not logged in: this machine has no saved key. Run agent-strace login --endpoint URL first")
+            with no_network():
+                self.assertEqual(self.run_push(), (1, "", "Error: not logged in: this machine has no saved "
+                                                          "key. Run agent-strace login --endpoint URL first.\n"))
+                self.assertEqual(self.run_push("--dry-run"),
+                                 (1, "", "Error: uploads disabled by AGENT_STRACE_PUSH.\n"))
 
     def test_stops_as_a_push_with_push_enabled_false(self):
         self.content_like()
@@ -2671,16 +2674,25 @@ class TestDryRun(PushCase):
                 self.assert_stops_as_a_push("uploads are disabled by project configuration")
                 config.unlink()
 
-    def test_exits_1_as_a_push_for_a_session_it_would_not_send(self):
+    def test_says_a_push_would_exit_1_for_a_session_it_would_not_send(self):
         self.content_like()
         self.make_session("sess-0002", 2)
         self.save_login("http://127.0.0.1:9")
         self.events_path("sess-0002").write_text("{not json\n", encoding="utf-8")
         with no_network():
             code, out, err = self.run_push("--dry-run")
-        self.assertEqual(code, 1, err)
+        self.assertEqual(code, 0, err)
         self.assertIn("Would send 1 session", out)
         self.assertIn("  sess-0002  not sent: ", out)
+        self.assertIn("\nA push would leave out 1 session and exit 1.\n", out)
+        # With a key it does not send, the push stops first, so it would leave nothing out.
+        self.save_login("http://127.0.0.1:9", key="dev")
+        with no_network():
+            code, out, err = self.run_push("--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertIn("A push would stop: the key in ", out)
+        self.assertIn("  sess-0002  not sent: ", out)
+        self.assertNotIn("A push would leave out", out)
 
     def test_a_missing_store_gets_the_line_a_push_prints(self):
         self.save_login("http://127.0.0.1:9")
@@ -3112,8 +3124,7 @@ class TestKeyNeverShown(PushCase):
             self.assertIn("is shorter than 16 characters, which push does not send; get a longer key "
                           "from the collector, then run agent-strace login again", err)
             code, out, err = self.run_push("--dry-run")
-        # The plan is printed, and the dry run exits as the push did.
-        self.assertEqual(code, 1, err)
+        self.assertEqual(code, 0, err)
         self.assertIn("A push would stop: the key in ", out)
         self.assertIn("sess-dev-1", out)
         self.assertNotIn("[redacted]", out + err)

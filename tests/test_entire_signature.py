@@ -38,6 +38,7 @@ from agent_trace.entire_checkpoint import import_sessions
 from agent_trace.entire_signature import CheckpointSignature, check_signatures
 from agent_trace.health import cmd_health
 from agent_trace.models import EventType, SessionMeta, TraceEvent
+from agent_trace.pr_comment import cmd_pr_comment
 from agent_trace.reviewability import Threshold, build_report, cmd_review, render_markdown
 from agent_trace.store import TraceStore
 
@@ -328,6 +329,14 @@ class TestSshSignedCheckpoints(_Repo):
         ))
         self.assertEqual(err.getvalue(), "pr-comment: checkpoint signatures that git cannot check here "
                                          "are not checked with GitHub in a dry run\n")
+        # pr-comment --dry-run passes it on: GitHub is not asked, and the comment says why.
+        with patch.dict(os.environ, actions), \
+                patch("agent_trace.entire_signature._request_json", side_effect=AssertionError("asked GitHub")):
+            code, out, err = self.run_cmd(cmd_pr_comment, "pr-comment", "--dry-run", "--review", "--entire",
+                                          "--commits", f"{self.base}..HEAD")
+        self.assertEqual(code, 0, err)
+        self.assertIn("is not installed here (GitHub is not asked in a dry run)", out)
+        self.assertIn("are not checked with GitHub in a dry run\n", err)
 
 
 @unittest.skipIf(shutil.which("gpg") is None, "gpg is not installed")

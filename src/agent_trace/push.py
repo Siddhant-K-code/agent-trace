@@ -272,8 +272,6 @@ class Settings:
     secrets: frozenset = field(default=frozenset(), repr=False)
     # Why the run cannot send, or "" when it can.
     problem: str = ""
-    # Set once a dry run has printed the problem: a stop after that is its own.
-    problem_shown: bool = False
     projects: dict = field(default_factory=dict)
     project_stores: dict | None = None
     auto_push: dict | None = None
@@ -2043,8 +2041,8 @@ def run_dry(settings: Settings, store: TraceStore, selection: _Selection, ledger
     """Print what a run would upload. Nothing is uploaded or written.
 
     Only with *show* are the lines kept until the end, since they are printed.
-    Returns 1 when a run would leave a session out and exit 1 for it, as
-    push_store does, else 0. The caller turns ``settings.problem`` into 1.
+    It returns 0 even where a push would stop or leave a session out, so the
+    plan can be read before login: a line says what the push would do.
     """
     if github_run is not None:
         out.write("Dry run: queried GitHub. Nothing was uploaded to the collector.\n")
@@ -2056,7 +2054,6 @@ def run_dry(settings: Settings, store: TraceStore, selection: _Selection, ledger
         out.write("Endpoint: none\n")
     if settings.problem:
         out.write(f"A push would stop: {settings.problem}.\n")
-        settings.problem_shown = True
     if not store.base_dir.is_dir():
         out.write(_no_store_line(store))
         return 0
@@ -2099,6 +2096,10 @@ def run_dry(settings: Settings, store: TraceStore, selection: _Selection, ledger
             out.write(f"  {inert(name):<{width}}  {count}\n")
     out.write("Every line leaves out prev_hash; the collector chains the lines it stores.\n")
     _summary_tail(selection, out)
+    not_sent = _not_sent(selection)
+    if not_sent and not settings.problem:
+        # With a problem, the push stops before it leaves anything out.
+        out.write(f"A push would leave out {_plural(not_sent, 'session')} and exit 1.\n")
     if show:
         for session_id, body, pending, _text in rows:
             out.write(f"\n--- {inert(session_id)}: POST /sessions\n")
@@ -2107,7 +2108,7 @@ def run_dry(settings: Settings, store: TraceStore, selection: _Selection, ledger
                 out.write(f"--- {inert(session_id)}: POST /events, {_plural(len(pending), 'line')}\n")
                 for line in pending:
                     out.write(line.text + "\n")
-    return 1 if _not_sent(selection) else 0
+    return 0
 
 
 def _not_sent(selection: _Selection) -> int:
@@ -2459,7 +2460,7 @@ def _send_evidence(store, sid, settings, out, err, *, dry_run, show, explain, cl
         root = session_project(meta, project_fallback(store))
     except (OSError, ValueError, TypeError, RecursionError):
         raise PushError("cannot read the requested local session") from None
-    # What stops a real upload, in its order. A dry run prints it and exits as the upload would.
+    # What stops a real upload, in its order. A dry run prints it and goes on to the preview.
     stop = ""
     if settings.problem:
         # Only a dry run gets here with one: run_push stops an upload on it.
@@ -2484,7 +2485,6 @@ def _send_evidence(store, sid, settings, out, err, *, dry_run, show, explain, cl
         raise PushError(stop)
     if stop:
         out.write(f"An upload would stop: {stop}.\n")
-        settings.problem_shown = True
     review = {} if dry_run and explain else None
     body = evidence_body(store, meta, review=review)
     raw = json.dumps(body, allow_nan=False)
@@ -2496,7 +2496,7 @@ def _send_evidence(store, sid, settings, out, err, *, dry_run, show, explain, cl
             from .evidence_only import review_notes
 
             err.write(review_notes(body["evidence"], review))
-        return 1 if stop else 0
+        return 0
     client = Client(settings.endpoint, settings.key, opener, clock)
     uploader = Uploader(client, clock or Clock(), err)
     case = body["session_id"]
@@ -2515,27 +2515,13 @@ def _send_evidence(store, sid, settings, out, err, *, dry_run, show, explain, cl
 _EXPLAINED_SETTINGS_STOP = "sign in to a compatible collector before uploading"
 
 
-@contextlib.contextmanager
-def _as_a_push(settings: Settings, *, dry_run: bool, explain: bool):
-    """Make a dry run with a settings problem stop as a push would.
-
-    A push stops on the problem before it reads anything else. A dry run goes
-    on to show its plan; where something else stops it before the plan shows
-    the problem, it reports the problem with exit 1, as the push. A stop once
-    the plan has shown it, such as a recording that cannot be summarized, is
-    reported as itself: that is what the preview is for.
-    """
-    try:
-        yield
-    except PushError:
-        if not (dry_run and settings.problem) or settings.problem_shown:
-            raise
-        raise PushError(_EXPLAINED_SETTINGS_STOP if explain else settings.problem) from None
-
-
 def _run_stores(args, settings: Settings, out, err, done: list[str], *, dry_run, show, explain,
                 verification, revision, run_url, evidence_id, clock, opener) -> int:
-    """Check what stops every upload, then push or preview each store. A dry run exits as a push would."""
+    """Check what turns every upload off, then push or preview each store.
+
+    AGENT_STRACE_PUSH=0 and push.enabled: false in the current directory stop
+    a dry run as they stop a push. Any other stop a dry run shows in its plan.
+    """
     if os.environ.get("AGENT_STRACE_PUSH") == "0":
         raise PushError("uploads disabled by AGENT_STRACE_PUSH")
     if getattr(args, "all_stores", False):
@@ -2546,7 +2532,6 @@ def _run_stores(args, settings: Settings, out, err, done: list[str], *, dry_run,
             if settings.problem:
                 # Only a dry run gets here with one.
                 out.write(f"A push would stop: {settings.problem}.\n")
-                return 1
             return 0
     else:
         trace_dir = str(getattr(args, "trace_dir", None) or default_trace_dir())
@@ -2583,8 +2568,7 @@ def _run_stores(args, settings: Settings, out, err, done: list[str], *, dry_run,
                           clock=clock, opener=opener, allowed=allowed)
         if code:
             return code
-    # The plan is printed; a push would have stopped on the problem.
-    return 1 if settings.problem else 0
+    return 0
 
 
 def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=None) -> int:
@@ -2632,18 +2616,15 @@ def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=Non
             raise
         out.secrets = err.secrets = settings.secrets
         # A real push stops on a settings problem here. A dry run shows it in
-        # its plan and exits 1. Every other stop below stops a dry run the same
-        # way as a push, and _as_a_push makes one that stops it before the plan
-        # report the settings problem, which a push would have stopped on.
+        # its plan and exits 0, so it can be read before login.
         if settings.problem and not dry_run:
             raise PushError(settings.problem)
         if getattr(args, "discover", None):
             from .push_discovery import discover
             return discover(args, settings, out, err)
-        with _as_a_push(settings, dry_run=dry_run, explain=explain):
-            return _run_stores(args, settings, out, err, done, dry_run=dry_run, show=show, explain=explain,
-                               verification=verification, revision=revision, run_url=run_url,
-                               evidence_id=evidence_id, clock=clock, opener=opener)
+        return _run_stores(args, settings, out, err, done, dry_run=dry_run, show=show, explain=explain,
+                           verification=verification, revision=revision, run_url=run_url,
+                           evidence_id=evidence_id, clock=clock, opener=opener)
     except KeyboardInterrupt:
         out.write("\n")
         if getattr(args, "evidence_only", None) is not None:

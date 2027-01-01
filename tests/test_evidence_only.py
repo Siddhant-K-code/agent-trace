@@ -220,8 +220,7 @@ class TestEvidenceOnlyPush(PushCase):
         with mock.patch.object(cli, "_product_telemetry") as telemetry, \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             with no_network():
-                # Without a login, the preview exits 1 as the upload does.
-                for flags, succeeds in [(["--dry-run", "--show"], False), ([], False)]:
+                for flags, succeeds in [(["--dry-run", "--show"], True), ([], False)]:
                     with mock.patch.object(sys, "argv", argv + flags), self.assertRaises(SystemExit) as stop:
                         cli.main()
                     self.assertEqual(stop.exception.code == 0, succeeds)
@@ -392,9 +391,9 @@ class TestEvidenceOnlyPush(PushCase):
     def test_local_preview_needs_no_key_and_never_ignores_partial_line(self):
         self.record()
         with no_network():
-            # The preview is printed without a key, and exits 1 as the upload does.
+            # The preview is printed without a key, and says the upload would stop.
             code, out, err = self.run_push(*FLAG, "--dry-run")
-            self.assertEqual(code, 1, err)
+            self.assertEqual(code, 0, err)
             self.assertIn("An upload would stop: not logged in: this machine has no saved key.", out)
             self.assertIn("Dry run: one evidence summary, zero events.", out)
             self.assertEqual(self.run_push(*FLAG)[0], 1)
@@ -421,7 +420,7 @@ class TestEvidenceOnlyPush(PushCase):
             self.push_json.write_text(json.dumps(login))
             self.assertIn("automatic", self.run_push(*FLAG)[2])
 
-    def test_a_preview_stops_as_the_upload_does(self):
+    def test_a_preview_says_what_stops_the_upload(self):
         self.record()
         not_enabled = "the recorded project is not enabled for this collector"
         auto = "automatic metadata uploads are enabled separately, stop them with agent-strace push off --all"
@@ -432,8 +431,9 @@ class TestEvidenceOnlyPush(PushCase):
                     code, _, err = self.run_push(*FLAG)
                     self.assertEqual((code, err), (1, f"Error: {not_enabled}.\n"))
                     code, out, _ = self.run_push(*FLAG, "--dry-run")
-                    self.assertEqual(code, 1)
+                    self.assertEqual(code, 0)
                     self.assertIn(f"An upload would stop: {not_enabled}.\n", out)
+                    self.assertIn("Dry run: one evidence summary, zero events.", out)
             self.save_login("http://127.0.0.1:9")
             with mock.patch.dict(os.environ, AGENT_STRACE_PUSH="0"):
                 self.assertEqual(self.run_push(*FLAG, "--dry-run"), self.run_push(*FLAG))
@@ -443,7 +443,7 @@ class TestEvidenceOnlyPush(PushCase):
             self.push_json.write_text(json.dumps(login))
             self.assertEqual(self.run_push(*FLAG)[2], f"Error: {auto}.\n")
             code, out, _ = self.run_push(*FLAG, "--dry-run")
-            self.assertEqual(code, 1)
+            self.assertEqual(code, 0)
             self.assertIn(f"An upload would stop: {auto}.\n", out)
             # The recorded project names another collector: a plain preview
             # says which, and --explain prints fixed text.
