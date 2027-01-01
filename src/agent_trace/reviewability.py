@@ -3797,7 +3797,7 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
             shown = ", ".join(_code_cell(path) for path in paths[:_PATH_PREVIEW])
             more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
             detail += f" {_OWN_SCRIPTS}: {shown}{more}"
-        destructive, more = _destructive_lines(finding, lambda text: f"`{_code_cell(text)}`")
+        destructive, more = _destructive_lines(finding, _code_cell)
         if destructive:
             detail += f" {_DESTRUCTIVE}: {', '.join(destructive)}{f' +{more} more' if more else ''}"
         paths = _unrecorded_paths(finding)
