@@ -138,6 +138,22 @@ plugin. If `$CODEX_HOME/hooks.json` also has agent-trace hooks, the check warns
 that every event is recorded twice. The warning alone does not fail the check.
 See [Duplicate hook avoidance](#duplicate-hook-avoidance).
 
+If Codex does not list the hooks, or a session is missing events, see
+[Troubleshooting](setup.md#troubleshooting) and
+[Reading the trust check](setup.md#reading-the-trust-check).
+
+## Review the pull request
+
+The hooks record the session's git branch. From the pull request's branch,
+`review` links the session by that branch, or by the files it wrote:
+
+```bash
+agent-strace review --commits origin/main..HEAD
+```
+
+See [review](review.md) for the findings and the GitHub Action. A Codex run in
+GitHub Actions has no plugin; see [Codex GitHub Action](ci-agents.md#codex-github-action).
+
 ## Update
 
 Update the CLI and the marketplace together:
@@ -216,7 +232,9 @@ entries from them yourself. Their commands start with
 
 To switch to manual hooks, remove the plugin first, then follow the
 [user-level setup instructions](setup.md#openai-codex-hooks). Manual setup
-also lets you use `--redact` or `--no-redact`.
+also lets you use `--redact`, `--no-redact` or
+[`--code-state`](setup.md#code-state-around-checks). While the plugin is
+enabled, setup says that it did not apply them.
 
 ## Privacy boundary
 
@@ -248,6 +266,9 @@ See [Security and privacy](security.md) and
 
 - The plugin does not bundle Python or the `agent-strace` executable.
 - Each plugin update requires you to [trust the hooks](#trust-the-hooks) again.
+- The plugin hooks do not pass `--code-state`, so `review` cannot tell which
+  code a test ran on. For that, remove the plugin and use manual hooks with
+  [`--code-state`](setup.md#code-state-around-checks).
 - Capture is limited to hook-visible data. See the
   [capture matrix](capture-matrix.md#openai-codex).
 - OpenAI's plugin directory does not accept plugins with lifecycle hooks.

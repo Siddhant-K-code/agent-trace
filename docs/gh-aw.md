@@ -88,6 +88,20 @@ them. A file rebuilt from a raw log, such as Copilot's
 results then stay unpaired (see [Tool calls](#tool-calls)), and their times are
 inferred (see [Times](#times)).
 
+### Review the pull request a run opened
+
+An imported run records no git branch, so name its session when you review
+the pull request it opened. From a checkout of the pull request's branch:
+
+```bash
+agent-strace review <session-id> --commits origin/main..HEAD
+```
+
+The text report then says `(named on the command line)` after the session.
+Without the ID, `review` can only link the session by the files it wrote or by
+time, and a time link is reported as `Evidence:  weak`. See
+[How sessions are linked](review.md#how-sessions-are-linked).
+
 ## Grade firewall evidence locally
 
 To check the two firewall grades without saving the run, give the original

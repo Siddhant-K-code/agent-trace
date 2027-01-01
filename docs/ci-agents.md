@@ -198,6 +198,19 @@ only the repository's `.github/hooks/` apply there.
 gh-aw writes each run as `aw_session.jsonl` in the run's `usage` artifact, and
 `import` reads it. See [Import GitHub Agentic Workflows runs](gh-aw.md).
 
+## Approvals and signed records
+
+An agent in CI can approve a pull request with the job's token, and GitHub
+then shows the approval under the token's account. With
+`review-approvals: "true"`, the Action marks an approval that a tool call of a
+linked session submitted with `submitted_by_session: true`, and never counts it
+as independent. The run must be in the trace store, as above. See
+[Approvals a session submitted](review.md#approvals-a-session-submitted).
+
+`review-attest: "true"` signs the change record with `actions/attest`, so an
+auditor can check later that it is the file a workflow run in this repository
+wrote, unchanged. Pull requests from forks are skipped. See [Sign the change record](review.md#sign-the-change-record).
+
 ## Not covered yet
 
 Installing agent-strace hooks inside the Claude Code Action, through its

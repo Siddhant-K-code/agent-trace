@@ -25,6 +25,23 @@ With [`--feedback`](#feedback), the server also lists `send_feedback`. Every too
 
 Tool output can include file paths, commands, and arguments recorded in your traces (secret redaction applies at capture time). The `skills` tool never returns prompt text, `SKILL.md` bodies, or commands taken from them; it returns skill names and paths relative to a skill directory. The `review` tool never returns prompt text, command strings, or tool output.
 
+### Arguments
+
+| Tool | Arguments |
+|---|---|
+| `list_sessions` | `limit` (default 20), `agent`: a case-insensitive substring of the agent name |
+| `get_session` | `session_id` (required), `event_types`: a list such as `["tool_call", "error"]`. Empty returns every event |
+| `search_events` | `session_id` (omit for every session), `tool_name`, `file_path`, `exit_code`, `has_error`, `limit` (default 50) |
+| `get_session_summary` | `session_id` (required) |
+| `diff_sessions` | `session_a` (before) and `session_b` (after), both required |
+| `health` | `session_id` (omit for the latest session) |
+| `skills` | `session_id` (omit to aggregate), `since` (default `30d`), `workspace`, `skills_dirs`, `min_sessions` (default 5, at least 1) |
+| `review` | See [review](#review) |
+
+A session ID can be a unique prefix. The `search_events` filters combine, and each one keeps a single event type: `tool_name` matches `tool_call` events by case-insensitive substring, `file_path` matches the path of `file_read` and `file_write` events, `exit_code` matches `tool_result` events, and `has_error` keeps `error` events. So `tool_name` with `exit_code` finds nothing. The Claude Code and Copilot CLI hooks record no `file_read` or `file_write` events, because the paths are in tool arguments (see the [capture matrix](capture-matrix.md)); find those with `tool_name` or `get_session`. Each event `search_events` returns also has `_session_id`.
+
+`estimated_cost_usd` in `list_sessions` and `cost_delta_usd` in `diff_sessions` use a flat $0.003 per 1,000 tokens, not the model prices that [`cost`](commands.md#cost) uses. `diff_sessions` returns at most 10 error messages for each session.
+
 ### review
 
 Runs the same check as [`agent-strace review`](review.md) and returns its report. A failing threshold is a normal result (`"result": "fail"`), not an error. Bad input returns `{"error": ...}` with `isError: true`, where the CLI exits `2`.
@@ -43,7 +60,7 @@ Runs the same check as [`agent-strace review`](review.md) and returns its report
 | `config` | `--config` | Config file with a `review` block. Default: `.agent-strace.yaml` in the server's working directory, if present |
 | `format` | `--format` | `json` (default) or `markdown` |
 
-`commits`, `otel_logs` and `agent_trace_records` are reported as external evidence and never change a finding. `commits` also reads [git-ai notes](git-ai-and-agent-trace.md). The tool is read-only: it does not post a PR comment, write files, or take the artifact flags (`--evidence-packet`, `--cognitive-debt`, `--artifact-url`).
+`otel_logs` and `agent_trace_records` are reported as external evidence and never change a finding. The trailers that `commits` reads are reported the same way, and it also reads [git-ai notes](git-ai-and-agent-trace.md). `commits` does change the review in three ways, as on the CLI: its changed files link sessions by the files they wrote and feed Scope, its end is the commit that the [recorded code state](review.md#check-which-code-the-tests-ran-on) is compared with, which can make Validation `partial`, and the disclosure check reads its commit messages. The tool is read-only: it does not post a PR comment, write files, or take the artifact flags (`--evidence-packet`, `--cognitive-debt`, `--artifact-url`).
 
 ## Stated intent
 

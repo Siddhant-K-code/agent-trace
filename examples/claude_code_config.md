@@ -39,17 +39,20 @@ pip install agent-strace
 ### 2. Generate the hooks config
 
 ```bash
-# For this project only
+# Print the hooks JSON to add to a settings file
 agent-strace setup
 
-# For all projects (global)
+# Or write user-level hooks that record in every git repository
 agent-strace setup --global
-
-# With secret redaction
-agent-strace setup --redact
 ```
 
-This prints the JSON you need to add to your settings file.
+`agent-strace setup` prints the JSON you need to add to your settings file. It
+does not edit any file. `agent-strace setup --global` merges hooks into
+`~/.claude/settings.json` itself, and those hooks record only inside git
+repositories. See [Global setup](https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/setup.md#global-setup).
+
+The [Claude Code plugin](https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/claude-code-plugin.md)
+installs the same hooks without editing settings. Use one of these, not both.
 
 ### 3. Add to Claude Code settings
 
@@ -154,23 +157,18 @@ Failed tool calls are logged as `error` events with the failure message.
 
 ## Secret redaction
 
-To redact API keys, tokens, and credentials from traces:
-
-```bash
-# Option 1: set the environment variable
-export AGENT_TRACE_REDACT=1
-
-# Option 2: generate config with redaction baked in
-agent-strace setup --redact
-```
-
-With redaction enabled, the hook commands are prefixed with `AGENT_TRACE_REDACT=1`.
+Secret redaction is on by default: API keys, tokens and credentials are
+redacted before events are stored. `agent-strace setup --redact` prefixes each
+hook command with `AGENT_TRACE_REDACT=1`. `agent-strace setup --no-redact`
+prefixes `AGENT_TRACE_NO_REDACT=1`, which turns redaction off; use it for
+trusted local traces only. See [Security](https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/security.md).
 
 ## Trace storage
 
-Traces are stored in `.agent-traces/` in the current directory. Each session gets
-a directory with `meta.json` and `events.ndjson`. Add `.agent-traces/` to your
-`.gitignore`.
+Traces are stored in `.agent-traces/` in the directory Claude Code works in,
+or in `AGENT_TRACE_DIR` when it is set. Each session gets a directory with
+`meta.json` and `events.ndjson`. The store writes its own `.gitignore`, so git
+ignores the traces.
 
 ## Comparison with MCP proxy mode
 
