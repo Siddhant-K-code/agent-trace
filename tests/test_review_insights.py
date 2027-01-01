@@ -5,6 +5,7 @@ from __future__ import annotations
 import unittest
 
 from agent_trace.models import EventType, SessionMeta, TraceEvent
+from agent_trace.pr_comment import _outside_code_spans
 from agent_trace.review_insights import insight_lines
 from agent_trace.reviewability import (
     Finding,
@@ -210,10 +211,26 @@ class TestInsights(unittest.TestCase):
     def test_tool_names_cannot_break_the_markdown(self):
         events = _events()
         events[2].data["tool_name"] = "x|`@team <b>"
-        markdown = render_markdown(_report(events))
-        self.assertNotIn("@team", markdown)
-        self.assertNotIn("<b>", markdown)
-        self.assertIn("`x\\|&#96;&#64;team &lt;b&gt;`", markdown)
+        lines = render_markdown(_report(events)).splitlines()
+        # A code span shows the name as recorded, with no HTML or mention.
+        # In a table cell its pipe is escaped, so the row keeps its cells.
+        self.assertIn("| ``x\\|`@team <b>`` | 1 | 08:00:02 | 1 | **Still failing** |", lines)
+        self.assertIn("| 1 | 08:00 | 10 s | 2 | ``x\\|`@team <b>`` 1, `Edit` 1 | 1 |", lines)
+        self.assertIn("| ``x\\|`@team <b>`` | 1 | 7.0 s |", lines)
+        self.assertIn("Tools used: ``x|`@team <b>`` 1, `Edit` 1, `Bash` 1.", lines)
+        for line in lines:
+            # The name is only ever inside a code span.
+            plain: list[str] = []
+            _outside_code_spans(line, lambda part: plain.append(part) or part)
+            self.assertNotIn("@team", "".join(plain), line)
+            self.assertNotIn("<b>", "".join(plain), line)
+
+    def test_a_session_id_reads_as_recorded(self):
+        report = _report(_events(), sessions=("run|a`b", "s2"))
+        lines = render_markdown(report).splitlines()
+        self.assertTrue(any(line.startswith("- ``run|a`b``: ") for line in lines))
+        self.assertIn("**Session ``run|a`b``**", lines)
+        self.assertTrue(any(line.startswith("| `Bash` | ``run\\|a`b`` | ") for line in lines))
 
     def test_a_session_that_is_not_a_readable_trace_is_left_out(self):
         events = _events()

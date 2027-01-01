@@ -362,6 +362,18 @@ class TestReportFromNote(unittest.TestCase):
         self.assertNotIn("](javascript", markdown)
         self.assertNotIn("a | b", markdown)
 
+    def test_the_note_branch_reads_as_recorded(self):
+        # A code span shows its text as it is: no entity, HTML or mention.
+        note = _valid(branch="feat/@me<2>&`x")
+        report = report_from_note(
+            NoteEvidence("used", note=parse_note(encode_note(note)), match="head",
+                         commit=HEAD, head=HEAD),
+            Threshold(),
+        )
+        _, markdown = self.render(report)
+        self.assertIn(" on branch ``feat/@me<2>&`x`` for ", markdown)
+        self.assertIn(f"Review note from `{NOTES_REF}`, attached to the head commit.", markdown)
+
     def test_a_note_path_cannot_split_its_table_cell(self):
         note = _valid()
         _finding(note, "scope").update(

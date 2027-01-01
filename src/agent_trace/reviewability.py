@@ -129,12 +129,13 @@ from .own_scripts import own_script_runs
 from .read_context import format_read_summary
 from .pr_comment import (
     PRCommentError,
+    _code_span,
     _display_path,
     _file_activity,
     _is_apply_patch,
+    _outside_code_spans,
     _patch_targets,
     _path_from_event,
-    _safe_code_text,
     _table_text,
     _unapplied_patches,
     current_branch,
@@ -3332,8 +3333,8 @@ def _not_written(finding: Finding) -> tuple[list[str], int, int]:
 
 
 def _code_cell(value: str) -> str:
-    # A `|` ends a table cell even inside a code span; GFM unescapes `\|` there.
-    return _safe_code_text(value).replace("|", "\\|")
+    """A code span for the findings table, where a `|` would end the cell."""
+    return _code_span(value, table=True)
 
 
 # Sources whose signals always name one agent. Agent co-author and agent author
@@ -3433,8 +3434,8 @@ def _session_lines(sessions: Sequence[LinkedSession]) -> list[str]:
     for linked in sessions[:_SESSION_PREVIEW]:
         label = LINK_LABELS.get(linked.link)
         lines.append(
-            f"- `{_safe_code_text(linked.session_id)}` ({session_source(linked.link)}), "
-            f"linked by `{_safe_code_text(linked.link)}`" + (f": {label}" if label else "")
+            f"- {_code_span(linked.session_id)} ({session_source(linked.link)}), "
+            f"linked by {_code_span(linked.link)}" + (f": {label}" if label else "")
         )
     if len(sessions) > _SESSION_PREVIEW:
         lines.append(f"- +{len(sessions) - _SESSION_PREVIEW} more")
@@ -3451,7 +3452,7 @@ def _write_goal(report: ReviewReport, session_id: str, w: Callable[[str], object
 
 def _signature_lines(signatures: Sequence[CheckpointSignature]) -> list[str]:
     """Return the Markdown section on the Entire checkpoints' signatures."""
-    code = lambda text: f"`{_safe_code_text(text)}`"  # noqa: E731
+    code = _code_span
     lines = [f"**Checkpoint signatures.** {SIGNATURE_NOT_GRADED}", ""]
     lines.extend(
         f"**Warning:** {_markdown_line(text)}" for text in signature_warnings(signatures, code)
@@ -3607,7 +3608,7 @@ def _artifact_lines(
     artifacts: Artifacts, *, markdown: bool, sessions: Sequence[LinkedSession] = (),
 ) -> list[tuple[str, str]]:
     def code(text: str) -> str:
-        return f"`{_safe_code_text(text)}`" if markdown else text
+        return _code_span(text) if markdown else text
 
     lines: list[tuple[str, str]] = []
     state = artifacts.packet_state
@@ -3673,7 +3674,14 @@ _STATUS_MARKS = {"present": "✅", "partial": "🟡", "missing": "🟠", "inconc
 
 
 def _markdown_line(text: str) -> str:
-    return text.replace("\n", " ").replace("<", "&lt;").replace(">", "&gt;")
+    """Keep a Markdown line on one line, and HTML out of the text around its code spans.
+
+    Inside a code span ``<`` is shown as it is, and an entity would show as
+    its characters, so the spans stay as they are.
+    """
+    return _outside_code_spans(
+        text.replace("\n", " "), lambda part: part.replace("<", "&lt;").replace(">", "&gt;"),
+    )
 
 
 def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability") -> str:
@@ -3727,61 +3735,61 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
         detail = _table_text(finding.detail)
         paths = _scope_paths(finding)
         if paths:
-            shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
+            shown = ", ".join(_code_cell(path) for path in paths[:_PATH_PREVIEW])
             more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
             detail += f" Not named or read: {shown}{more}"
         if numeric := _numeric_lines(finding):
             detail += " Numeric/time-zone changes (warning only): " + ", ".join(
-                f"`{_code_cell(line)}`" for line in numeric
+                _code_cell(line) for line in numeric
             )
         reads = _scope_reads(finding)
         if reads:
-            shown = ", ".join(f"`{_code_cell(entry)}`" for entry in reads[:_PATH_PREVIEW])
+            shown = ", ".join(_code_cell(entry) for entry in reads[:_PATH_PREVIEW])
             more = f" +{len(reads) - _PATH_PREVIEW} more" if len(reads) > _PATH_PREVIEW else ""
             detail += f" Read context: {shown}{more}"
         paths = _own_scripts(finding)
         if paths:
-            shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
+            shown = ", ".join(_code_cell(path) for path in paths[:_PATH_PREVIEW])
             more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
             detail += f" {_OWN_SCRIPTS}: {shown}{more}"
         paths = _unrecorded_paths(finding)
         if paths:
-            shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
+            shown = ", ".join(_code_cell(path) for path in paths[:_PATH_PREVIEW])
             more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
             detail += f" {_UNRECORDED}: {shown}{more}"
-        packages = _installed(finding, lambda text: f"`{_code_cell(text)}`")
+        packages = _installed(finding, _code_cell)
         if packages:
             shown = ", ".join(packages[:_PATH_PREVIEW])
             more = f" +{len(packages) - _PATH_PREVIEW} more" if len(packages) > _PATH_PREVIEW else ""
             detail += f" {_INSTALLED}: {shown}{more}"
-        for label, items, more in _dependency_lines(finding, lambda text: f"`{_code_cell(text)}`"):
+        for label, items, more in _dependency_lines(finding, _code_cell):
             detail += f" {label}: {items}{f' +{more} more' if more else ''}"
         for label, items, more in _network_lines(
-            finding, lambda text: f"`{_code_cell(text)}`", plain=_table_text,
+            finding, _code_cell, plain=_table_text,
         ):
             detail += f" {label}: {items}{f' +{more} more' if more else ''}"
-        submitted = _submitted(finding, lambda text: f"`{_code_cell(text)}`")
+        submitted = _submitted(finding, _code_cell)
         if submitted:
             shown = ", ".join(submitted[:_PATH_PREVIEW])
             more = f" +{len(submitted) - _PATH_PREVIEW} more" if len(submitted) > _PATH_PREVIEW else ""
             detail += f" {_FORGE_ACTIONS}: {shown}{more}"
         paths = _config_changed(finding)
         if paths:
-            shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
+            shown = ", ".join(_code_cell(path) for path in paths[:_PATH_PREVIEW])
             more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
             detail += f" {_CONFIG_CHANGED}: {shown}{more}"
         paths = _not_captured_paths(finding)
         if paths:
             # These paths come from files a fork can write; keep them in one table cell.
-            shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
+            shown = ", ".join(_code_cell(path) for path in paths[:_PATH_PREVIEW])
             more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
             detail += f" {_NOT_CAPTURED} (not graded): {shown}{more}"
         paths, count, total = _not_written(finding)
         if paths:
-            shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
+            shown = ", ".join(_code_cell(path) for path in paths[:_PATH_PREVIEW])
             more = f" +{count - _PATH_PREVIEW} more" if count > _PATH_PREVIEW else ""
             detail += f" {_NOT_WRITTEN} ({count} of {total}): {shown}{more}"
-        detail += coverage_cell(finding.facts, lambda path: f"`{_code_cell(path)}`", _PATH_PREVIEW)
+        detail += coverage_cell(finding.facts, _code_cell, _PATH_PREVIEW)
         mark = "❌" if fails else _STATUS_MARKS.get(finding.status, "⚪")
         lines.append(f"| {mark} | {finding.label} | {status} | {finding.confidence} | {detail} |")
     lines.extend(["", "<details>", "<summary>Where each finding comes from</summary>", ""])
@@ -3796,9 +3804,9 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
             if incomplete:
                 label += " (status history incomplete)"
             lines.extend(["", label, ""])
-            lines.extend(f"- `{_safe_code_text(note)}`" for note in notes)
+            lines.extend(f"- {_code_span(note)}" for note in notes)
     if report.external is not None:
-        code = lambda text: f"`{_safe_code_text(text)}`"  # noqa: E731
+        code = _code_span
         inputs = report.external.inputs(code)
         lines.extend(["", f"**External evidence** ({inputs}). {_external_grade(report)}", ""])
         lines.extend(
@@ -3806,7 +3814,7 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
         )
     if report.disclosure is not None:
         disclosure = report.disclosure
-        code = lambda text: f"`{_safe_code_text(text)}`"  # noqa: E731
+        code = _code_span
         grade = _disclosure_grade(disclosure)
         if disclosure.fails_check:
             grade = f"**{grade}**"
