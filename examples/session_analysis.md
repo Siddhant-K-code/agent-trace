@@ -5,7 +5,7 @@ Three commands for understanding what an agent session did and what it cost.
 ## `agent-strace explain`
 
 Groups the raw event stream into human-readable phases, detects retries, and
-reports wasted time. Useful after any session — live-captured or imported.
+reports wasted time. Useful after any session, live-captured or imported.
 
 ```bash
 agent-strace explain           # latest session
@@ -14,8 +14,10 @@ agent-strace explain abc123    # by session ID or prefix
 
 ### How phases work
 
-The event stream is split at each `USER_PROMPT` boundary. Each phase is
-annotated with:
+The event stream is split at each `USER_PROMPT` boundary. Each phase is named
+by the first 50 characters of its prompt. Events before the first prompt form
+phase 1, named by its most common tool or `Phase 1`. Each phase is annotated
+with:
 
 - Files read and written (from `Read`, `Write`, `Edit` tool calls)
 - Bash commands run
@@ -24,32 +26,35 @@ annotated with:
 
 ### Example output
 
-```
-Session: abc123 (4m 12s, 47 events)
+For a synthetic session with three prompts:
 
-Phase 1: Setup (0:00–0:05, 5 events)
+```
+Session: abc1230000000000 (4m 12s, 20 events)
+
+Phase 1: Phase 1 (0:00–0:00, 1 events)
+
+Phase 2: set up the project (0:01–0:04, 7 events)
   Read: AGENTS.md, pyproject.toml, src/auth.py
 
-Phase 2: run tests — FAILED (0:05–1:20, 12 events)
+Phase 3: run tests — FAILED (0:05–1:15, 8 events)
   Ran: python -m pytest
-  Ran: python3 -m pytest  ← retry
+  Ran: python -m pytest  ← retry
   Ran: pip install pytest  ← retry
 
-Phase 3: Discovery (1:20–1:35, 3 events)
-  Read: pyproject.toml
-
-Phase 4: run tests (1:35–4:12, 8 events)
+Phase 4: try uv (1:20–4:12, 4 events)
   Ran: uv run pytest
 
 Files touched: 3 read, 0 written
-Retries: 3 (wasted 1m 15s, 30% of session)
+Retries: 1 (wasted 1m 10s, 28% of session)
 ```
 
 ### What counts as a retry
 
 Only exact duplicate Bash commands within the same phase are counted. Semantically
-similar commands (`pytest` vs `python -m pytest`) are not detected as retries —
-this avoids false positives. Repeated file reads are not counted as retries.
+similar commands (`pytest` vs `python -m pytest`) are not detected as retries,
+which avoids false positives. Repeated file reads are not counted as retries.
+In a failed phase, the last command is also marked `← retry`, but it is not
+counted.
 
 ---
 
@@ -79,24 +84,28 @@ Use `--input-price` and `--output-price` to override with any custom pricing.
 
 ### Example output
 
+For the same session:
+
 ```
-Session: abc123 — Estimated cost: $0.0189
-Model: sonnet  |  8,200 input tokens, 3,100 output tokens
+Session: abc1230000000000 — Estimated cost: $0.0091
+Model: sonnet  |  130 input tokens, 583 output tokens
 
-  Phase 1: Setup                        $0.0021  (11%)  3,200in  800out
-  Phase 2: run tests — FAILED           $0.0094  (50%)  4,100in 1,800out  ← wasted
-  Phase 3: Discovery                    $0.0018   (9%)    600in  400out
-  Phase 4: run tests                    $0.0056  (30%)  2,100in 1,200out
+  Phase 1: Phase 1                                   $0.0000  (0%)  0in 0out
+  Phase 2: set up the project                        $0.0050  (55%)  55in 324out
+  Phase 3: run tests                                 $0.0039  (43%)  54in 249out  ← wasted
+  Phase 4: try uv                                    $0.0002  (2%)  21in 10out
 
-Wasted on failed phases: $0.0094 (50%)
+Wasted on failed phases: $0.0039 (43%)
 ```
 
 ### Accuracy
 
-Token counts are estimated from event payload size using the `len / 4` heuristic
-(4 characters ≈ 1 token). This is accurate to within ±30–50% for typical English
-text. It is useful for identifying expensive phases and wasted spend, not for
-billing reconciliation.
+Sessions recorded by hooks carry no token usage, so `cost` estimates tokens
+from event size, about 4 characters per token. It is useful for identifying
+expensive phases and wasted spend, not for billing reconciliation. A Claude
+Code session read by `import`, and a Codex session, record each response's
+usage, and `cost` prices those counts instead. See
+[`cost`](https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/commands.md#cost).
 
 ---
 
@@ -111,13 +120,13 @@ session logs in `~/.claude/projects/` as JSONL files.
 agent-strace import --discover
 ```
 
-```
-Found 4 Claude Code sessions:
+It lists the Claude Code sessions it finds, and GitHub Copilot and Codex
+sessions too:
 
-  a1b2c3d4e5f6  1,204 KB  /home/user/projects/my-app
-  9f8e7d6c5b4a    312 KB  /home/user/projects/agent-trace
-  3c2b1a0f9e8d     88 KB  /home/user/projects/dotfiles
-  7a6b5c4d3e2f     24 KB  /home/user/projects/scripts
+```
+Found 1 Claude Code sessions:
+
+  a1b2c3d4e5f6       1 KB  /home/me/shop
 
 Import with: agent-strace import <path-to-session.jsonl>
 ```
@@ -125,14 +134,16 @@ Import with: agent-strace import <path-to-session.jsonl>
 ### Import a session
 
 ```bash
-agent-strace import ~/.claude/projects/-home-user-projects-my-app/a1b2c3d4e5f6.jsonl
+agent-strace import ~/.claude/projects/-home-me-shop/a1b2c3d4e5f6-0000-4000-8000-000000000001.jsonl
 ```
 
+It prints, on stderr:
+
 ```
-Imported session a1b2c3d4e5f6
-  38 tool calls, 12 LLM requests, 4,200,000 tokens
-  94 events
-  Replay with: agent-strace replay a1b2c3d4e5f6
+Imported session a1b2c3d4e5f6-0000-4000-8000-000000000001
+  1 tool calls, 2 LLM requests, 12940 tokens
+  7 events
+  Replay with: agent-strace replay a1b2c3d4e5f6-0000-4000-8000-000000000001
 ```
 
 ### Use the imported session

@@ -10,8 +10,12 @@ candidate or task quality.
 agent-strace share --assignment SESSION_ID --output submission.zip
 ```
 
-When `SESSION_ID` is omitted, the latest session is used. The output must end
-in lowercase `.zip`. It is written atomically with owner-only permissions.
+When `SESSION_ID` is omitted, the latest session is used. Without `--output`,
+the file is `assignment-submission.zip`. The output must end in lowercase
+`.zip`. It is written atomically with owner-only permissions. `--assignment`
+cannot be combined with `--stdout`, `--open`, `--postmortem`, `--dry-run` or
+`--include-content`. To try the whole flow on a synthetic session, see the
+[assignment example](https://github.com/Siddhant-K-code/agent-trace/blob/main/examples/hiring/README.md).
 Do not use ordinary `agent-strace share` for this workflow: ordinary replay
 HTML can contain prompts, results, commands, and paths.
 
@@ -54,12 +58,24 @@ mismatches, derived-report changes, and regenerated-viewer differences.
 Comparison reads only direct lowercase `.zip` children and reports anonymous
 `Submission-NNN` references rather than source filenames.
 
+A score of any value exits 0. An invalid bundle or rubric, or two identical
+bundles in `--compare`, prints `Error:` and exits 1. The example rubric below
+gives the example submission 100.00/100, with this table (trimmed):
+
+```text
+Criterion                    Scorer                       Evidence   Weight     Result
+--------------------------------------------------------------------------------------
+task-completed               session_status              completed     3.00        MET
+cost-efficiency              cost_usd                      2.7e-05     2.00        MET
+no-tool-loops                lint_violations                     0     2.00        MET
+```
+
 ## Rubric format
 
 Rubrics use a deliberately small YAML subset parsed with the standard library.
 Keys, indentation, scalar types, duplicates, Unicode controls, and bounds are
 strictly checked. Lines may end with LF or CRLF; a lone carriage return is
-rejected. Weights must be positive whole numbers. Every criterion is
+rejected, and so are tabs and inline comments (use a full comment line). Weights must be positive whole numbers. Every criterion is
 binary: it receives its full weight when met and zero otherwise. The displayed
 percentage is `100 × awarded weight / total weight`; comparison ranking uses
 the exact fraction, then the bundle digest for stable ordering. Displayed
@@ -88,8 +104,8 @@ criteria:
 ```
 
 `max_cost_usd` and `max_duration_minutes` are report context only; criteria must
-declare thresholds explicitly. `session_status` requires `expected` and defaults
-to `fail_on: not_equal`. Numeric scorers require `threshold` and default to
+declare thresholds explicitly. `session_status` requires `expected`, and its
+`fail_on` can only be `not_equal`, the default. Numeric scorers require `threshold` and default to
 `fail_on: above`; `below` reverses the boundary. Boundaries are inclusive: an
 `above` criterion is met at or below the threshold, and a `below` criterion is
 met at or above it.

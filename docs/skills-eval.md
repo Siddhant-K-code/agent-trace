@@ -27,7 +27,9 @@ agent-strace skills eval cases.json --agent copilot --save-traces runs/
 agent-strace skills eval cases.json --from-traces runs/           # offline, no agent
 ```
 
-Flags: [commands.md](commands.md#skills-eval).
+Flags: [commands.md](commands.md#skills-eval). The one-word spelling
+`skills-eval` still runs but is deprecated; see
+[deprecated commands](labs.md#deprecated-commands).
 
 ## Prior art
 
@@ -45,12 +47,12 @@ agent-strace trace instead of the agent's stream output.
 
 ## Cases file
 
-JSON only (the package has no YAML parser and no runtime dependencies). Use a
-list of cases, or `{"cases": [...]}`.
+JSON only; a cases file cannot be YAML. Use a list of cases, or
+`{"cases": [...]}`.
 
 | Key | Required | Meaning |
 |---|---|---|
-| `id` | yes | Unique id: letters, digits, `.`, `_`, `-` |
+| `id` | yes | Unique id: 1 to 128 letters, digits, `.`, `_` or `-`, starting with a letter or digit |
 | `skill` | yes | Skill name to watch for (`plugin:name` also matches `name`) |
 | `prompt` | yes | The task, sent verbatim |
 | `should_trigger` | yes | `true` for tasks that should load the skill, `false` for near misses |
@@ -88,6 +90,8 @@ Each run gets a fresh temporary directory with:
 - `traces/`: `AGENT_TRACE_DIR` for the run. Hooks write here.
 - `hooks-plugin/` and `claude-settings.json`: temporary hook configs, the same
   hooks `agent-strace setup` writes, run with the current interpreter.
+- `agent.stdout.log` and `agent.stderr.log`: the agent's output. An unscored
+  run's error quotes its last line.
 
 Runs are sequential. Progress goes to stderr. The directory is deleted after
 the run unless `--keep-workspaces` is set.
@@ -117,7 +121,8 @@ hook setup.
 ### Safety
 
 - **No preset approves every tool.** `--allow-all-tools`, `--allow-all`,
-  `--yolo`, `--dangerously-skip-permissions`, and
+  `--yolo`, `--dangerously-skip-permissions`,
+  `--allow-dangerously-skip-permissions`, and
   `--permission-mode bypassPermissions` are never added. If your template
   contains one, the eval runs it and prints a warning.
 - Without approval, a headless agent can still call the skill tool and use
@@ -162,6 +167,20 @@ Totals split by expectation:
 There is no composite score or threshold. Two runs out of three is a count, not
 a grade.
 
+Text output for the two cases above, one run each:
+
+```
+Skill trigger eval (experimental)
+  agent: copilot GitHub Copilot CLI 1.0.94-3   default runs: 1   timeout: 240s
+
+  CASE         SKILL          EXPECT      RUNS  LOADED  RATE
+  draft-notes  release-notes  trigger        1       1  100% (1/1)
+  count-fixes  release-notes  no trigger     1       0  0% (0/1)
+
+  should trigger:     1 runs, 1 loaded, 0 missed, 0 unscored
+  should not trigger: 1 runs, 0 loaded, 1 clean, 0 unscored
+```
+
 ### User-only skills
 
 A skill whose `SKILL.md` sets `disable-model-invocation: true` can only be
@@ -182,18 +201,6 @@ the recorded session. Skills are looked up in the case's `fixture_dir` (else
 directories. If no definition is found, `model_invocable` and `user_invocable`
 are `null`.
 
-```
-Skill trigger eval (experimental)
-  agent: copilot GitHub Copilot CLI 1.0.94-3   default runs: 1   timeout: 240s
-
-  CASE         SKILL          EXPECT      RUNS  LOADED  RATE
-  draft-notes  release-notes  trigger        1       1  100% (1/1)
-  count-fixes  release-notes  no trigger     1       0  0% (0/1)
-
-  should trigger:     1 runs, 1 loaded, 0 missed, 0 unscored
-  should not trigger: 1 runs, 0 loaded, 1 clean, 0 unscored
-```
-
 ### Exit codes
 
 | Code | When |
@@ -205,7 +212,8 @@ Skill trigger eval (experimental)
 ## Offline scoring: `--from-traces`
 
 `--from-traces DIR` scores recorded runs without calling an agent. CI uses
-this, and `--save-traces DIR` writes the same layout from a live run:
+this, and `--save-traces DIR` writes the same layout from a live run. DIR must
+be new or empty:
 
 ```
 DIR/
@@ -218,14 +226,26 @@ DIR/
 
 A case directory that directly holds session dirs counts as one run. Without
 `run.json`, a run is scored from its events alone. Directories that match no
-case produce a warning. `--save-traces` output contains prompts, tool arguments,
-and tool output from the run. Review it before sharing.
+case produce a warning, except with `--case`. `--runs`, `--timeout` and
+`--save-traces` are ignored with `--from-traces`, with a note. `--save-traces`
+output contains prompts, tool arguments, and tool output from the run. Review
+it before sharing.
+
+To gate CI on saved runs:
+
+```bash
+agent-strace skills eval cases.json --from-traces runs/ --fail-on-miss --fail-on-false-trigger --format markdown
+```
+
+It exits 1 when a should-trigger case missed, printing for example
+`draft-notes: should trigger; 1 missed, 0 unscored of 1 runs`.
 
 ## JSON output
 
 `--format json` prints `schema_version` (1), `experimental: true`, `mode`
-(`live` or `from_traces`), `cases_file`, `agent` (live: name, command,
-version, timeout), `totals`, `warnings`, `caveats`, and `cases`. Each case has
+(`live` or `from_traces`), `cases_file`, `agent` (live: `name`, `command`,
+`version`, `timeout_s`) and `default_runs`, or `source` with `--from-traces`,
+`totals`, `warnings`, `caveats`, and `cases`. Each case has
 `id`, `skill`, `should_trigger`, `prompt`, `note`, `explicit_invocation`,
 `model_invocable` and `user_invocable` (from the skill's frontmatter; null when
 no definition is found), `runs`, `scored`, `loaded`, `not_loaded`, `unscored`,
@@ -233,10 +253,13 @@ no definition is found), `runs`, `scored`, `loaded`, `not_loaded`, `unscored`,
 `run_results`. Each run result has
 `run`, `status`, `unscored_reason`, `exit_code`, `timed_out`, `duration_s`,
 `error`, `loaded`, `methods`, `user_invoked`, `sessions`,
-`sessions_without_meta`, `sessions_without_session_start`, `load_sessions`, and
-`other_skills_loaded`.
+`sessions_without_meta`, `sessions_without_session_start`,
+`sessions_unreadable`, `events`, `load_sessions`, and `other_skills_loaded`. A
+run read from `run.json` also has `agent` and `agent_version`, and
+`--keep-workspaces` adds `kept_dir`.
 
-Cases with `instructions` or `expected_actions` also include `compliance`.
+Cases with `instructions` or `expected_actions` also include those fields and
+`compliance`, and the report adds a top-level `compliance` summary.
 Evidence is grouped as `observed`, `inferred`, `missing`, or `unavailable`.
 Instruction inference only records that a file was available without an
 observed read. It does not claim client injection or loading.

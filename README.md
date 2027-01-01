@@ -53,7 +53,9 @@ agent-strace health   # what the capture recorded and what it missed
 agent-strace review   # findings for this branch
 ```
 
-Later, `agent-strace blame FILE:LINE` names the session, the event and the prompt behind a line ([blame](docs/commands.md#blame)).
+Later, `agent-strace blame FILE:LINE` names the session behind a line and, when a recorded write added it, the event and the prompt ([blame](docs/commands.md#blame)).
+
+The hooks also record, with no file content, the [setup a session starts with](docs/commands.md#recorded-setup) as digests and the [working tree](docs/commands.md#recorded-working-tree) at its start and end, so `health`, `explain` and `review` list files that changed with no recorded write.
 
 For Claude Code, `setup` prints the hooks to merge into `~/.claude/settings.json`. A [plugin](#agents) installs the hooks instead: use one or the other, not both.
 
@@ -119,6 +121,8 @@ Have a PR URL and no session ID? [Find recorded approvals, merge attempts and re
 
 With no linked session, every finding is `inconclusive` at `low` confidence. By default the check fails only on `missing` at `medium` confidence or higher ([threshold](docs/review.md#threshold)). A session picked by commit time, or as the latest one, is a [weak link](docs/review.md#how-sessions-are-linked). [How to read the findings](docs/review.md#findings). It can also compare the AI assistance a pull request [declares](docs/review.md#disclosure) with that evidence.
 
+The findings also list what a diff does not show: a passing retry that [ran fewer tests](docs/review.md#a-passing-retry-ran-fewer-tests) or [changed the failing assertion](docs/review.md#a-passing-retry-changed-the-failing-assertion), [added suppressions and test skips](docs/review.md#added-suppressions-and-test-skips), [packages the session installed](docs/review.md#packages-the-session-installed), [network activity](docs/review.md#network-activity), and [approvals and merges the session submitted](docs/review.md#approvals-and-merges-the-session-submitted).
+
 ## Share and team view
 
 ```bash
@@ -135,13 +139,13 @@ The packet leaves out prompts, responses, commands, paths, and tool values unles
 
 | Agent | What its hooks record |
 |---|---|
-| Claude Code | Prompts, the final response, tool calls, failed tools. No model or tokens. |
+| Claude Code | Prompts, the final response and its model, tool calls, failed tools. No tokens. |
 | OpenAI Codex | Prompts, responses, tool calls; tokens from 0.164.0. A failed shell command is a result. |
 | GitHub Copilot CLI | Prompts and tool calls. No response text, model, or tokens. |
 | Copilot cloud agent | Partial and unverified, only through a [collector](docs/copilot-cloud-agent.md). |
 | Claude Code GitHub Action | No hooks. Partial and unverified: tool calls and results [imported](docs/ci-agents.md) from the run's execution file. No prompt. |
-| OpenCode | A [plugin](docs/setup.md#opencode): prompts, tool calls, final replies, subagents. Unverified. |
-| Amp | The [plugin example](docs/amp.md) records each thread, and compares a Python test run with the commit about to ship. |
+| OpenCode | A [plugin](docs/setup.md#opencode): prompts, tool calls, final replies, subagents, each model step's tokens. Unverified. |
+| Amp | The [plugin example](docs/amp.md) records each thread, and compares a Python test run with the commit about to ship. `import` reads a thread export. |
 | Gemini CLI, Cursor (now [Grok Build](https://docs.grok.com/build/)) | Hooks via [setup](docs/setup.md); not in the capture matrix yet. |
 
 Details: [capture matrix](docs/capture-matrix.md). Plugins install the hooks plus a skill that runs `review` before a pull request opens:
@@ -173,6 +177,8 @@ For a GitHub Agentic Workflows run, [`agent-strace import --grade-firewall aw_se
 ## Labs
 
 `agent-strace --help` shows the core commands. Experimental and specialist ones are in [labs](docs/labs.md) (`agent-strace labs`), including [OpenTelemetry export](docs/production.md), the [collector server](docs/server.md), [auto-instrumentation](docs/integrations.md), `eval` gates, and `watch`. The Action runs `eval` only when `.agent-evals.yaml` exists, or with `run-eval: "true"`.
+
+To run a session's work again against another model or instruction file, [`export --format task --commits RANGE`](docs/commands.md#export) writes it as one task with its base commit, reference patch and the tests it fixed. `export` also writes [ATIF trajectories](docs/atif.md) and OCSF events for a SIEM.
 
 ## Docs
 

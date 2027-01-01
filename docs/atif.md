@@ -115,11 +115,13 @@ in a trajectory's steps, and once in an action.
   no time. The trajectory's `start_time` and `end_time` are the earliest step
   start and the latest step or action time, as ATIF derives them.
 - **`stop_reason`** maps the provider's value: `end_turn`, `stop`,
-  `stop_sequence` and `completed` are `completed`. `tool_use`, `tool_calls` and
-  `function_call` are `tools`. `max_tokens`, `max_output_tokens` and `length`
-  are `max_tokens`. `model_context_window_exceeded` is `context_limit`.
-  `refusal`, `content_filter` and `safety` are `refused`. `cancelled` is
-  `cancelled`. A response that failed is `errored`. Any other value is left out.
+  `stop_sequence`, `completed` and `complete` are `completed`. `tool_use`,
+  `tool_calls`, `function_call` and `tools` are `tools`. `max_tokens`,
+  `max_output_tokens` and `length` are `max_tokens`.
+  `model_context_window_exceeded` and `context_limit` are `context_limit`.
+  `refusal`, `content_filter` and `safety` are `refused`. `cancelled` and
+  `canceled` are `cancelled`. A response that failed is `errored`. Any other
+  value is left out.
 - **`metrics`** has the token counts the trace recorded, through the same
   normalization as `cost`. `input_tokens` includes cached input.
   `cache_read_tokens` is written only when the provider recorded a cache split.
@@ -136,13 +138,14 @@ in a trajectory's steps, and once in an action.
 - **`status`**: a `session_end` that says the session completed is
   `completed`. A timeout is `failed` with error code `timeout`. A session that
   was terminated is `failed` with code `terminated`, or `cancelled` when its
-  status was `cancelled` or `interrupted`. Without a final `session_end`, or
+  status was `cancelled`, `canceled` or `interrupted`. Without a final `session_end`, or
   when a later `session_start` resumed the session, there is no status, and
   ATIF readers derive one from the last step. A child trajectory has no status.
 - **Actions** have `errored` `true` only when the trace recorded a failure or
   a non-zero exit code, and `error` only when there is an error message or
   code. A shell tool (such as `Bash`) has `canonical.shell_command` with the
-  command and the exit code when one was recorded. An MCP tool has `canonical`
+  command, and the working directory and the exit code when they were
+  recorded. An MCP tool has `canonical`
   type `mcp_tool` with the server and tool name, and `executor` `external`.
   `arguments` is the call's arguments object. A raw text input, such as an
   `apply_patch` patch, is `{"input": "<text>"}`.
@@ -231,6 +234,10 @@ Fields ATIF has no place for are under the `extensions` key
 - `--output FILE` writes the document to a file instead of stdout.
 - `--anonymize` replaces users, hosts and paths as it does for JSON before
   the document is written, and marks the document `anonymized`.
+  `--anonymize-config FILE` adds custom rules, as for JSON.
+  `--anonymize --dry-run` prints what would be replaced and writes no
+  document.
+- `--relative-tags` is refused; it works only with `--format json`.
 - `--include-subagents` is refused. Export each recorded child session on its
   own; its trajectory names its parent.
 

@@ -38,8 +38,10 @@ agent-strace list
 agent-strace inspect <session-id>
 agent-strace replay <session-id>
 agent-strace explain <session-id>
+agent-strace health <session-id>
 agent-strace timeline <session-id>
 agent-strace why <session-id> <event-number>
+agent-strace blame <file>:<line>
 agent-strace lint <session-id>
 agent-strace audit <session-id>
 agent-strace cost <session-id>
@@ -47,7 +49,10 @@ agent-strace diff <session-a> <session-b>
 agent-strace compare <session-a> <session-b>
 ```
 
-Resolve an omitted session ID with `agent-strace list`. Prefer text output for
+Resolve an omitted session ID with `agent-strace list`. `health` says what the
+capture recorded and what it missed. `blame` starts from a line of code and
+names the session that wrote it, and, when a recorded write added the line,
+the event and the `why` command to run next. Prefer text output for
 interactive analysis and JSON only when structured processing is necessary.
 Report exact session IDs and event numbers for material findings.
 

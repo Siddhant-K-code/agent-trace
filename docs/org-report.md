@@ -5,6 +5,10 @@ trace content to a pricing or analytics service. It reports session volume,
 covered-session estimated spend, attributed-identity coverage, team and
 heuristic task-type breakdowns, and structural anomaly callouts.
 
+`org-report` is a [labs](labs.md) command: `agent-strace labs` lists it.
+Without `--month` it reports the current UTC month. It exits 0 on success.
+Any failure prints `org-report failed: <reason>` on stderr and exits 1.
+
 ## Local shared directory
 
 ```bash
@@ -18,6 +22,19 @@ trace root. Identical session IDs in different workspaces remain separate
 sessions. This filesystem root is the organization boundary. The command does
 not read S3 or another object store directly; mount or synchronize that data
 into a trace directory, or use the collector API.
+
+Text output starts like this (three short synthetic sessions, trimmed):
+
+```text
+January 2027 - Engineering AI Agent Report
+================================================================
+Scope: one shared trace directory and its workspace stores
+Covered-session estimated spend (sonnet): $0.01
+Sessions: 3
+Cost estimate coverage: 100.0% (3/3 sessions)
+Active attributed identities: 1
+Identity attribution coverage: 100.0%
+```
 
 ## Authenticated collector
 
@@ -39,30 +56,35 @@ and workspace tags are grouping metadata, not authorization. The command
 probes the session-list endpoint without credentials and refuses to report if
 the collector does not enforce authentication.
 
-HTTPS is the default. Plain HTTP is accepted automatically only for
-`localhost` and loopback IP addresses; non-loopback HTTP requires
-`--allow-insecure-http`. Collector URLs cannot contain user information,
-queries, or fragments. Redirects and ambient HTTP proxies are disabled so the
+The URL must start with `https://` or `http://`. Plain HTTP is accepted
+automatically only for `localhost` and loopback IP addresses; non-loopback
+HTTP requires `--allow-insecure-http`. Collector URLs cannot contain user
+information, queries, or fragments. Redirects and ambient HTTP proxies are disabled so the
 bearer key is sent only to the explicitly named collector. Responses and JSON
 nesting are bounded, and any malformed, truncated, oversized, mixed-session,
 or mixed-tenant selected stream fails the complete report.
 
 ## Scope and interpretation
 
-The month is a half-open UTC range: `2026-08` includes timestamps from
-`2026-08-01T00:00:00Z` up to, but not including, `2026-09-01T00:00:00Z`.
-Metadata is filtered by month and team before remote event streams are fetched.
+The month is a half-open UTC range of session start times: `2026-08` includes
+sessions whose `started_at` is from `2026-08-01T00:00:00Z` up to, but not
+including, `2026-09-01T00:00:00Z`. A session that started on July 31 is left
+out of August. Metadata is filtered by month and team before remote event
+streams are fetched.
 
-Team selection is exact:
+Each session is grouped under its team tag, else its workspace, else
+`(unassigned)`. Team selection is exact:
 
 - `--team tag:platform` selects the persisted team tag.
 - `--team workspace:platform` selects the workspace.
 - `--team platform` works when the name exists in only one domain and fails as
-  ambiguous when it exists as both a team tag and a workspace.
+  ambiguous when it exists as both a team tag and a workspace. A name that
+  matches nothing gives an empty report.
 
-Cost values match `agent-strace cost` for the selected bundled model: recorded
-token usage when the session has it, otherwise an event-size estimate, priced
-at the pricing snapshot date recorded in the report. Unknown or invalid costs
+Cost values match `agent-strace cost` for the bundled model `--model` selects
+(default `sonnet`): recorded token usage when the session has it, otherwise an
+event-size estimate, priced at the pricing snapshot date recorded in the
+report. Unknown or invalid costs
 are excluded from spend, average, and median calculations, and cost coverage
 shows the denominator. With no cost-estimated session, the averages and median
 are `n/a` (`null` in JSON). They are not provider invoices or actual spend.
@@ -73,9 +95,10 @@ never consulted. Coverage and confidence counts show how much identity data
 was available; they are not roster coverage.
 
 Task types are keyword heuristics. Anomaly callouts compare group averages only
-when the subject and at least three other eligible peers meet the minimum
-session and cost-coverage floors. Lint signals are structural heuristics. Lint
-counts cover only sessions where every lint rule ran (`lint_checked_sessions`
+when the subject and at least three other eligible peers each have at least 3
+cost-estimated sessions and 80% cost coverage. A team is called out at 1.5
+times the median of its peers' averages or more, an identity at 2 times or
+more. Lint signals are structural heuristics. Lint counts cover only sessions where every lint rule ran (`lint_checked_sessions`
 per team); with none, `lint_findings` and `sessions_with_lint_signals` are
 `null` in JSON rather than 0. The
 report does not infer task completion, productivity, efficiency, or causes.
@@ -102,6 +125,7 @@ Aggregate formats have no standalone session ID, filesystem path, branch,
 tenant, hostname, or raw-event fields. Without `--anonymize`, team labels and
 anomaly identity labels can appear, including a persisted `user@hostname`
 identity. Use `--anonymize` before sharing outside the organization. With it,
-complete team/workspace and identity labels become sorted report-local aliases;
-aliases are neither stable cross-report identifiers nor hashes of the original
-labels.
+complete team/workspace and identity labels become sorted report-local aliases,
+such as `Team-001` and `Identity-001`; `(unknown)` and `(unassigned)` stay as
+they are. Aliases are neither stable cross-report identifiers nor hashes of
+the original labels.
