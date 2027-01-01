@@ -227,7 +227,8 @@ untrusted:
   wrong field type, a non-finite number (`NaN`, `Infinity`, `1e999`), nesting
   too deep to parse, a git-ai attestation key that matches no row of the
   [key table](#git-ai-notes), or an unsupported version. No part of it is
-  used. Other keys of an Agent Trace record are ignored.
+  used. Other keys, in a git-ai note's metadata or an Agent Trace record, are
+  ignored.
 - Line numbers must be whole numbers from 1 to 10,000,000, with the start no
   later than the end.
 - A path must be relative and stay inside the repository: no leading `/`, no

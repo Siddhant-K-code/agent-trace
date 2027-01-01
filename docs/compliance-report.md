@@ -33,8 +33,8 @@ agent-strace compliance-report --framework eu-ai-act --since 30d \
 
 JSON and SARIF go to stdout unless `--output` is given, and PDF needs
 `--output`. A written file is readable only by you. A `--policy` file that is
-missing or not a JSON object exits 2. Other errors, such as malformed trace
-data, print `Error:` and exit 1.
+missing or not a JSON object exits 2. Other report errors, such as malformed
+trace data, print `Error:` and exit 1.
 
 Windows are strict, half-open UTC intervals: `[since, until)`. `--since`
 takes `Nd` or `Nh`, a `YYYY-MM-DD` date (00:00 UTC), or an ISO time with an
@@ -90,7 +90,7 @@ Authorization is divided into three evidence types:
   | `mode` | `pre_action` |
   | `evaluated_at` | Epoch seconds, no later than the call's timestamp |
   | `policy_sha256` | `sha256:` and 64 lowercase hex digits |
-  | `rule_id` | 1 to 128 characters, with no control characters |
+  | `rule_id` | 1 to 128 characters, with no control, format or line separator characters |
 
 - A uniquely linked approval sidecar is recorded approval context. Its
   timestamp ordering is reported, but it is not silently treated as a

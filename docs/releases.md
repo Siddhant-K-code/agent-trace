@@ -77,8 +77,10 @@ MCP server, never an older one. The release pull request sets both to `X.Y.Z`.
    created finds that release and skips. Its notes are GitHub's generated
    notes from the previous core tag, so extension tags are ignored. They list
    each pull request with its author and thank first-time contributors in a
-   New Contributors section. Add a short summary above them by editing the
-   release.
+   New Contributors section. As soon as the release exists, edit it to add a
+   short summary above them and an `## Upgrade notes` section after them:
+   `update` shows the notes once PyPI has the version. See
+   [Upgrade notes](#upgrade-notes).
 6. The same workflow dispatches `Publish to PyPI` at the exact core tag. This
    explicit dispatch is required because a release created by `GITHUB_TOKEN`
    does not start a `release: published` workflow.
@@ -88,9 +90,7 @@ MCP server, never an older one. The release pull request sets both to `X.Y.Z`.
    the MCP Registry. See [MCP Registry publishing](mcp.md#mcp-registry-publishing).
 9. Confirm the GitHub release, PyPI, and the MCP Registry all report the
    intended version.
-10. Edit the GitHub release and append an `## Upgrade notes` section after
-    the generated notes. See [Upgrade notes](#upgrade-notes).
-11. When `replay`, `health` or `review` output changed, refresh the README
+10. When `replay`, `health` or `review` output changed, refresh the README
     demo from the published release in a follow-up pull request. See
     [README demo image](#readme-demo-image).
 
@@ -102,11 +102,11 @@ Extension release tags are explicitly ignored.
 
 [`agent-strace update`](commands.md#update) reads the GitHub release notes of
 every release between the installed version and the latest one, and prints
-their upgrade notes first, in red, before it asks to upgrade. The generated
-notes list only pull request titles. The upgrade notes say what changes for
-someone who upgrades: a new refusal or exit code, a changed default or output
-field, a new file or request, or a step to take first. Write one bullet per
-change and name its pull request:
+their upgrade notes first, under a red heading, before it asks to upgrade.
+The generated notes list only pull request titles. The upgrade notes say what
+changes for someone who upgrades: a new refusal or exit code, a changed
+default or output field, a new file or request, or a step to take first. Write
+one bullet per change and name its pull request:
 
 ```markdown
 ## Upgrade notes
@@ -121,16 +121,16 @@ change and name its pull request:
 - Each bullet is one note. A line right under it continues it, and a blank
   line ends it. Any other line in the section is a note too, so write no
   placeholder such as `None`.
-- Each note prints on one line, cut to 160 characters (`_LINE_LIMIT`) and
-  ended with `…`. A markdown link prints as its text and its URL in
-  parentheses, and the URL counts toward the 160. Keep each note under 160
-  characters and put a link last.
+- Each note prints on one line. A note over 160 characters (`_LINE_LIMIT`)
+  is cut to 160, ending with `…`. A markdown link prints as its text and its
+  URL in parentheses, and the URL counts toward the 160. Keep each note under
+  160 characters and put a link last.
 - `update` prints at most 20 notes across the releases it lists, then
-  `and N more`. It reads the first 400 lines and 64 KiB of each release body,
-  and only the newest 100 releases.
+  `and N more`. It reads the first 400 lines and 65,536 characters of each
+  release body, and only the newest 100 releases.
 
-After you save the release, `agent-strace update --check` on an older
-install prints the notes as users see them.
+Once PyPI has the version, `agent-strace update --check` on an older install
+prints the notes as users see them.
 
 ### README demo image
 

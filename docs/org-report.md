@@ -7,7 +7,8 @@ heuristic task-type breakdowns, and structural anomaly callouts.
 
 `org-report` is a [labs](labs.md) command: `agent-strace labs` lists it.
 Without `--month` it reports the current UTC month. It exits 0 on success.
-Any failure prints `org-report failed: <reason>` on stderr and exits 1.
+A failure while reading traces or writing the report prints
+`org-report failed: <reason>` on stderr and exits 1.
 
 ## Local shared directory
 
@@ -23,7 +24,7 @@ sessions. This filesystem root is the organization boundary. The command does
 not read S3 or another object store directly; mount or synchronize that data
 into a trace directory, or use the collector API.
 
-Text output starts like this (three short synthetic sessions, trimmed):
+Text output starts like this (three short synthetic sessions):
 
 ```text
 January 2027 - Engineering AI Agent Report
@@ -31,6 +32,8 @@ January 2027 - Engineering AI Agent Report
 Scope: one shared trace directory and its workspace stores
 Covered-session estimated spend (sonnet): $0.01
 Sessions: 3
+Average estimate/cost-estimated session: $0.00
+Median estimate/cost-estimated session: $0.00
 Cost estimate coverage: 100.0% (3/3 sessions)
 Active attributed identities: 1
 Identity attribution coverage: 100.0%
@@ -59,10 +62,11 @@ the collector does not enforce authentication.
 The URL must start with `https://` or `http://`. Plain HTTP is accepted
 automatically only for `localhost` and loopback IP addresses; non-loopback
 HTTP requires `--allow-insecure-http`. Collector URLs cannot contain user
-information, queries, or fragments. Redirects and ambient HTTP proxies are disabled so the
-bearer key is sent only to the explicitly named collector. Responses and JSON
-nesting are bounded, and any malformed, truncated, oversized, mixed-session,
-or mixed-tenant selected stream fails the complete report.
+information, queries, or fragments. Redirects and ambient HTTP proxies are
+disabled so the bearer key is sent only to the explicitly named collector.
+Responses and JSON nesting are bounded, and any malformed, truncated,
+oversized, mixed-session, or mixed-tenant selected stream fails the complete
+report.
 
 ## Scope and interpretation
 
@@ -98,10 +102,11 @@ Task types are keyword heuristics. Anomaly callouts compare group averages only
 when the subject and at least three other eligible peers each have at least 3
 cost-estimated sessions and 80% cost coverage. A team is called out at 1.5
 times the median of its peers' averages or more, an identity at 2 times or
-more. Lint signals are structural heuristics. Lint counts cover only sessions where every lint rule ran (`lint_checked_sessions`
-per team); with none, `lint_findings` and `sessions_with_lint_signals` are
-`null` in JSON rather than 0. The
-report does not infer task completion, productivity, efficiency, or causes.
+more. Lint signals are structural heuristics. Lint counts cover only sessions
+where every lint rule ran (`lint_checked_sessions` per team); with none,
+`lint_findings` and `sessions_with_lint_signals` are `null` in JSON rather
+than 0. The report does not infer task completion, productivity, efficiency,
+or causes.
 
 Remote collector reports first read session metadata and then one event stream per
 selected session. The input can change between these N+1 requests, so the

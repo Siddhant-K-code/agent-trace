@@ -100,11 +100,11 @@ Wasted on failed phases: $0.0039 (43%)
 
 ### Accuracy
 
-Sessions recorded by hooks carry no token usage, so `cost` estimates tokens
-from event size, about 4 characters per token. It is useful for identifying
-expensive phases and wasted spend, not for billing reconciliation. A Claude
-Code session read by `import`, and a Codex session, record each response's
-usage, and `cost` prices those counts instead. See
+Most sessions recorded by hooks carry no token usage, so `cost` estimates
+tokens from event size, about 4 characters per token. It is useful for
+identifying expensive phases and wasted spend, not for billing reconciliation.
+A Codex or OpenCode session, and a Claude Code session read by `import`,
+record each response's usage, and `cost` prices those counts instead. See
 [`cost`](https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/commands.md#cost).
 
 ---

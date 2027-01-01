@@ -138,9 +138,10 @@ in a trajectory's steps, and once in an action.
 - **`status`**: a `session_end` that says the session completed is
   `completed`. A timeout is `failed` with error code `timeout`. A session that
   was terminated is `failed` with code `terminated`, or `cancelled` when its
-  status was `cancelled`, `canceled` or `interrupted`. Without a final `session_end`, or
-  when a later `session_start` resumed the session, there is no status, and
-  ATIF readers derive one from the last step. A child trajectory has no status.
+  status was `cancelled`, `canceled` or `interrupted`. Without a final
+  `session_end`, or when a later `session_start` resumed the session, there is
+  no status, and ATIF readers derive one from the last step. A child
+  trajectory has no status.
 - **Actions** have `errored` `true` only when the trace recorded a failure or
   a non-zero exit code, and `error` only when there is an error message or
   code. A shell tool (such as `Bash`) has `canonical.shell_command` with the
@@ -237,7 +238,7 @@ Fields ATIF has no place for are under the `extensions` key
   `--anonymize-config FILE` adds custom rules, as for JSON.
   `--anonymize --dry-run` prints what would be replaced and writes no
   document.
-- `--relative-tags` is refused; it works only with `--format json`.
+- `--relative-tags` is refused; it works only with `--anonymize --format json`.
 - `--include-subagents` is refused. Export each recorded child session on its
   own; its trajectory names its parent.
 

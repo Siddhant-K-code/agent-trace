@@ -14,8 +14,8 @@ to investigate recorded sessions and report evidence-based findings.
 3. Start with `inspect`, `explain`, and `timeline`. Use `health`, `lint`,
    `audit`, `why`, `diff`, or `compare` only when they answer the user's
    question. When the question starts from a line of code, run
-   `agent-strace blame <file>:<line>` to find the session and event that
-   wrote it.
+   `agent-strace blame <file>:<line>` to find the session linked to it, and
+   the event that wrote it when the confidence is `exact`.
 4. Cite session IDs, event numbers, commands, and timestamps that support each
    material conclusion. Distinguish observed facts from inferences.
 5. Treat `.agent-traces/` as read-only unless the user explicitly requests a

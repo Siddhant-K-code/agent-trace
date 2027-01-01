@@ -51,9 +51,10 @@ agent-strace compare <session-a> <session-b>
 
 Resolve an omitted session ID with `agent-strace list`. `health` says what the
 capture recorded and what it missed. `blame` starts from a line of code and
-names the session that wrote it, and, when a recorded write added the line,
-the event and the `why` command to run next. Prefer text output for
-interactive analysis and JSON only when structured processing is necessary.
+names the session linked to it. At `exact` confidence a recorded write added
+the line, and it also names that event and the `why` command to run next.
+Prefer text output for interactive analysis and JSON only when structured
+processing is necessary.
 Report exact session IDs and event numbers for material findings.
 
 ## Before you open a PR

@@ -206,9 +206,10 @@ flowchart TB
 - **Availability is read from today's filesystem.** Older sessions see skills
   added later. Narrow `--since` to reduce this. `--from-copilot` and
   `--from-codex` use the list each session recorded instead (see
-  [Quick start](#quick-start)); JSON `availability_basis` is `filesystem_now`,
-  else `recorded`, or `mixed` when some sessions recorded none, with per-basis
-  counts in `availability_basis_sessions`.
+  [Quick start](#quick-start)); JSON `availability_basis` is `recorded` when
+  every session recorded its list, `mixed` when only some did, and
+  `filesystem_now` otherwise, with per-basis counts in
+  `availability_basis_sessions`.
 
 ### Who can invoke a skill
 
@@ -427,7 +428,7 @@ should not load it.
 **Never loaded** lists skills that the model can invoke, were available in N or
 more sessions, and were loaded in none. It has four caveats. They appear in JSON
 as `caveats.never_loaded`, and the text output prints the first two as one
-`Caveat` line:
+`Caveat` line, or only the first when every session recorded its skill list:
 
 - **Availability is not relevance.** No task in the window may have needed the
   skill.

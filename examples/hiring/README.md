@@ -1,8 +1,7 @@
 # Assignment example
 
 Create a synthetic submission and score it with the example rubric. Run both
-commands from the repository root after `pip install -e .`, or put
-`PYTHONPATH=src` before the first one:
+commands from the repository root after `pip install -e .`:
 
 ```bash
 python examples/hiring/create_example_submission.py /tmp/example-submission.zip

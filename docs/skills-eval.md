@@ -90,8 +90,9 @@ Each run gets a fresh temporary directory with:
 - `traces/`: `AGENT_TRACE_DIR` for the run. Hooks write here.
 - `hooks-plugin/` and `claude-settings.json`: temporary hook configs, the same
   hooks `agent-strace setup` writes, run with the current interpreter.
-- `agent.stdout.log` and `agent.stderr.log`: the agent's output. An unscored
-  run's error quotes its last line.
+- `agent.stdout.log` and `agent.stderr.log`: the agent's output. When the
+  agent exits non-zero, the run's `error` quotes the last line of
+  `agent.stderr.log`, else of `agent.stdout.log`.
 
 Runs are sequential. Progress goes to stderr. The directory is deleted after
 the run unless `--keep-workspaces` is set.
@@ -167,7 +168,7 @@ Totals split by expectation:
 There is no composite score or threshold. Two runs out of three is a count, not
 a grade.
 
-Text output for the two cases above, one run each:
+Text output for the two cases above, with `--runs 1 --timeout 240`:
 
 ```
 Skill trigger eval (experimental)
@@ -212,8 +213,8 @@ are `null`.
 ## Offline scoring: `--from-traces`
 
 `--from-traces DIR` scores recorded runs without calling an agent. CI uses
-this, and `--save-traces DIR` writes the same layout from a live run. DIR must
-be new or empty:
+this, and `--save-traces DIR`, which must be new or empty, writes the same
+layout from a live run:
 
 ```
 DIR/
