@@ -2800,7 +2800,8 @@ A payload the hook cannot use is not recorded in any session: text that is not
 JSON, JSON that is not an object, bytes that are not valid UTF-8 under a UTF-8
 locale, JSON nested too deeply to parse or holding an integer with more digits
 than Python reads, empty input, and a closed or unreadable standard input. The
-hook prints `agent-strace: hook payload not recorded: it is not a JSON object`
+hook prints
+`agent-strace hook error: payload not recorded: it is not a JSON object`
 on stderr and exits 0. Nothing in the trace store records it, so `health` does
 not report it. Earlier versions read such a payload as an empty one, which
 names no session: `session-start` began a session with a new ID. Except for

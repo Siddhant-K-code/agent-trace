@@ -736,7 +736,7 @@ class TestHookProcessEquivalence(unittest.TestCase):
         # is not JSON is not: no traceback, exit 0, one line on stderr.
         steps = [(["hook", "pre-tool"], stdin) for stdin in ("[1, 2]", '"text"', "42", "null", "not json", "")]
         run = self.compare(steps)
-        notice = ["agent-strace: hook payload not recorded: it is not a JSON object"]
+        notice = ["agent-strace hook error: payload not recorded: it is not a JSON object"]
         self.assertEqual([(step["returncode"], step["stderr"]) for step in run], [(0, notice)] * len(steps))
         self.assertEqual([path for path in run[-1]["files"] if path.endswith("events.ndjson")], [])
 

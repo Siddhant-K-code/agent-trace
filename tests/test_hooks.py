@@ -2691,7 +2691,7 @@ _DEEP_VALUE_CASES = (
     ("claude", "file-write", "diff", ("diff",), None),
 )
 # What a hook prints, with exit 0, when stdin holds no JSON object.
-NOT_RECORDED = "agent-strace: hook payload not recorded: it is not a JSON object\n"
+NOT_RECORDED = "agent-strace hook error: payload not recorded: it is not a JSON object\n"
 # The docs review piped these through Claude, Codex and Gemini hooks.
 _REVIEW_PAYLOADS = (b"not json", b"\377", b"[1,2]")
 

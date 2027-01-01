@@ -2536,7 +2536,9 @@ def _hook_event_is_duplicate(provider: str, event: str, input_data: dict, user_s
 
 
 # Printed on stderr when stdin holds no JSON object, which is not recorded.
-UNUSABLE_PAYLOAD_NOTICE = "agent-strace: hook payload not recorded: it is not a JSON object"
+# It starts as every hook error does: plugins such as the Amp example look for
+# "hook error" to tell that an event was not recorded.
+UNUSABLE_PAYLOAD_NOTICE = "agent-strace hook error: payload not recorded: it is not a JSON object"
 
 
 def hook_main(args: list[str]) -> None:
