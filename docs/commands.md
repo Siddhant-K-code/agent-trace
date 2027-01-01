@@ -4336,11 +4336,10 @@ cannot be read or is not a JSON object, `lint` prints
 `[lint] Warning: could not load config FILE: <reason>` on stderr and runs the
 rules with their defaults.
 
-`--since DURATION`, such as `7d` or `24h` (also `m` and `s`, or an ISO date
-or time, which is local time when it has no offset), limits `--all` to the
-sessions that started since then. Without `--all` it has no effect.
-
-`--since` takes a duration as `Nd`, `Nh`, `Nm` or `Ns`, such as `7d` or `24h`, or an ISO date or time. A date, or a time with no zone, is UTC. Any other value prints one `Error:` line on stderr and exits 1.
+`--since DURATION`, such as `7d` or `24h` (also `m` and `s`), or an ISO date or
+time, limits `--all` to the sessions that started since then. A date, or a time
+with no zone, is UTC. An empty value is ignored, and any other value prints one
+`Error:` line on stderr and exits 1. Without `--all` it has no effect.
 
 `tool-loop` fires when one agent calls the same tool with the same arguments
 `threshold` (default 5) or more times in a row. `Read` calls of different files
@@ -4739,7 +4738,7 @@ agent-strace config-watch affected [--since DURATION] [--format text|json]
 ```
 Track changes to AGENTS.md and other config files. `check` exits 1 when config has changed (CI gate).
 
-In `affected`, `--since` takes a duration as `Nd`, `Nh`, `Nm` or `Ns`, such as `7d` or `24h`, or an ISO date or time. A date, or a time with no zone, is UTC. Any other value prints one `Error:` line on stderr and exits 1.
+In `affected`, `--since` takes a duration as `Nd`, `Nh`, `Nm` or `Ns`, such as `7d` or `24h`, or an ISO date or time. A date, or a time with no zone, is UTC. An empty value is ignored, and any other value prints one `Error:` line on stderr and exits 1.
 
 Run it from the repository root. It hashes the watched files in the current directory and reads `.agent-strace-watch.json` there. Snapshots are kept in `.config-snapshots.json` in the global trace store (`--trace-dir`, else `$AGENT_TRACE_DIR`, else `.agent-traces`). Each snapshot records the directory it hashed, shown as `workspace` in `history --format json`. `check`, `history` and `affected` use only the snapshots of the current directory, so several repositories can share one trace store. `affected` still lists sessions from all of them.
 
