@@ -513,6 +513,20 @@ The core assessment module intentionally does not read configuration files, prov
 
 [`agent-strace health`](commands.md#health) is the CLI adapter. It reads session metadata, hook active-session markers, and the [capture matrix](capture-matrix.md) packaged with agent-strace, then passes them to this function.
 
+The CLI also prints these facts when the session has the data for them. They
+never change the status or the exit code. `Hooks:` needs the hook settings
+that the hooks record at session start, and `Files:` the working tree that
+they record at the start and the end.
+
+| Line | Says |
+|---|---|
+| `Redaction:`, `Redacted:` | whether secret redaction was on, as recorded at session start, and how many events it changed |
+| `Hooks:` | whether the agent's hook settings changed since the previous session of the same agent in the same directory. A copy that a collector received in the metadata tier has no hook file paths or digests, so it prints `not compared` |
+| `Files:` | the files that git says changed during the session with no file event, such as a file a script wrote |
+| `Tool evidence` | with `--tool-evidence`, each tool call with its linked result or error, or `missing` or `ambiguous` when no single result or error links to it |
+
+See [`health`](commands.md#health) for the output and the JSON.
+
 This keeps the health rules independently testable and gives later integration work one stable source of reason codes rather than several slightly different implementations.
 
 [`agent-strace review`](review.md) reuses this adapter as the evidence health finding in the PR reviewability check.

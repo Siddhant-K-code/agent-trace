@@ -25,7 +25,9 @@ full-content mode.
 
 `review` reports rationale, scope, validation, stewardship, and evidence
 health. Each finding includes a status, confidence, and source. Prompt text and
-command strings are not printed.
+command strings are not printed. [Review an agent PR
+locally](review.md#review-an-agent-pr-locally) walks through one report and
+says what to check for each status.
 
 ## Pull request comment
 
