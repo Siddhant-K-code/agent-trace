@@ -102,7 +102,7 @@ The JSON has `outcomes.days`, `outcomes.totals` and one entry per session in
 | `fixed_lines` | The part of `rewritten_lines` that a fix changed |
 | `untouched_lines` | The other merged lines |
 | `merges` | The commits that added the lines, with `pull_request`, `merged_at`, `lines` and `link`: `run` when three of the lines or more are in a row, `half` when they are only half of what the session wrote |
-| `changes` | The commits that changed them: `kind`, `commit`, `pull_request`, `changed_commit`, `days_after_merge`, `lines` and `by_session`: `true` for lines the session changed itself. Those are not in the counts above |
+| `changes` | The commits that changed them: `kind`, `commit`, `pull_request`, `changed_commit`, `days_after_merge`, `lines` and `by_session`: `true` for lines the session changed itself, when the commit puts in what the session wrote there, or nothing. Those are not in the counts above |
 
 `totals.sessions` counts every outcome. The line counts in `totals` are of the
 judged sessions only: `reverted`, `fixed`, `rewritten` and `untouched`.
@@ -131,6 +131,14 @@ done
   merge with everything it brings. For a merge, the subjects of the commits in
   it that changed the file are read too. In a merge that `git pull` made, the
   shared branch is followed, not the local commits.
+- The subject that git or a forge writes for a merge names the branch, so it
+  is not fix wording: `Merge pull request #13 from acme/fix-typo`,
+  `Merge branch 'fix-typo'`, or Bitbucket Cloud's `Merged in fix-typo (pull
+  request #13)`. The first line below it, where the forge puts the pull
+  request title, is read instead. For Gitea and Forgejo, the title in
+  `Merge pull request 'TITLE' (#13) from BRANCH into main` is read, without the
+  branch. A subject a person wrote, such as `Merge fix for the zero case`, is
+  read as it is.
 - What happens inside a pull request is before the merge and does not count.
   A rebase merge puts each commit on the branch, and only `--github-token`
   shows that they are one pull request.
@@ -226,7 +234,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.161.0
+      - uses: Siddhant-K-code/agent-trace@v0.163.0
         with:
           cognitive-debt-team: "true"
           cognitive-debt-window: "30d"

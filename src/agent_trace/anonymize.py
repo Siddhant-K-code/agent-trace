@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Callable, TextIO
 
 from .attribution import ATTRIBUTION_IDENTITY_FIELDS
+from .capture_settings import config_lines
 from .event_data import without_code_state
 from .models import EventType, TraceEvent, extra_fields, usable_time
 from .redact import redact_data
@@ -360,12 +361,16 @@ def _parse_custom_rules(text: str) -> list[AnonymizationRule]:
         rules:
           - pattern: "regex here"
             replacement: "<REDACTED>"
+
+    Lines end only at CRLF, CR or LF, as in YAML. Another character that
+    str.splitlines() ends a line at, such as U+000C or U+2028, stays in its
+    line, so it cannot start a top-level key that ends the rules list early.
     """
     rules: list[AnonymizationRule] = []
     current: dict = {}
     in_rules = False
 
-    for raw_line in text.splitlines():
+    for raw_line in config_lines(text):
         line = raw_line.rstrip()
         stripped = line.lstrip()
         if not stripped or stripped.startswith("#"):

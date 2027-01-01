@@ -19,6 +19,13 @@ sidechain show an input-token drop greater than 50%. Change the threshold with
 `--compaction-threshold 0.65`. Provider-reported usage is required; estimated
 prompt sizes are never labeled or priced as compaction.
 
+Sessions with per-request input-token counts include Claude Code JSONL
+imports, Codex hooks on Codex `0.164.0` and later (`PostModelRequest`),
+OpenCode model steps, and Copilot CLI hook sessions after
+[`import --enrich`](commands.md#enriching-a-copilot-hook-session). The Claude
+Code hooks record no per-request usage, so import the session's JSONL log to
+analyze it. A session without these counts reports no compaction.
+
 The base report shows each boundary, input tokens before and after, dropped
 tokens, percentage, and estimated cost of the discarded input. `--diff`
 compares reconstructable pre-compaction facts with the recorded summary and

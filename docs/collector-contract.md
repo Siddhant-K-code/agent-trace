@@ -187,8 +187,10 @@ code with `409`. Clients require a matching receipt and must never fall
 back to `POST /events` or `POST /sessions` after a refusal.
 
 The built-in server also serves `GET /evidence/<case code>` with the
-stored envelope or `404` for an absent report. It stores the record
-separately from sessions. See [retention](security.md#standalone-reports).
+stored envelope, `404` for an absent report, or `400` for a path that is
+not a case code. It stores the record separately from sessions. See
+[retention](security.md#standalone-reports) and
+[server.md](server.md#api-reference).
 
 ### GET /health
 
@@ -827,6 +829,8 @@ lists them all in order and holds what a runner needs:
 
 | Key | Meaning |
 |---|---|
+| `name` | The name of the fixture set, `agent-strace collector contract` |
+| `spec` | The URL of this page |
 | `version` | The contract version the fixtures test |
 | `request_headers` | Headers every request sends. `{credential}` is the receiver's key, `{fixture}` the fixture name and `{step}` the step number from 1 |
 | `request_id_pattern` | What a response's `X-Request-Id` must match |
@@ -1082,6 +1086,14 @@ in case, as a field it does not know, and fills in a missing `event_id`
 with an ID it makes and a missing `timestamp` with the time it stores the
 line. An update ignores `_unknown_fields`, and a line keeps it (see
 [server.md](server.md#api-reference)).
+
+It serves [standalone reports](#standalone-check-reports), so it also
+refuses their shapes outside `POST /evidence`: a case code as a
+`session_id`, in any letter case, an `upload_tier` of `evidence-only`, and
+an `evidence` object with all four report markers. A create or an update
+gets 400 `invalid_request`, and a line is refused as `invalid_session_id`
+for the case code and `invalid_event` for the two fields. The manifest's
+`optional_refusals` does not name these, and no fixture sends them.
 
 Its Python `http.server` base answers a few errors before it has read the
 request headers, so it cannot see `Agent-Strace-Contract` and sends an HTML

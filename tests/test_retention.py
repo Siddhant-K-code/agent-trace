@@ -25,6 +25,7 @@ from agent_trace.retention import (
     compute_sessions_to_delete,
     delete_sessions,
     get_retention_status,
+    cmd_retention,
     cmd_retention_status,
     cmd_retention_clean,
 )
@@ -109,6 +110,39 @@ class TestParseSimpleYaml(unittest.TestCase):
             _parse_simple_yaml("log_path: logs/#retention.log\n"),
             {"log_path": "logs/#retention.log"},
         )
+
+    def test_line_break_yaml_does_not_have_is_refused(self):
+        # str.splitlines() also ends a line at each of these, so the limit in
+        # the comment was read: max_sessions: 1, which YAML reads as a comment.
+        for code in (0x0B, 0x0C, 0x1C, 0x1D, 0x1E, 0x85, 0x2028, 0x2029):
+            why = ("YAML does not allow it" if code < 0x20
+                   else "YAML 1.1 ends a line at it and YAML 1.2 does not")
+            for text in (
+                f"retention:\n  max_age_days: 30 # x{chr(code)}  max_sessions: 1\n",
+                f"retention:\n{chr(code)}max_sessions: 1\n",
+            ):
+                with self.subTest(character=f"U+{code:04X}", text=text):
+                    with self.assertRaises(ValueError) as caught:
+                        _parse_simple_yaml(text)
+                    self.assertEqual(
+                        str(caught.exception),
+                        f"line 2: remove the U+{code:04X} character; {why}",
+                    )
+
+    def test_byte_order_mark_before_the_first_key(self):
+        # The mark made the first key read as U+FEFF then retention, so
+        # from_dict found no retention block and the floor was 0.
+        text = chr(0xFEFF) + "retention:\r\n  min_age_days: 7\r\n"
+        self.assertEqual(_parse_simple_yaml(text), {"retention": {"min_age_days": 7}})
+        self.assertEqual(RetentionConfig.from_dict(_parse_simple_yaml(text)).min_age_days, 7)
+
+    def test_crlf_cr_and_lf_each_end_a_line(self):
+        for end in ("\r\n", "\r", "\n"):
+            with self.subTest(end=repr(end)):
+                text = end.join(("retention:", "  max_age_days: 30 # x", "  max_sessions: 5", ""))
+                self.assertEqual(_parse_simple_yaml(text), {"retention": {
+                    "max_age_days": 30, "max_sessions": 5,
+                }})
 
 
 # ---------------------------------------------------------------------------
@@ -490,6 +524,29 @@ def _clean_args(store: TraceStore, **overrides) -> object:
     for key, value in overrides.items():
         setattr(args, key, value)
     return args
+
+
+class TestLineBreakInPolicy(unittest.TestCase):
+    def test_clean_refuses_the_policy_and_deletes_nothing(self):
+        # Before, the form feed ended the comment's line, so max_sessions: 1
+        # applied and clean deleted all but the newest session.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = TraceStore(str(Path(tmpdir) / "traces"))
+            kept = {_add_session(store, age_days=age).session_id for age in (3, 2, 1)}
+            policy = Path(tmpdir) / "policy.yaml"
+            policy.write_bytes(b"retention:\n  max_age_days: 30 # x\x0c  max_sessions: 1\n")
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch("sys.stderr", err):
+                rc = cmd_retention(_clean_args(store, retention_command="clean",
+                                               config=str(policy)), out=out)
+            self.assertEqual(rc, 2)
+            self.assertEqual(out.getvalue(), "")
+            self.assertEqual(
+                err.getvalue(),
+                f"[retention] {policy}: line 2: remove the U+000C character; "
+                "YAML does not allow it\n",
+            )
+            self.assertEqual(_left(store), kept)
 
 
 class TestOpenSessionsAreKept(unittest.TestCase):

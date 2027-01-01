@@ -653,6 +653,43 @@ class TestParseCustomRules(unittest.TestCase):
             [("foo", "<foo>"), ("bar", "<bar>")],
         )
 
+    def test_line_break_yaml_does_not_have_keeps_the_later_rules(self):
+        # str.splitlines() ended the line at each of these, so "end:" became a
+        # top-level key that ended the rules list and the secret rule was lost.
+        for code in (0x0B, 0x0C, 0x1C, 0x1D, 0x1E, 0x85, 0x2028, 0x2029):
+            with self.subTest(character=f"U+{code:04X}"):
+                yaml = (
+                    "rules:\n"
+                    "  - pattern: 'acme-[0-9]+'\n"
+                    f"    description: customer IDs{chr(code)}end:\n"
+                    "  - pattern: 'secret-[a-z]+'\n"
+                    "    replacement: '<SECRET>'\n"
+                )
+                rules = _parse_custom_rules(yaml)
+                self.assertEqual(
+                    [(r.pattern.pattern, r.replacement) for r in rules],
+                    [("acme-[0-9]+", "<REDACTED>"), ("secret-[a-z]+", "<SECRET>")],
+                )
+
+    def test_byte_order_mark_before_rules_keeps_them(self):
+        # The mark made "rules:" read as another top-level key, so every
+        # custom rule was dropped.
+        yaml = chr(0xFEFF) + "rules:\r\n  - pattern: 'acme-[0-9]+'\r\n    replacement: '<ACME>'\r\n"
+        self.assertEqual(
+            [(r.pattern.pattern, r.replacement) for r in _parse_custom_rules(yaml)],
+            [("acme-[0-9]+", "<ACME>")],
+        )
+
+    def test_crlf_cr_and_lf_each_end_a_line(self):
+        for end in ("\r\n", "\r", "\n"):
+            with self.subTest(end=repr(end)):
+                yaml = end.join(("rules:", "  - pattern: 'foo'", "    replacement: '<foo>'",
+                                 "settings:", "  pattern: ignored", ""))
+                self.assertEqual(
+                    [(r.pattern.pattern, r.replacement) for r in _parse_custom_rules(yaml)],
+                    [("foo", "<foo>")],
+                )
+
     def test_rules_only_file_parses_all_fields(self):
         yaml = (
             "# custom rules\n"

@@ -12,7 +12,8 @@ The report answers four bounded questions:
 4. What validation facts were recorded after the load?
 
 This is an evidence inventory. It is not an outcome score, a developer score,
-or a causal claim.
+or a causal claim. To see when `AGENTS.md` changed and whether behavior moved
+after it, see [Using agent-strace with AGENTS.md](agents-md-integration.md).
 
 ## Run the public corpus
 
@@ -38,7 +39,16 @@ The corpus includes:
   instruction file read was recorded.
 
 The fixture uses fixed events and timestamps so JSON and Markdown artifacts
-are deterministic for the same command arguments.
+are deterministic for the same command arguments. Every case sets
+`fixture_dir`, so `--workspace` changes nothing here; it applies to cases
+without one. The Markdown file holds this table, trimmed:
+
+```text
+| Case | Loads | Follow | Validation |
+| `draft-release-notes` | 2/0/0/0 | 3/0/0/0 | 1/0/0/0 |
+| `count-release-fixes` | 2/0/0/0 | 1/0/0/0 | 1/0/0/0 |
+| `availability-only-inference` | 1/1/0/0 | 3/0/0/0 | 1/0/0/0 |
+```
 
 ## Case fields
 
@@ -75,7 +85,7 @@ optional fields.
 | `file_read` | `path` glob | An event that reads a matching file, after a load. Shell reads count |
 | `file_write` | `path` glob | An event that writes or edits a matching file, after a load. Shell commands never count |
 | `tool_call` | `tool` | A call to that tool after a load. Names compare case-insensitively |
-| `test` | none | A recorded test command after a load |
+| `test` | none | A test command after a load, in the call's `command`, `cmd` or `script` argument, or an event marked `is_test: true` or `category: "test"` |
 
 The normal `skill` and `should_trigger` fields remain the skill load
 expectation. This avoids a second skill detector or duplicate expectation
@@ -114,8 +124,11 @@ An event writes a file when it is one of these:
   `command`, and OpenCode's `patch` tool uses `patchText`. A `command` list on
   any other tool names no file. The call counts whatever its result says,
   since this report covers recorded actions.
+- An imported Codex `apply_patch` call also writes each file of its
+  `changes` argument.
 
-Shell commands count as reads but never as writes. A file written by
+An MCP tool such as `mcp__filesystem__read_file` is neither a read nor a
+write here. Shell commands count as reads but never as writes. A file written by
 `echo x > RELEASE_NOTES.md` or `sed -i` does not meet a `file_write`.
 
 The path arguments are `file_path`, `path`, `absolute_path`, `filePath`,
@@ -157,7 +170,8 @@ Every load and expected action uses one evidence state.
 
 An inferred instruction entry has `actual: available_load_unobserved` and
 `expectation_met: null`. It does not claim that a client loaded or injected
-the file.
+the file. An expected action is `inferred` when it matched but the only load
+is an inferred instruction, so its order after a load is unknown.
 
 ## Report shape
 
@@ -166,22 +180,31 @@ that declare `instructions` or `expected_actions`.
 
 Each run contains:
 
-- `compliance.loads` for the expected skill and instruction files;
+- `compliance.loads` for the expected skill and instruction files. Each
+  instruction entry also has `observed_loads`, the number of reads, and
+  `violation_facts`, the commands that contradict the file as
+  `postmortem --agents-md` reads it;
 - `compliance.follow.skill` for existing skill follow signals;
 - `compliance.follow.instruction_actions` for expected observable actions;
 - `compliance.validation` for tests, the last linked test result, errors, and
-  session completion after the earliest observed load. It also reports
+  session completion after the earliest observed load. Its `anchor` is
+  `observed_load`, `inferred_instruction_load` or `none`. It also reports
   observed and unavailable result-correlation counts. An observed last test
   result carries `runner_summary`, the runner's own final summary outcome
   read as in [review Validation](review.md#findings);
-- `compliance.analysis` and `compliance.warnings` when malformed or unreadable
-  session evidence prevents a bounded conclusion;
+- `compliance.analysis`, which counts the sessions read and analyzed, and
+  `compliance.warnings`, which names any session whose malformed or
+  unreadable evidence prevents a bounded conclusion;
 - `compliance.evidence_counts` using observed, inferred, missing, and
   unavailable buckets.
 
 Each case and the top-level report contain aggregated load, follow, and
 validation evidence counts. No composite percentage, grade, or verdict is
 produced.
+
+Compliance evidence never changes the exit code. `--fail-on-miss` and
+`--fail-on-false-trigger` gate skill loads only. To gate CI on compliance,
+read `compliance.evidence_counts` from `--format json`.
 
 Unreadable or malformed session evidence is never converted into a missing
 skill load or follow signal. Affected evidence is `unavailable`, and the
@@ -201,8 +224,8 @@ The workflow composes existing analysis instead of defining parallel metrics.
   `agent-strace skills`.
 - Trigger expectations and offline trace replay come from
   `agent-strace skills eval`.
-- Repository context file path matching and instruction violation facts reuse
-  `context-score` and its instruction parsing helpers.
+- Repository context file read matching reuses `context-score`. Instruction
+  violation facts reuse the `postmortem --agents-md` rule.
 
 Use the surfaces together:
 

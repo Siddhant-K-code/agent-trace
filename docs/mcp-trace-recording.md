@@ -41,14 +41,15 @@ agent-strace mcp
 The trace-reader server uses MCP over stdio and exposes tools for listing
 sessions, reading stored events, searching events, summarizing a session, and
 diffing two sessions. It also exposes evidence health and skill adoption
-reports. The server opens the trace store read-only and makes no network calls.
+reports, and the pull request reviewability check (`review`). The server opens
+the trace store read-only and makes no network calls.
 Configure an MCP client to launch `agent-strace mcp` as a local command.
 
 The published MCP server metadata is [`server.json`](https://github.com/Siddhant-K-code/agent-trace/blob/main/server.json), with
 registry name `io.github.Siddhant-K-code/agent-trace` and the PyPI package
 `agent-strace`. The release workflow checks its version against the core
-package. See [MCP server setup](mcp.md) for Claude Code, Copilot CLI, Codex, and
-Gemini CLI configuration.
+package. See [MCP server setup](mcp.md) for Amp, Claude Code, Copilot CLI,
+Codex, and Gemini CLI configuration.
 
 ## Boundaries and risks
 

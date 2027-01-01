@@ -1028,8 +1028,13 @@ check() {
       elif ! has_sessions; then
         echo "::notice::No agent-trace sessions found; posting the PR comment because the disclosure check failed."
       fi
+      approval_record=""
+      if [ "$approvals_mode" = "true" ] && [ -s "$change_record" ]; then
+        approval_record="$change_record"
+      fi
       post_status=0
-      post_out="$(agent-strace --trace-dir "$trace_dir" pr-comment --review "${args[@]}")" || post_status=$?
+      post_out="$(AGENT_STRACE_APPROVAL_RECORD="$approval_record" \
+        agent-strace --trace-dir "$trace_dir" pr-comment --review "${args[@]}")" || post_status=$?
       if [ -n "$post_out" ]; then
         printf '%s\n' "$post_out"
       fi

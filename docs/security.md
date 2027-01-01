@@ -5,6 +5,18 @@ of traces and derived reports: secret redaction at capture time, PII
 anonymization at export time, and privacy-minimized report formats. A policy
 file lets you audit and restrict what the agent is allowed to do.
 
+Use this page to decide what a trace may hold before you record, share or
+collect it, and to check what it does hold:
+
+| Task | Section |
+|---|---|
+| Check what a session would disclose before you share it | [Check a session before sharing it](#check-a-session-before-sharing-it) |
+| Store data as sent, without redaction, and what that changes | [Turning redaction off](#turning-redaction-off) |
+| Check what a collector stored | [Redaction on a collector](#redaction-on-a-collector) |
+| Remove user names, host names and home paths from an export | [Trace anonymization](#trace-anonymization) |
+| Find reads of credential files, or fail CI on them | [Sensitive files](#sensitive-files) |
+| Keep sessions for an investigation, or delete old ones | [Retention and holds](#retention-and-holds) |
+
 Anonymous product telemetry is a separate, default-on data path. Neither client
 sends anything until its one-time notice has been shown or telemetry was
 explicitly enabled. CLI telemetry can be disabled with
@@ -25,7 +37,7 @@ See [Product telemetry](telemetry.md) for the complete schemas and controls.
 
 ## Secret redaction
 
-Strips API keys, tokens, and credentials before they hit disk. The original data is never stored. Redaction is enabled by default for all trace writes. A hook redacts a tool's output before it cuts the output to 1000 characters, or to 500 for a failed call. The cut keeps the start and the end of the output, so stored text can include values printed at the end. Output sent as an object is redacted field by field, then written as JSON and cut. `agent-strace import` also redacts each prompt, response and tool result before it cuts them to their stored length, so a secret that crosses the cut is still removed.
+Strips API keys, tokens, and credentials before they hit disk. The original data is never stored. Redaction is enabled by default for all trace writes, including the session metadata fields `agent_name`, `command`, `attribution` and `tickets`, and what a [collector](server.md#redaction-of-stored-data) stores. A hook redacts a tool's output before it cuts the output to 1000 characters, or to 500 for a failed call. These are the default limits. The [`hook`](commands.md#hook) reference says how to change them. The cut keeps the start and the end of the output, so stored text can include values printed at the end. Output sent as an object is redacted field by field, then written as JSON and cut. `agent-strace import` also redacts each prompt, response and tool result before it cuts them to their stored length, so a secret that crosses the cut is still removed.
 
 ```bash
 # Default: redact before writing traces
@@ -37,13 +49,34 @@ agent-strace record --no-redact -- npx -y @modelcontextprotocol/server-filesyste
 agent-strace setup --no-redact
 ```
 
+For example, a Claude Code session that reads this `.env` file and runs this
+command:
+
+```
+DATABASE_PASSWORD=hunter2
+API_TOKEN=abc123
+LOG_LEVEL=debug
+
+curl -H "Authorization: Bearer abc.def" https://api.example.com/v1?api_key=s3cr3t
+```
+
+stores them in `events.ndjson` as:
+
+```
+"result":"DATABASE_PASSWORD=[REDACTED:sensitive]\nAPI_TOKEN=[REDACTED:sensitive]\nLOG_LEVEL=debug"
+"command":"curl -H \"Authorization: [REDACTED:bearer-token]\" https://api.example.com/v1?api_key=[REDACTED:sensitive]"
+```
+
+and the hook prints `agent-strace: redacted secrets from trace event` on
+stderr for each event it changed.
+
 Detected patterns:
 
 | Secret type | Pattern |
 |---|---|
 | OpenAI API keys | `sk-proj-*`, `sk-svcacct-*`, `sk-admin-*`, `sk-None-*`, and older `sk-*` keys |
 | GitHub tokens | `ghp_*`, `gho_*`, `ghu_*`, `ghs_*`, `ghr_*`, `github_pat_*` |
-| AWS credentials | `AKIA*`, `ASIA*`, `aws_secret_access_key` |
+| AWS credentials | Access key IDs `AKIA*` and `ASIA*`. A secret access key has no prefix, so only its name finds it, as a key-named value or an assignment below, such as `aws_secret_access_key=*` or `AWS_SECRET_ACCESS_KEY: *`. The `aws_secret_access_key = *` line of an INI file such as `~/.aws/credentials` is kept. |
 | Anthropic API keys | `sk-ant-*` |
 | Slack tokens | `xoxb-*`, `xoxp-*`, `xoxa-*`, `xoxr-*` and `xoxs-*` with 10 or more letters, digits or `-` after the prefix. App-level `xapp-*`, rotating app-level `xoxe.xapp-*` and refresh `xoxe-*` tokens with a digit, a `-` and 20 or more letters, digits or `-` after the prefix. Workflow tokens `xwfp-*` with 20 or more letters, digits or `-`. |
 | Stripe keys | Secret and restricted keys `sk_live_*`, `sk_test_*`, `rk_live_*`, `rk_test_*` with 24 or more letters or digits after the prefix. Organization keys `sk_org_*` with 24 or more letters or digits, after an optional short segment such as `live_`. Webhook signing secrets `whsec_*` with 32 or more letters, digits, `+` or `/`, and up to two `=`. Publishable keys (`pk_live_*`, `pk_test_*`) are public and are kept. |
@@ -55,12 +88,12 @@ Detected patterns:
 | Docker Hub tokens | `dckr_pat_` followed by exactly 27 letters, digits, `_` or `-`, and `dckr_oat_` followed by exactly 32 |
 | PyPI API tokens | `pypi-AgE` followed by 50 or more base64url characters |
 | SendGrid API keys | `SG.` followed by exactly 22 `[A-Za-z0-9_-]` characters, `.`, and exactly 43 `[A-Za-z0-9_-]` characters. |
-| JWTs | Three base64 segments separated by `.` |
+| JWTs | Three base64url segments separated by `.`: two that start with `eyJ` and have 10 or more characters after it, then one of 10 or more characters |
 | Bearer tokens | `Bearer\s+[a-zA-Z0-9\-._~+/]+=*` |
-| Connection strings | `postgres://`, `mysql://`, `mongodb://`, `redis://`, `amqp://` |
+| Connection strings | A URL with the scheme `postgres://`, `mysql://`, `mongodb://`, `redis://` or `amqp://`, whole, up to the next white space. Other schemes, such as `postgresql://` and `mongodb+srv://`, keep the URL and hide only a user and password, as a basic-auth URL does. |
 | Basic-auth URLs | `https://user:pass@example.com`, and a password without a user name as in `rediss://:pass@example.com` |
 | URL parameters | In a URL with `://`, the value of a query, fragment or `;` parameter with one of the key names below, such as `?api_key=*`, `#access_token=*` or `jdbc:sqlserver://host;password=*`. A path without a scheme, as in `GET /api?token=*`, is not matched. |
-| Headers in commands | The value of a `-H` or `--header` option whose header has one of the key names below, such as `curl -H "x-api-key: *"`. A shell variable, as in `"Authorization: Bearer $TOKEN"`, is kept. |
+| Headers in commands | The value of a `-H` or `--header` option, also in a group of short options as in `curl -sSH` or written as `--header=`, whose header has one of the key names below, such as `curl -H "x-api-key: *"`. A shell variable, as in `"Authorization: Bearer $TOKEN"`, is kept. |
 | Assignments | The value of `NAME=value`, `setx NAME value` or a `NAME: value` YAML line whose name ends in one of the key names below, as in `DATABASE_PASSWORD=*` in a `.env` file, `export GITHUB_TOKEN="*"`, `docker run -e API_KEY=*`, `kubectl create secret generic db --from-literal=password=*`, `mysql --password=*`, `java -Dspring.datasource.password=*`, `Environment=API_TOKEN=*` in a systemd unit, or `DB_PASSWORD: *` in a compose file. Case, `_`, `-` and `.` in the name do not count. A name whose last word is `pass` or `pwd` after another word, as in `MYSQL_PWD` or `SMTP_PASS`, counts too. `PWD`, `OLDPWD`, `SSH_ASKPASS`, `TOKEN_COUNT`, `MAX_TOKENS`, names that end in a bare `_KEY` such as `APP_KEY`, names whose last word is split or followed by a separator, such as `PASS_WORD` or `API_KEY_`, and git's `user.signingkey`, which names a public key, do not. The name is kept and the whole value becomes `[REDACTED:sensitive]`, or keeps the marker of a token with a pattern of its own, as in `GITHUB_TOKEN=[REDACTED:github-token]`. So that code is kept, as in `connect(password=password)`, a name in capitals counts after white space (real or JSON-escaped), a quote, a backtick, `#` or `:`, or at the start of the text. A name in other case counts only at the start of a line (after a `cat -n` or Claude Code line number and a diff `+` or `-`, as in a removed line `     2→-db_password=*` of a patch); after `:`, as in `grep -n` output; after `--` or `-D` that follows a space, a tab or a line break (real or JSON-escaped), a quote, a backtick or `=`; or after `export`, `declare`, `typeset`, `local`, `readonly`, `set` or `env` and spaces, or `-e`, `--env`, `--build-arg`, `--set`, `--set-string`, `--from-literal` or `Environment` and spaces or `=`, with an optional quote before the name, as in `docker run -e "db_password=*"`. A `NAME: value` line needs a name in capitals at the start of the line, and a value of one word or one quoted string that ends the line or comes before a `#` comment. Kept on such a line: type annotations (`str`, `int`, `float`, `bool`, `bytes`, `dict`, `list`, `Any`, `SecretStr`, the TypeScript `string`, `number` and `boolean`, and `Optional[...]`, `Union[...]`, `Annotated[...]`, `Mapped[...]`, `List[...]`, `Dict[...]`, `list[...]` or `dict[...]`, also after `typing.`), object properties of code characters that end in `,` or `;`, as in `process.env.API_KEY,`, block scalar headers (`\|`, `\|-`, `>-`, `>+2`), `~` and aliases (`*name`). Kept values: an empty value; a shell variable (`$TOKEN`, `${TOKEN}`, `$env:TOKEN`); `%TOKEN%`; a command, template or placeholder that ends in its closing text, with punctuation after it: `$(...)`, a backtick, `${{ secrets.X }}`, `{{ x }}` and `<your-key>`, so `"<abc>def"` is redacted, while a value without quotes may close later on its line, as in `TOKEN=$(gh auth token)`, and an assignment inside the command is still read, with its value cut at the closing text, as in `TOKEN=$(env API_KEY=* gettoken)`, up to four levels deep; `${TOKEN:?message}` (but not `${TOKEN:?}hunter2`); a lookup of one word (`os.environ[...]`, `os.getenv(...)`, `process.env.TOKEN`); a placeholder (`{key}`, `%s`, `%d`, `%r`, also with a name as in `%(name)s`, `%(name)d`, `%(name)r` or `%(a.b)s`); a mask (`***`); a marker; `true`, `false`, `yes`, `no`, `on`, `off`, `null`, `none`, `0` and `1`; and a default whose value is kept, up to four deep, as in `${GH_TOKEN:-$(gh auth token)}`. `${TOKEN:-hunter2}` and `${TOKEN:-$(cmd)}hunter2` are redacted. A quoted value is empty when the text just before the name ends in its opening quote, as in `"TOKEN="` in a JSON list, or when what follows the opening quote starts like code after a closed string: spaces or tabs and then one of `+ . , ; ) ] } % \| &`, or one of `, ; ) ] }` and then white space or the end of the text, as in `"export TOKEN=" + token` in code. So `export PASSWORD=" ;x"`, `" &x"`, `") x"` and `")` at the end of the text are kept too. Quotes earlier on the line do not count, so `x = "a TOKEN="hunter2` is redacted. Not matched: `NAME = value` with spaces around `=`, as in INI and TOML files; lowercase YAML keys such as `password: *`; YAML values of more than one word, as in `PASSWORD: correct horse`; a password on a `NAME: value` line that is not in quotes and holds a quote, a backtick or a JSON escape, which cuts the word short, as in `PASSWORD: ab'cd` or `PASSWORD: ab"cd`; YAML block scalars, whose value is on the lines below; Kubernetes `name:` and `value:` lines; JSON text such as `"API_KEY": "*"`; Dockerfile `ENV NAME value` and csh `setenv NAME value`; options with a space or one dash, as in `--password *` or `-token=*`, and `terraform -var 'db_password=*'`; a lowercase name after a lead that follows a JSON-escaped line break, as in `\nexport db_password=*` in JSON text; ADO.NET connection strings without `://`, as in `Server=db;User Id=sa;Password=*`; a literal fallback after a lookup, as in `os.environ.get('X') or '*'`, `os.getenv('X', '*')` or `process.env.X \|\| '*'`, though a fallback in a provider's format, such as a GitHub token, is still caught by that provider's pattern; PowerShell `$env:NAME = "*"` with spaces; fish `set -x NAME *`; and an assignment more than four levels deep in kept values, as in `TOKEN=$(:TOKEN=$(:TOKEN=$(:TOKEN=$(:TOKEN=$(:API_KEY=*)))))`. A value without quotes ends at the first space, so `AUTHORIZATION=Basic abc` keeps `abc`, and so does a value with spaces as `env` prints it. A value in double quotes ends at the end of its line, so the rest of `TOKEN="a` and a second line `b"` is kept, and a JSON-escaped one (`\"...\"`) also ends at a bare `"`, so `TOKEN=\"abc"def\"` keeps `def`. |
 | `key-` values | `key-` followed by 16 or more letters or digits |
 | `token-` values | `token-` followed by 16 or more letters or digits |
@@ -70,15 +103,112 @@ Detected patterns:
 
 In the Python decorator, keywords collected by a `**kwargs` parameter are stored as an object, so a key-named keyword such as `password` is redacted. A dict passed as one argument is stored as repr text, so its keys are not matched.
 
-Redacted values become typed markers such as `[REDACTED:openai-key]`, `[REDACTED:bearer-token]`, or `[REDACTED:sensitive]`. The provider keys above use `stripe-key`, `stripe-webhook-secret`, `google-api-key`, `gitlab-token`, `npm-token`, `huggingface-token`, `vault-token`, `docker-token`, `pypi-token` and `sendgrid-key`. Slack tokens use `slack-token`. A provider prefix inside a longer word, such as `risk_live_` or `xnpm_`, is not matched. A `-` before a prefix does not stop a match, as in `x-sk_live_*` or a removed diff line, except before the short prefixes `AIza`, `npm_`, `hf_`, `ASIA`, `hvs.`, `hvb.`, `hvr.`, `xapp-`, `xwfp-`, `xoxe` and `SG.`, which can appear by chance after a `-` inside other tokens. A token right after another one, with nothing between them, as when two keys are printed together, is hidden too, and each gets its own marker, as in `[REDACTED:npm-token][REDACTED:huggingface-token]`. This only adds to what the patterns above hide. Where one of them already hides both tokens, as the value of a `Bearer` token or of a sensitive assignment, its marker is kept. The first token is matched only where it would be matched alone, so an `npm_*` token after `x` and an `hf_*` token after that are both kept. A header option, an assignment, or a URL with a password or a sensitive parameter right after a token is hidden too, where the token could end before it: where the token's body takes its start, as the `-H` of `-H 'Authorization: *'` or the option and name of `--password=*`, and where it keeps a token of fixed length from ending. The token keeps its marker and the value gets the marker of its own pattern, as in `[REDACTED:vault-token]=[REDACTED:sensitive]`. When the token's body before the context is shorter than the token's shortest body, the context is not read there, as before. Events with redaction are marked with `"redacted": true`. See [ADR-0007](https://github.com/Siddhant-K-code/agent-trace/blob/main/ADRs/0007-heuristic-redaction.md) for design rationale.
+Redacted values become typed markers such as `[REDACTED:openai-key]`, `[REDACTED:bearer-token]`, or `[REDACTED:sensitive]`. The provider keys above use `stripe-key`, `stripe-webhook-secret`, `google-api-key`, `gitlab-token`, `npm-token`, `huggingface-token`, `vault-token`, `docker-token`, `pypi-token` and `sendgrid-key`. Slack tokens use `slack-token`. The other patterns use `github-token`, `aws-access-key`, `anthropic-key`, `jwt`, `connection-string`, `basic-auth`, `api-key` (for `key-` values), `token` (for `token-` values), `hex-token` and `private-key`, and key-named values, URL parameters, headers in commands and assignments use `sensitive`. A provider prefix inside a longer word, such as `risk_live_` or `xnpm_`, is not matched. A `-` before a prefix does not stop a match, as in `x-sk_live_*` or a removed diff line, except before the short prefixes `AIza`, `npm_`, `hf_`, `ASIA`, `hvs.`, `hvb.`, `hvr.`, `xapp-`, `xwfp-`, `xoxe` and `SG.`, which can appear by chance after a `-` inside other tokens. A token right after another one, with nothing between them, as when two keys are printed together, is hidden too, and each gets its own marker, as in `[REDACTED:npm-token][REDACTED:huggingface-token]`. This only adds to what the patterns above hide. Where one of them already hides both tokens, as the value of a `Bearer` token or of a sensitive assignment, its marker is kept. The first token is matched only where it would be matched alone, so an `npm_*` token after `x` and an `hf_*` token after that are both kept. A header option, an assignment, or a URL with a password or a sensitive parameter right after a token is hidden too, where the token could end before it: where the token's body takes its start, as the `-H` of `-H 'Authorization: *'` or the option and name of `--password=*`, and where it keeps a token of fixed length from ending. The token keeps its marker and the value gets the marker of its own pattern, as in `[REDACTED:vault-token]=[REDACTED:sensitive]`. When the token's body before the context is shorter than the token's shortest body, the context is not read there, as before. Events with redaction are marked with `"redacted": true`. See [ADR-0007](https://github.com/Siddhant-K-code/agent-trace/blob/main/ADRs/0007-heuristic-redaction.md) for design rationale.
 
 The cases for these patterns are also in a language-neutral file, [`tests/fixtures/redact/secret-patterns.json`](https://github.com/Siddhant-K-code/agent-trace/blob/main/tests/fixtures/redact/secret-patterns.json), so any other implementation of them can be tested against the same cases as agent-strace: a port to another language, a collector, or a pre-commit check. Fetch it at a pinned commit. Each case gives an input and its exact redacted output, and some cases give text that must be kept. Each pattern is marked `high` confidence (a documented prefix, or a PEM private key BEGIN line) or `heuristic` (key and variable names, URL and command shapes, generic shapes). It also lists the lookarounds, backreferences and conditionals that the pattern's Python code uses, which engines without lookaround support, such as RE2, lack. The test suite runs every case against the Python redaction. See the [fixture README](https://github.com/Siddhant-K-code/agent-trace/blob/main/tests/fixtures/redact/README.md) for the format.
 
 For capture without prompts, responses, or tool input and output, use `agent-strace hook --metadata-only`, which `setup --managed` configures. See [Platform-team install](platform-install.md).
 
-Hook sessions also record the redaction mode on each `session_start` event, as `"redaction": "on"` or `"off"`, and so do sessions built by `agent-strace import` from Copilot `events.jsonl` files, Codex rollouts, Claude Code Action execution files and Amp thread exports. [`agent-strace health`](commands.md#health) reports that mode and the number of redacted events. Older traces and other capture paths do not record the mode, and health reports it as not recorded. The `redacted` flag is set only when redaction changed something, so zero redacted events does not prove that redaction was on.
+Hook sessions also record the redaction mode on each `session_start` event, as `"redaction": "on"` or `"off"`, and so do sessions built by `agent-strace import` from Copilot `events.jsonl` files, Codex rollouts, Claude Code Action execution files and Amp thread exports. [`agent-strace health`](commands.md#health) reports that mode, the number of redacted events, and whether the session metadata was redacted. Older traces and other capture paths do not record the mode, and health reports it as not recorded. The `redacted` flag is set only when redaction changed something, so zero redacted events does not prove that redaction was on.
 
 Claude Code, Codex and Copilot CLI hooks also record the setup a session started with: names, versions and digests of instruction files, skills, plugins, hook settings and MCP servers, including your own user-level ones. Content, paths outside the repository, and MCP server arguments, environment and URLs are not recorded. See [Recorded setup](commands.md#recorded-setup).
+
+### Turning redaction off
+
+Redaction stays on unless one of these turns it off:
+
+- `record --no-redact` or `record-http --no-redact`, for that recording.
+- `setup --no-redact`, which sets `AGENT_TRACE_NO_REDACT=1` for the hooks it
+  writes. `setup --managed` refuses it, and `hook --metadata-only` always
+  redacts.
+- `AGENT_TRACE_NO_REDACT` or `AGENT_STRACE_NO_REDACT` set to `1`, `true` or
+  `yes`, in any case, in the environment of the process that writes the
+  trace: a hook, `record`, `import` or `agent-strace server`. Any other value
+  leaves redaction on.
+
+With redaction off, secrets are stored as the tool printed them. Sessions
+that record their redaction mode record `"redaction": "off"`, and `health` and
+`share --dry-run` show it:
+
+```
+$ agent-strace health 33333333
+Evidence health: partial
+Session:   33333333-cccc-4d
+...
+Redaction: off (recorded at session start)
+Redacted:  0 of 10 events
+```
+
+`export --anonymize` does not look for secrets again, so an anonymized export
+of such a session still holds them. Only `--relative-tags` checks the export
+for secrets. A collector that runs without `AGENT_TRACE_NO_REDACT` still
+redacts what it stores.
+
+### Check a session before sharing it
+
+These commands read the local store and show what a session holds without
+printing its content:
+
+- `agent-strace health SESSION` shows whether redaction was on and how many
+  events it changed.
+- `agent-strace share SESSION --dry-run` counts what a packet would include,
+  such as commands, paths and tool results, and how many content-rich events
+  were redacted. Add `--include-content` to count for a full replay.
+- `agent-strace export SESSION --anonymize --dry-run` counts the user names,
+  host names, email addresses and home paths an anonymized export replaces.
+
+For the session in the `.env` example above:
+
+```
+$ agent-strace health 11111111
+...
+Redaction: on (recorded at session start)
+Redacted:  3 of 10 events
+
+$ agent-strace share 11111111 --dry-run
+Share disclosure preview (dry run): no HTML written or opened.
+Session: 11111111-aaaa-4b
+Mode: minimized
+...
+Redaction: on
+Anonymization: not_needed_content_omitted
+...
+  content-rich events:             8
+  minimized content-rich events:   8
+  redacted events:                 3
+  unredacted content-rich events:  5
+  sensitive-field warnings:        0
+```
+
+Unredacted content-rich events hold content that redaction did not change.
+That is not proof of a leak, but redaction is heuristic, so read them before
+you share a full replay or an export. [`audit`](#sensitive-files) also lists the
+credential files the session read.
+
+### Redaction on a collector
+
+`agent-strace server` redacts each event's `data` and four session metadata
+fields before it stores them, with the same patterns, whatever the client did.
+See
+[Redaction of stored data](server.md#redaction-of-stored-data). To check a
+collector's store, point the CLI at its storage directory:
+
+```
+$ agent-strace --trace-dir /srv/agent-traces health 44444444
+...
+Redaction: not recorded (this trace does not show whether redaction was on)
+Redacted:  1 of 1 events, plus session metadata
+```
+
+This client sent no `session_start` event, so the mode is not recorded. The
+count is of events marked redacted, by the client or by the collector.
+Markers in the store, such as `[REDACTED:sensitive]`, show where values were
+removed. Zero markers does not prove redaction was on: a collector started
+with `AGENT_TRACE_NO_REDACT=1` stores data as sent. To test another
+implementation of the patterns, such as a collector in another language, use
+the shared
+[fixture](https://github.com/Siddhant-K-code/agent-trace/blob/main/tests/fixtures/redact/secret-patterns.json)
+described above.
 
 ### Choosing what survives metadata omission
 
@@ -115,7 +245,7 @@ project, and a public commit ID names its repository, which is why
 A `matched` report also adds the GitHub repository ID, run ID, attempt,
 event and CI outcome.
 `--github-run` sends one `GET` to `https://api.github.com`, even with
-`--dry-run`. It sends `GITHUB_TOKEN`, or `GH_TOKEN` when that is unset,
+`--dry-run`. It sends `GITHUB_TOKEN`, or `GH_TOKEN` when that is unset or empty,
 and never reads the credentials `gh` stores. It follows a redirect only on
 that origin, so the token goes nowhere else. The run URL, repository name
 and token are not uploaded, printed or written to the ledger.
@@ -139,7 +269,7 @@ file integrity checks alone cannot authenticate the producer.
 
 ### Claude Code pytest errors
 
-A local Claude Code Bash failure can spend most of the 500-character
+A local Claude Code Bash failure can spend most of the default 500-character
 preview on pytest setup. With default redaction enabled the hook can
 replace a recognized banner with `[pytest header omitted]` and keep the
 failure and its summary. This can include source lines and values beyond
@@ -207,7 +337,7 @@ from agent_trace.masking import mask_event_data
 sanitised = mask_event_data(event.data)
 ```
 
-Masked by default: email addresses, phone numbers, credit card numbers, US Social Security Numbers, AWS ARNs.
+Masked by default, with `[MASKED]`: email addresses, phone numbers, credit card numbers, US Social Security Numbers, and the 12-digit account ID in AWS ARNs. Public IPv4 addresses are masked only with `MaskingConfig(mask_public_ips=True)` from the same module, passed as the second argument. `mask_event_data()` redacts secrets first, with the patterns above.
 
 Values under personal-data key names such as `email`, `phone`, `user_id`, `ssn` or `credit_card` are replaced whole. If the value is a list or object, every string in it is replaced, at any depth. Numbers, booleans and `null` are kept.
 
@@ -225,11 +355,49 @@ agent-strace export SESSION_ID --anonymize --dry-run
 agent-strace export SESSION_ID --anonymize --output trace-anon.json
 ```
 
+`--anonymize` writes one JSON file, to `--output` or to
+`session-<12-character session ID>-anon.json`. `--format ocsf` and
+`--format atif` write their own format, anonymized. Export refuses
+`--anonymize` with `--format aw-session`, `autofa` or `task`, and with
+`--scores`, `--metrics` or `--backend`, which send the session as recorded.
+
 Anonymized by default:
 - Home directory paths → `~/relative/path`
 - Hostnames → `<hostname>`
 - OS usernames → `<user>`
 - Email addresses → `<email>`
+
+Recorded code states and working trees (`code_state` and `working_tree` in
+event data) are left out of the export, since a commit ID can name a public
+repository. Secrets are not looked for again, so a session captured with
+[redaction off](#turning-redaction-off) keeps them. Only `--relative-tags`
+checks for them.
+
+For example, a session that `alice` recorded on `alices-mbp.local`, exported
+on a machine whose home is `/home/dev`:
+
+```
+$ agent-strace export 22222222 --anonymize --dry-run
+Anonymizing session 22222222-bbbb-4c...
+
+Would redact:
+    2 email addresses
+    3 home directory paths
+    2 hostname
+    4 username
+```
+
+| Recorded | Exported |
+|---|---|
+| `/Users/alice/app/config.py` | `~/app/config.py` |
+| `ls /home/dev/app` | `ls ~/app` |
+| `alice@alices-mbp app % make` | `<user>@<hostname> app % make` |
+| `built by Alice Example` | `built by <user>` |
+| `mail dev@example.org` | `mail <email>` |
+| `C:\Users\alice\AppData` | `~\AppData` |
+
+The session's `attribution` becomes `"os_user": "<user>"`, `"hostname":
+"<hostname>"`, `"git_author": "<user>"` and `"git_author_email": "<email>"`.
 
 The rules also apply to the exported session metadata. In `attribution`,
 `actor_id`, `engineer_id`, `user_id`, `git_author`, and `os_user` are
@@ -271,15 +439,28 @@ and in home paths, and a shorter user name of the machine that runs the
 export only in home paths. The first label of a host name is replaced from 3
 characters.
 
-Add custom patterns via `.agent-strace/anonymize.yaml`:
+Add custom patterns in `.agent-strace/anonymize.yaml` (or `.yml`) in the
+current directory, or in a file named with `--anonymize-config FILE`, which is
+read first:
 
 ```yaml
 rules:
   - pattern: "ACME Corp"
     replacement: "<company>"
-  - pattern: "192\\.168\\.\\d+\\.\\d+"
+  - pattern: '192\.168\.\d+\.\d+'
     replacement: "<internal-ip>"
 ```
+
+The first of these files that exists is used. Each `pattern` is a Python
+regular expression, read as written: backslashes are not YAML escapes, so
+write `\.` in single quotes, not `"\\."`. A rule without `replacement` uses
+`<REDACTED>`, and a pattern that is not a valid regular expression is
+skipped. With these rules, `ACME Corp staging at 192.168.1.5` is exported as
+`<company> staging at <internal-ip>`. A `--anonymize-config` file that does
+not exist is skipped without a message. The summary lists each custom rule
+that matched, as `custom: <pattern>` or as the rule's `description`, so a
+missing line means that the rule matched nothing or that the file was not
+read. `--anonymize-config` cannot be combined with `--relative-tags`.
 
 ### Number repeated identifiers
 
@@ -391,7 +572,7 @@ integrity references. Source traces remain unchanged.
 
 ## Policy files
 
-Audit and restrict what the agent is allowed to do. Exits 1 on violations — usable in CI.
+Audit and restrict what the agent is allowed to do. `audit` exits 1 on violations, so it can gate CI. It lists [sensitive files](#sensitive-files) the session read or edited even without a policy, but they do not change the exit code.
 
 ```bash
 agent-strace audit                          # latest session, no policy required
@@ -421,6 +602,56 @@ Glob patterns support `**` as a recursive wildcard. File read policy applies to 
 
 A path's `.`, `..` and repeated slashes are resolved as text before a rule matches it, without reading the file system or following symlinks, so `src/lib/../a.py`, `src/./a.py` and `src//a.py` are all matched as `src/a.py`. An allow rule matches the resolved path, and a deny rule or the [sensitive-file check](commands.md#audit) matches the path as written or resolved. A deny rule and the sensitive-file check also read a leading drive letter, `~` or `scheme://` start as an ordinary folder. A `--policy` file that is missing, can't be read or is not a JSON object is an error, and `audit`, `policy backtest`, `policy coverage`, `compliance-report` and `watch` exit 2; `watch` checks a policy that its `--config` file names the same way. With no `--policy`, `audit` and `watch` still treat a missing `.agent-scope.json` as no policy. A `--policy` that names a pipe, such as `<(jq ...)`, waits until something writes to it in `audit`, `policy backtest` and `policy coverage`. `watch` reads its policy once, at startup, and only from a regular file, so it refuses a pipe with exit 2; restart watch to apply an edit to the policy. `compliance-report` reads only a regular file.
 
+### Sensitive files
+
+`audit` flags each read or edit of a file that commonly holds credentials, or
+that controls capture, at any depth, with or without a policy. The list covers
+environment files (`.env`, `.env.*`, `*.env`, `.envrc`, a process's
+`/proc/<pid>/environ`), secrets files, keys and keystores (`*.pem`, `*.key`,
+`.ssh/*`, `id_rsa`, `.gnupg/*`), cloud and infrastructure credentials
+(`.aws/credentials`, the Azure CLI token caches, `.config/gcloud/*`,
+`.kube/config`, `.docker/config.json`, `.vault-token`, `*.tfstate`, Terraform
+CLI credentials), Git and registry credentials (`.git-credentials`,
+`.config/gh/hosts.yml`, `.netrc`, `.npmrc`, `.pypirc`, Cargo and RubyGems
+credentials), `.pgpass`, `.github/workflows/*`, and the agent hook and
+agent-strace config files. [`audit`](commands.md#audit) lists every pattern.
+A shell command such as `cat .env` is checked as a command, not as a file
+read.
+
+For the session in the [`.env` example](#secret-redaction), run where no
+`.agent-scope.json` exists:
+
+```
+$ agent-strace audit 11111111
+
+AUDIT: Session 11111111-aaa (10 events, 4 tool calls) (no policy file)
+
+⚠️  No policy (5):
+  Read /home/dev/app/.env  (no file read policy)
+  ...
+
+🔐 Sensitive files accessed (2):
+  Read /home/dev/app/.env  (event #2)
+  Read /home/dev/.aws/credentials  (event #6)
+```
+
+This exits 0. To fail CI on such reads, deny them in the policy. With the
+policy file above, and `git log` added to `commands.allow`, the same session
+exits 1:
+
+```
+$ agent-strace audit 11111111 --policy .agent-scope.json
+...
+❌ Violations (3):
+  Read /home/dev/app/.env  ← denied by files.read.deny
+  Network access api.example.com  ← denied by network.deny_all
+  Read /home/dev/.aws/credentials  ← not in files.read.allow
+```
+
+The same list decides which file reads are recorded without a `sha256`, which
+files a recorded code state lists without a blob ID, and which changed files
+`review` counts without naming them.
+
 ### Auto-generate a policy from traces
 
 ```bash
@@ -433,6 +664,10 @@ agent-strace policy --output .agent-scope.json
 # Observe a specific set of sessions
 agent-strace policy SESSION_ID [SESSION_ID ...] --output .agent-scope.json
 ```
+
+`agent-strace policy` is short for `agent-strace policy generate`. To test a
+policy on recorded sessions before you enforce it, use `policy backtest`,
+`policy diff` and `policy coverage`; see [`policy`](commands.md#policy).
 
 ---
 
@@ -477,6 +712,33 @@ stored locally in `.agent-traces/rbac.json` by default.
 
 ---
 
+## Retention and holds
+
+`agent-strace retention clean` deletes old sessions by age, count or size, set
+in the `retention` section of `.agent-strace.yaml` or with flags. It never
+deletes an open session. The optional `min_age_days` floor keeps every session
+younger than it, and a hold keeps chosen sessions for an investigation. In
+this store of three sessions, the hold keeps the oldest and
+`--max-sessions 1` keeps the newest:
+
+```
+$ agent-strace retention hold add 55555551-eeee-4f --reason "incident 7"
+Added hold e8c5857e116c449db4781eaf55a77d41
+$ agent-strace retention clean --dry-run --max-sessions 1
+Would delete: 1 session(s) (0.0 MB)
+  55555552-eeee-4f
+Kept: 1 held, 0 below the retention floor
+```
+
+`hold add` takes whole session IDs, as `agent-strace list` shows them, or an
+inclusive UTC range of start dates with `--since` and `--until`. Each add and
+release is appended, with its reason, to `retention-holds.ndjson` in the trace
+store, so keep sensitive details out of reasons. Holds and the floor apply only
+to `retention clean`. They cannot prevent manual deletion or tenant erasure.
+See [`retention`](commands.md#retention) for every setting.
+
+---
+
 ## Local config and credential files
 
 agent-strace keeps a few small JSON files that several processes can update
@@ -486,6 +748,7 @@ at once, for example a hook and a CLI command:
 |---|---|
 | `~/.agent-strace/auth.json` | Per-server CLI tokens from the deprecated `agent-strace auth login`. Only the deprecated `auth` commands read it, and `login` does not move its tokens to `push.json`. An existing file is left in place and is safe to delete |
 | `~/.agent-strace/push.json` | This machine's collector key and project choices from `agent-strace login`, mode `0600`, lock wait 2 s |
+| `~/.agent-strace/push-pending.json` | New hook sessions waiting for an [automatic upload](push-files.md), with store and project paths and no key or session content, mode `0600`, lock wait 0.1 s for a hook and 1 s for the upload worker |
 | `.agent-traces/push-ledger.json` | What `agent-strace push` has confirmed at each collector, with no key and no session content, mode `0600`, lock wait 2 s for the whole run |
 | `~/.agent-strace/telemetry.json` | Telemetry preference, anonymous ID, current analytics session, and whether the research invite was shown (path can be set with `AGENT_STRACE_TELEMETRY_CONFIG`) |
 | `~/.agent-strace/update.json` | The [update check](#update-check) cache: the latest version, when it was checked, whether the check is on, and which one-time lines were shown. Beside `telemetry.json`, mode `0600`, lock wait 0.1 s for a notice and 2 s otherwise |

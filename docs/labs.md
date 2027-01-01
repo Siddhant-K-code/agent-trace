@@ -69,7 +69,7 @@ time or as the latest session. For review, capture with
 
 | Command | What it does |
 |---|---|
-| [`context-score`](commands.md#context-score) | Efficiency stats across AGENTS.md or CLAUDE.md versions |
+| [`context-score`](commands.md#context-score) | Efficiency stats across AGENTS.md, CLAUDE.md or GEMINI.md versions |
 | [`skills`](skills.md) | Skill availability, loads and follow signals |
 | [`skills-eval`](skills-eval.md) | Same as `skills eval`. Deprecated: use `skills eval` |
 | [`compaction`](compaction.md) | Context compaction events |
