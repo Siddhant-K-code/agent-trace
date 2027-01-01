@@ -134,6 +134,24 @@ class TestUncoveredFailures(_StoreCase):
         self.check("partial", ("pytest test_a.py", 1, {"workdir": "/work/other"}),
                    ("pytest test_b.py", 0, {"workdir": "/work/other"}))
 
+    def test_a_runner_behind_a_wrapper_or_in_bash_c_is_compared(self):
+        # The wrapper and the shell exit with the runner's status, so a pass
+        # that left out failed tests keeps the failure open.
+        for passed in (
+            "timeout 600 pytest tests/test_a.py",
+            "env CI=1 pytest tests/test_a.py",
+            "bash -c 'pytest tests/test_a.py'",
+            "timeout 60 bash -lc 'pytest tests/test_a.py -q'",
+        ):
+            with self.subTest(passed=passed):
+                self.check("partial", ("pytest tests/test_a.py tests/test_b.py", 1), (passed, 0))
+        self.check("present", ("pytest tests/test_a.py", 1), ("bash -c 'pytest tests/'", 0))
+        # A script that takes arguments selects tests that are not known.
+        self.check("present", ("pytest tests/test_a.py tests/test_b.py", 1),
+                   ("bash -c 'pytest \"$1\"' _ tests/test_a.py", 0))
+        # A cd in the script moves only the shell that runs it.
+        self.check("partial", ("pytest test_a.py", 1), ("bash -c 'cd api'", 0), ("pytest test_b.py", 0))
+
     def test_later_passes_add_up(self):
         both = ("pytest a.py b.py", 1)
         self.check("present", both, ("pytest a.py", 0), ("pytest b.py", 0))

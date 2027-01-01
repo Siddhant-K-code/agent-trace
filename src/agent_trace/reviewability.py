@@ -181,6 +181,7 @@ from .session_outcome import retry_evidence, tool_result_status as _result_statu
 from .validation_commands import (
     _VALIDATION_PREFIXES as _VALIDATION_PREFIXES,
     ShellShape as _ShellShape,
+    run_shape as _run_shape,
     segment_label as _segment_label,
     shell_shape as _shell_shape,
 )
@@ -989,7 +990,7 @@ def _app_generated(event: TraceEvent) -> bool:
 def classify_validation(command: str) -> list[tuple[str, str]]:
     """Return ``(label, kind)`` for each known test or check in a command."""
     found: list[tuple[str, str]] = []
-    for segment in _shell_shape(command).segments:
+    for segment in _run_shape(command).segments:
         label = _segment_label(segment)
         if label and label not in found:
             found.append(label)
@@ -1055,7 +1056,7 @@ def runner_summaries(command: str, result: TraceEvent | None) -> dict[str, str]:
     so its summary cannot belong to another run. Labels come from the same
     mapping as the Validation finding.
     """
-    labels = [label for label, _ in filter(None, map(_segment_label, _shell_shape(command).segments))]
+    labels = [label for label, _ in filter(None, map(_segment_label, _run_shape(command).segments))]
     return {
         label: summary for label, summary in summary_evidence(labels, result).items()
         if isinstance(summary, str)
@@ -1650,7 +1651,7 @@ def _validation(
             writes.extend((key, _normalise_path(path, cwd)) for path in paths)
             shell_calls += 1
             selected = selections.read(event, command)
-            shape = _shell_shape(command)
+            shape = _run_shape(command)
             for segment in shape.segments:
                 runner = _segment_label(segment)
                 if runner and runner[0] in test_transitions.RUNNERS:

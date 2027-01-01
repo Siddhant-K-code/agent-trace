@@ -13,14 +13,14 @@ from .models import EventType, TraceEvent
 from .revision_evidence import revisions_for
 from .session_outcome import tool_result_status
 from .session_paths import command_text, runs_command
-from .validation_commands import segment_label, shell_shape
+from .validation_commands import run_shape, segment_label
 from .verification import _inspection, verification_for
 
 
 def _check_count(call: TraceEvent) -> int:
     count = 0
     if runs_command(call):
-        for words in shell_shape(command_text(call)).segments:
+        for words in run_shape(command_text(call)).segments:
             runner = segment_label(words)
             if runner and runner[1] in ("test", "check") and not _inspection(runner[0], words):
                 count += 1
