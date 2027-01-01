@@ -593,14 +593,16 @@ def merge_queue_branch(branch: str) -> str:
 
 
 def merge_queue_head_ref(
-    branch: str, *, opener: Callable[..., Any] | None = None
-) -> str:
+    branch: str, *, opener: Callable[..., Any] | None = None, offline: bool = False,
+) -> str | None:
     """Return the head branch of the pull request a merge queue job tests.
 
     Returns "" when :func:`merge_queue_branch` finds no merge queue branch or
     the job is not a GitHub Actions job. Reads
     ``GET /repos/{GITHUB_REPOSITORY}/pulls/{N}`` with ``GITHUB_TOKEN`` or
     ``GH_TOKEN``. Raises PRCommentError when the pull request cannot be read.
+    With *offline*, as in a dry run, returns None where it would send that
+    request.
     """
 
     number = merge_queue_pull_request(merge_queue_branch(branch))
@@ -610,6 +612,8 @@ def merge_queue_head_ref(
     if not _valid_project(project, "github"):
         raise PRCommentError("GITHUB_REPOSITORY is not an owner/repo name")
     api_url = _validate_api_url(os.environ.get("GITHUB_API_URL", "") or DEFAULT_GITHUB_API_URL)
+    if offline:
+        return None
     token, _ = _platform_token("github")
     data = _request_json(
         "GET", f"{api_url}/repos/{project}/pulls/{number}", token,
@@ -623,7 +627,7 @@ def merge_queue_head_ref(
 
 
 def resolve_merge_queue_branch(
-    branch: str, *, prog: str, opener: Callable[..., Any] | None = None
+    branch: str, *, prog: str, opener: Callable[..., Any] | None = None, offline: bool = False,
 ) -> str:
     """Return the branch to link sessions by in a GitHub merge queue job.
 
@@ -631,19 +635,28 @@ def resolve_merge_queue_branch(
     merged. When that cannot be read, a warning is written and the merge
     queue branch is returned: :func:`reviewability.link_by_changed_files`
     treats it as unknown, so sessions are linked by the files the pull
-    request changes. Outside a merge queue job *branch* is returned.
+    request changes. With *offline*, as in a dry run, the pull request is
+    not read: a line says so and the merge queue branch is returned.
+    Outside a merge queue job *branch* is returned.
     """
 
     queue = merge_queue_branch(branch)
     if not queue:
         return branch
+    number = merge_queue_pull_request(queue)
     try:
-        ref = merge_queue_head_ref(queue, opener=opener)
+        ref = merge_queue_head_ref(queue, opener=opener, offline=offline)
     except PRCommentError as exc:
         sys.stderr.write(
             f"{prog}: cannot read the head branch of pull request "
-            f"#{merge_queue_pull_request(queue)} in the merge queue: {exc}. "
+            f"#{number} in the merge queue: {exc}. "
             "Sessions are linked by the files it changes, not by branch.\n"
+        )
+        return queue
+    if ref is None:
+        sys.stderr.write(
+            f"{prog}: the head branch of pull request #{number} in the merge queue is not "
+            "read in a dry run. Sessions are linked by the files it changes, not by branch.\n"
         )
         return queue
     return ref or queue
@@ -1449,6 +1462,8 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
     rev_range = getattr(args, "commits", "") or ""
     ci_checks = bool(getattr(args, "ci_checks", False))
     coverage_path = getattr(args, "coverage", "") or ""
+    # A dry run sends no request: each read that needs one is skipped, with a line saying so.
+    dry_run = bool(getattr(args, "dry_run", False))
     review_exit = 0
     lead = None
 
@@ -1489,7 +1504,7 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
 
     branch = current_branch()
     if platform == "github":
-        branch = resolve_merge_queue_branch(branch, prog="pr-comment")
+        branch = resolve_merge_queue_branch(branch, prog="pr-comment", offline=dry_run)
     try:
         review_section = ""
         if review:
@@ -1516,9 +1531,12 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
                 external=external, disclosure=disclosure, use_entire=use_entire,
                 from_note=from_note, rev_range=rev_range, prog="pr-comment",
                 changed_files=changed, strict_links=strict,
-                ci=read_ci(rev_range=rev_range, prog="pr-comment") if ci_checks else None,
+                ci=read_ci(rev_range=rev_range, prog="pr-comment", offline=dry_run) if ci_checks else None,
+                offline=dry_run,
             )
-            report = with_code_state(report, rev_range=rev_range, trace_dir=args.trace_dir)
+            report = with_code_state(
+                report, rev_range=rev_range, trace_dir=args.trace_dir, offline=dry_run, prog="pr-comment",
+            )
             report = with_coverage(
                 report, coverage_from_args(args, prog="pr-comment"), changed
             )
@@ -1563,7 +1581,7 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
         else:
             body = render_review_comment(review_section, lead)
 
-        if getattr(args, "dry_run", False):
+        if dry_run:
             sys.stdout.write(body)
             return review_exit
 

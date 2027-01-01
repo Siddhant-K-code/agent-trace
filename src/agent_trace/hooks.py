@@ -137,6 +137,9 @@ METADATA_ONLY_FLAG = "--metadata-only"
 CAPTURE_MODE_KEY = "capture"
 CAPTURE_METADATA_ONLY = "metadata-only"
 OMITTED = "[OMITTED]"
+# The keys below, and those in _METADATA_SHAPED_KEYS, are what push sends as
+# recorded. login.CONSENT_NOTICE names each of them: a key added here must be
+# added there too (tests/test_push.py compares the two).
 _METADATA_KEYS = frozenset({
     "mode",
     "provider",
@@ -165,6 +168,11 @@ _METADATA_KEYS = frozenset({
     "output_tokens",
     "total_tokens",
 })
+# Keys kept whole only when the value is a string of this shape. An OpenCode
+# background shell's ID links the shell to its completion.
+_METADATA_SHAPED_KEYS = {
+    "opencode_shell_ref": re.compile(r"[0-9a-f]{24}"),
+}
 
 _READ_METADATA_SAFE_KEYS = frozenset({
     "start_line",
@@ -237,7 +245,8 @@ def metadata_only_data(data: dict, *, event_type: str = "") -> tuple[dict, bool]
         elif key == "config_inventory" and isinstance(value, Mapping):
             result[key] = _metadata_only_inventory(value)
             changed = changed or result[key] != value
-        elif key == "opencode_shell_ref" and isinstance(value, str) and re.fullmatch("[0-9a-f]{24}", value):
+        elif (key in _METADATA_SHAPED_KEYS and isinstance(value, str)
+              and _METADATA_SHAPED_KEYS[key].fullmatch(value)):
             result[key] = value
         elif key in _METADATA_KEYS or value is None or isinstance(value, (bool, int, float)):
             result[key] = value

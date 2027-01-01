@@ -3776,7 +3776,8 @@ def build_parser() -> argparse.ArgumentParser:
         "session_id", nargs="?", help="session ID or prefix (default: sessions attributed to this branch)"
     )
     p_pr_comment.add_argument(
-        "--dry-run", action="store_true", help="print the comment without making a network request"
+        "--dry-run", action="store_true",
+        help="print the comment; send no request to GitHub, GitLab or a git remote",
     )
     p_pr_comment.add_argument(
         "--platform", choices=("github", "gitlab"), default="github",

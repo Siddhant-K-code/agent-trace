@@ -73,6 +73,9 @@ How a client reads it:
 - A manual upload requires `"upload": true`. Automatic uploads also include
   new hook sessions from directories with no saved choice, once the user has
   opted in. An explicit `"upload": false` excludes the directory from both.
+- Nothing of a directory turned off is sent, so discovery and `push --all`
+  do not read its project configuration: a `push.endpoint` there that names
+  another collector does not stop them.
 
 The file has mode `0600`, in a `~/.agent-strace` directory with mode `0700`.
 A writer holds an exclusive lock on `push.json.lock` next to it, writes a

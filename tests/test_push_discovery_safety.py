@@ -205,6 +205,50 @@ class DiscoverySafety(PushCase):
                 settings.project_stores = bad
                 push_discovery.reviewed_stores(settings, self.out)
 
+    def test_the_other_collector_error_names_the_store_or_the_project(self):
+        self.record(self.a, "first")
+        nested = self.b / "nested"
+        nested.mkdir(parents=True)
+        self.record(self.b, "second", project=nested)
+        self.discover()
+        other = '{"push":{"endpoint":"https://other.example.com"}}'
+        for directory, subject in ((self.b, f"store {self.b / '.agent-traces'}"), (nested, f"project {nested}")):
+            config = directory / ".agent-strace.json"
+            with self.subTest(directory=directory):
+                config.write_text(other, encoding="utf-8")
+                with self.assertRaises(push.PushError) as raised:
+                    self.reviewed()
+                self.assertEqual(raised.exception.code, push.EXIT_USAGE)
+                self.assertEqual(str(raised.exception), (
+                    f"{subject} is configured for another collector: push.endpoint in "
+                    f".agent-strace.json names https://other.example.com, and this machine's key is for {ENDPOINT}"))
+                config.write_text('{"push":{"endpoint":"not a url"}}', encoding="utf-8")
+                with self.assertRaises(push.PushError) as raised:
+                    self.reviewed()
+                self.assertEqual(str(raised.exception), f"invalid collector in .agent-strace.json of {subject}")
+                config.unlink()
+
+    def test_a_project_turned_off_is_not_checked(self):
+        first = self.record(self.a, "first")
+        second = self.record(self.b, "second")
+        self.discover()
+        (self.b / ".agent-strace.json").write_text(
+            '{"push":{"endpoint":"https://other.example.com"}}', encoding="utf-8")
+        with self.assertRaises(push.PushError):
+            self.reviewed()
+        data = login.read_push_file(self.push_json)
+        data["projects"][str(self.b)] = {"upload": False}
+        self.push_json.write_text(json.dumps(data), encoding="utf-8")
+        # Nothing of it is sent, so what its configuration names does not stop the others.
+        self.assertEqual(self.reviewed(), {first: {"first": str(self.a)}, second: {"second": str(self.b)}})
+        self.discover(dry=True)
+        self.assertIn(f"  2. off  {self.b} (1 session)\n", self.out.getvalue())
+        code, out, err = self.run_push("--all", "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Not sent: 1 session in projects turned off (run agent-strace push on in a project "
+                      "to turn it on).", out)
+        self.assertIn("Would send 1 session", out)
+
     def test_check_both_store_and_project_config_even_with_explicit_endpoint(self):
         a = self.record(self.a, "first")
         nested = self.b / "nested"

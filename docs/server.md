@@ -648,7 +648,7 @@ Each way of sending has its own switch:
 |---|---|
 | Hooks and Python integrations streaming events | Unset `AGENT_STRACE_ENDPOINT` in the environment the agent starts from. The hooks then write to the local `.agent-traces/` again |
 | Automatic uploads of new hook sessions | Run `agent-strace push off --all`. `agent-strace push off` in a directory excludes only that project, from manual and automatic uploads |
-| Every `push` in one environment, such as a CI job | Set `AGENT_STRACE_PUSH=0`. `push` then stops with `Error: uploads disabled by AGENT_STRACE_PUSH.` and exits 1. `push --dry-run` still prints, and hooks queue no automatic upload |
+| Every `push` in one environment, such as a CI job | Set `AGENT_STRACE_PUSH=0`. `push` then stops with `Error: uploads disabled by AGENT_STRACE_PUSH.` and exits 1. `push --dry-run` stops the same way, and hooks queue no automatic upload |
 | This machine's key | Run `agent-strace logout`. It keeps the project choices and sends no request |
 | The key at the collector | Start `agent-strace server` with a new `--auth-key`. Every client then needs the new key |
 

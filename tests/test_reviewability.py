@@ -2132,10 +2132,14 @@ class TestCommands(_StoreCase):
         self.assertEqual(code, 2)
         self.assertIn("--ci-checks", err)
         self.assertEqual(urls, [])
-        code, out, _, urls = self._ci_run(["pr-comment", "--dry-run", "--review", "--ci-checks"])
-        self.assertEqual(code, 0)
-        self.assertEqual(len(urls), 2)
-        self.assertIn("Validation is also checked against CI on the head commit.", out)
+        # A dry run sends no request: it says CI was not read, where review reads it.
+        code, out, err, urls = self._ci_run(["pr-comment", "--dry-run", "--review", "--ci-checks"])
+        self.assertEqual((code, urls), (0, []))
+        self.assertEqual(err, "pr-comment: CI checks not read in a dry run\n")
+        self.assertIn("CI could not be read: a dry run sends no request.", out)
+        code, out, _, urls = self._ci_run(["review", "--ci-checks"])
+        self.assertEqual((code, len(urls)), (0, 2))
+        self.assertIn("CI: none on a1b2c3d", out)
 
     def _coverage(self, name: str = "coverage.json", files=None, mtime=None) -> str:
         """Write a coverage.py JSON report, by default with src/auth.py never run."""

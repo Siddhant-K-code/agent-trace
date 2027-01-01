@@ -1485,7 +1485,11 @@ Text from the collector, such as an error message, is shown on one line
 without control characters and cut to 200 characters. The key, the
 `device_code` and any text in the shape of a key are shown as `[redacted]`.
 
-After the check, `login` shows a short notice, then lists the projects of
+After the check, `login` shows a short notice of what [`push`](#push) sends,
+naming each data field that goes as recorded. `push.json` keeps no copy or
+version of it, so a saved login is not asked again when a later version
+changes the notice; `push --dry-run --show` prints what would be sent. Then
+`login` lists the projects of
 the trace store (`--trace-dir`, see [Global options](#global-options)) that
 have a session started in the last 30 days, all on, and asks which to turn
 off. A session with no usable start time is listed too. A project is the
@@ -1687,7 +1691,9 @@ In a directory with no trace store, `push` prints `No sessions in
 exits 0.
 
 **Send a check summary without events.** Choose a single recording by
-its full local ID. Previewing works offline without a saved key.
+its full local ID. Previewing works offline without a saved key. A preview
+that an upload would refuse, as one without a saved key, also prints
+`An upload would stop:` and why, and exits 1, as the upload would.
 
 ```bash
 agent-strace push --evidence-only SESSION_ID --dry-run --show
@@ -1943,8 +1949,13 @@ require `AGENT_STRACE_WORKSPACE` to be unset.
 `--all` goes one store at a time: each prints its own plan, or its own
 `Done:` line, and the run stops at the first store that fails. A reviewed
 store or project whose config cannot be read or names another collector
-stops discovery and `--all` before any request, with exit 2, even when that
-project is turned off.
+stops discovery and `--all` before any request, with exit 2. When the config
+names another collector, or a collector that is not a usable URL, the error
+names the store or the project and the file, and for another collector also
+the collector the file names and the one this machine's key is for. A
+project turned off sends nothing, so
+its config is not read, and a store's config is read only for a session of
+a project that is not turned off.
 
 **What is sent: the metadata tier.** Exactly this, and the two fields
 `push` adds below:
@@ -2153,7 +2164,8 @@ and a YAML file with an explicit `? key`. `push:` with nothing, `null`, `~`
 or `{}` after it names no endpoint.
 
 Discovery, `push --all` and automatic uploads also check the directory
-holding the store and the recorded project. Set `push.enabled` to `false`
+holding the store and the recorded project. Discovery and `push --all` skip
+the check for a project turned off in `push.json`. Set `push.enabled` to `false`
 in the project's config to exclude it from these operations and from a manual
 push run in that directory. An explicit endpoint override cannot bypass this choice or redirect uploads from a
 project configured for another collector.
@@ -2338,11 +2350,20 @@ in between count toward what the collector has, so a loss they make up for
 goes unseen.
 
 **`--dry-run`** prints the endpoint and where it came from, why a push would
-stop if it would (except for `AGENT_STRACE_PUSH=0` and `push.enabled: false`
-in the current directory, which it does not check), the tier, each session with the lines and bytes that would
+stop if it would, the tier, each session with the lines and bytes that would
 leave, the values left out or replaced by field, and the sessions left out.
+It exits as a push would: 1 when the push would stop, as without a saved key,
+or would leave out a session it cannot read or that the ledger holds back,
+with the plan printed all the same. `AGENT_STRACE_PUSH=0` and
+`push.enabled: false` in the current directory stop it before the plan, with
+the `Error:` line and exit code of a push. A push stops on a problem with its
+key or endpoint, such as no saved key or another endpoint named, before it
+checks anything else. So a dry run with such a problem that meets another
+stop before its plan reports the key or endpoint problem instead, as the
+push would.
 It makes no collector request, writes nothing and works without a collector
-key. Only an explicit `--github-run` contacts GitHub. `--show` also
+key. It takes no lock on the ledger, so it cannot tell when another `push` is
+using the store. Only an explicit `--github-run` contacts GitHub. `--show` also
 prints each `POST /sessions` body and `POST /events` line as it would be
 sent, on your own terminal. For a session `push` would read the counts for
 first, the dry run cannot know what the collector has for it, and shows the
@@ -2367,9 +2388,9 @@ lines posts it.
 
 | Exit code | Meaning |
 |---|---|
-| `0` | Every session that can go is uploaded, up to date, streamed or settled by exact count, or the dry run printed. Also: `on`, `off` or a discovery review saved its choice or found nothing to change, or `--evidence-only` uploaded its case |
-| `1` | A session is not uploaded, or the run stopped: not logged in, another endpoint named, the key refused, the collector not reached or asking to wait too long, a requested GitHub run could not be read, another `push` running on the store, or a ledger of another version. Also `AGENT_STRACE_PUSH=0`, `push.enabled: false` in the current directory, no reviewed stores for `--all`, a `push.json` of another version, `push on` declined, outside a terminal or without a saved key, and, with `--evidence-only`, a session that cannot be read or summarized, automatic uploads on, a project not turned on, or a case the collector did not confirm |
-| `2` | `--endpoint`, `AGENT_STRACE_PUSH_ENDPOINT` or `push.endpoint` is not a usable URL; or, with neither of the first two set, the config file in the current directory cannot be read or has a `push` that is not a block or an object; or an invalid combination of push options, or a `--github-run` value that is not a run URL; or, with `--discover` or `--all`, a reviewed store's or project's config that cannot be read or names another collector |
+| `0` | Every session that can go is uploaded, up to date, streamed or settled by exact count, or the dry run found nothing that would stop the push or leave a session out. Also: `on`, `off` or a discovery review saved its choice or found nothing to change, or `--evidence-only` uploaded its case or, with `--dry-run`, found nothing that would stop the upload |
+| `1` | A session is not uploaded, or the run stopped: not logged in, another endpoint named, the key refused, the collector not reached or asking to wait too long, a requested GitHub run could not be read, another `push` running on the store, or a ledger of another version. Also `AGENT_STRACE_PUSH=0`, `push.enabled: false` in the current directory, no reviewed stores for `--all`, a `push.json` of another version, `push on` declined, outside a terminal or without a saved key, and, with `--evidence-only`, a session that cannot be read or summarized, automatic uploads on, a project not turned on, or a case the collector did not confirm. `--dry-run` exits 1 for each of these it can find without a collector request, as the push would: all but the key refused, the collector not reached or asking to wait, another `push` running on the store and a case not confirmed |
+| `2` | `--endpoint`, `AGENT_STRACE_PUSH_ENDPOINT` or `push.endpoint` is not a usable URL; or, with neither of the first two set, the config file in the current directory cannot be read or has a `push` that is not a block or an object; or an invalid combination of push options, or a `--github-run` value that is not a run URL; or, with `--discover` or `--all`, a reviewed store's or project's config that cannot be read or names another collector, unless the project is turned off |
 | `130` | Stopped with Ctrl-C; the sessions confirmed before it are in the ledger. With `--evidence-only`, it says whether a report may have been sent: check the collector before running it again, since a new run makes a new case code |
 
 ---
@@ -3161,7 +3182,7 @@ addresses in a path are masked.
 | Flag | Description |
 |---|---|
 | `SESSION_ID` | Explicit session ID or prefix. Otherwise the sessions attributed to the current branch; when none is, the session that started closest to the head commit, else the latest session. With `--review`, sessions are linked as [`review`](#review) links them. |
-| `--dry-run` | Print the comment instead of posting it. It neither looks up the pull request nor posts. It still reads GitHub with `--ci-checks`, and in a GitHub merge queue job it reads the pull request the queue branch tests. |
+| `--dry-run` | Print the comment instead of posting it. It sends no request to GitHub, GitLab or a git remote. Each read that needs one is skipped, with a line on stderr: with `--ci-checks`, `pr-comment: CI checks not read in a dry run`, and the comment says `CI could not be read: a dry run sends no request.`; in a GitHub merge queue job, the head branch of the pull request the queue branch tests is not read, so sessions are linked by the files it changes and not by branch; in an Actions job, an Entire checkpoint signature that git cannot check here is not checked with GitHub; and in a CI job, a commit a check ran on that the clone lacks is not fetched, so the tested code is compared as unknown. Apart from what these reads change, the comment is the one a run without `--dry-run` posts. |
 | `--platform github\|gitlab` | Review platform (default: `github`) |
 | `--repo OWNER/REPO` | Override the repository/project inferred from CI or the git remote |
 | `--pr NUMBER` | Override the PR/MR number inferred from CI or the current branch |

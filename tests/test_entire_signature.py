@@ -310,6 +310,25 @@ class TestSshSignedCheckpoints(_Repo):
             ("signed_unverifiable", "agent-strace-no-such-ssh-keygen is not installed here", []),
         )
 
+    def test_offline_asks_github_nothing_and_says_so(self):
+        path, _ = self.key("alice")
+        self.signed_checkpoint(CLAUDE_ID, path)
+        self.linked_commit(CLAUDE_ID)
+        self.git("config", "--global", "gpg.ssh.program", "agent-strace-no-such-ssh-keygen")
+        actions = {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "octo/repo", "GITHUB_TOKEN": "token"}
+        github = _FakeGitHub({"verified": True, "reason": "valid"})
+        err = io.StringIO()
+        with patch.dict(os.environ, actions), patch("sys.stderr", err):
+            [signature] = check_signatures([CLAUDE_ID], f"{self.base}..HEAD", self.repo, opener=github,
+                                           offline=True, prog="pr-comment")
+        self.assertEqual(github.urls, [])
+        self.assertEqual((signature.state, signature.reason), (
+            "signed_unverifiable",
+            "agent-strace-no-such-ssh-keygen is not installed here (GitHub is not asked in a dry run)",
+        ))
+        self.assertEqual(err.getvalue(), "pr-comment: checkpoint signatures that git cannot check here "
+                                         "are not checked with GitHub in a dry run\n")
+
 
 @unittest.skipIf(shutil.which("gpg") is None, "gpg is not installed")
 class TestGpgSignedCheckpoints(_Repo):

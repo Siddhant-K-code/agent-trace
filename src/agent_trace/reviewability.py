@@ -4157,11 +4157,13 @@ def _entire_report(
     on_report: ReportCallback | None = None,
     workspace_id: str = "",
     ci: CIResult | None = None,
+    offline: bool = False,
 ) -> ReviewReport | None:
     """Review the Entire checkpoints the range links to. None if none was read.
 
     The sessions are read into a temporary store in *workspace_id*.
     *on_report* is called while the temporary store still holds the sessions.
+    With *offline*, as in a dry run, GitHub is not asked about signatures.
     """
     with entire_store(rev_range, workspace_id=workspace_id) as (store, read):
         for note in read.notes():
@@ -4178,7 +4180,9 @@ def _entire_report(
         )
         checkpoint_ids = [cid for session in read.sessions for cid in session.checkpoint_ids]
         report = replace(
-            report, checkpoint_signatures=check_signatures(checkpoint_ids, rev_range),
+            report, checkpoint_signatures=check_signatures(
+                checkpoint_ids, rev_range, offline=offline, prog=prog,
+            ),
         )
         if on_report is not None:
             on_report(report, store, {s.meta.session_id: s for s in read.sessions})
@@ -4225,6 +4229,7 @@ def report_by_evidence_order(
     on_report: ReportCallback | None = None,
     strict_links: bool = False,
     ci: CIResult | None = None,
+    offline: bool = False,
 ) -> tuple[ReviewReport, str]:
     """Build the report from the first evidence that can be read.
 
@@ -4240,7 +4245,8 @@ def report_by_evidence_order(
 
     *on_report* is called with the report, the store that holds its
     sessions, and each session read from Entire checkpoints, before a
-    temporary Entire store is removed.
+    temporary Entire store is removed. With *offline*, as in a dry run, no
+    request is sent.
     """
     if strict_links:
         kept, refused = strict_link_split(linked)
@@ -4248,7 +4254,7 @@ def report_by_evidence_order(
             store, kept, threshold, branch=branch, artifacts=artifacts, external=external,
             disclosure=disclosure, use_entire=use_entire, from_note=from_note,
             rev_range=rev_range, prog=prog, changed_files=changed_files,
-            on_report=on_report, ci=ci,
+            on_report=on_report, ci=ci, offline=offline,
         )
         return replace(report, strict_links=True, refused=refused), source
     if use_entire and any(item.link in _STRONG_LINKS for item in linked):
@@ -4263,7 +4269,7 @@ def report_by_evidence_order(
             disclosure=disclosure, changed_files=changed_files, prog=prog,
             # report_with_note reads linked sessions before the note.
             fallback="the review note" if from_note and not linked else "agent-trace sessions",
-            on_report=on_report, workspace_id=store.workspace_id, ci=ci,
+            on_report=on_report, workspace_id=store.workspace_id, ci=ci, offline=offline,
         )
         if report is not None:
             return report, "entire"

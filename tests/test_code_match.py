@@ -585,6 +585,28 @@ class TestPullRequestJob(ReviewCase):
         with self.job(head):
             self.assertMatch("changed", commits="origin/main..HEAD")
 
+    def test_a_dry_run_fetches_no_missing_commit(self):
+        self.write("other.py", "2\n")
+        self.commit()
+        self.write("price.py", "4\n")
+        self.check()
+        self.git("add", "-A")
+        self.git("commit", "-q", "--amend", "-m", "squashed")
+        self.write("old.py", "2\n")
+        head = self.commit()
+        self.git("config", "uploadpack.allowAnySHA1InWant", "true")
+        clone = self.tmp / "clone"
+        self.git("clone", "-q", "--no-local", "-b", "feat", str(self.repo), str(clone))
+        shutil.copytree(self.traces, clone / ".agent-traces")
+        os.chdir(clone)
+        real = code_match._run_git
+        with self.job(head), patch.object(code_match, "_run_git", side_effect=real) as run:
+            out, err = self.run_cli("pr-comment", "--dry-run", "--review", "--commits", "origin/main..HEAD")
+        self.assertEqual([call.args[0] for call in run.call_args_list if call.args[0][0] == "fetch"], [])
+        self.assertFalse(Path(".git/shallow").exists())
+        self.assertIn("pr-comment: commits not in this clone are not fetched in a dry run, "
+                      "so a check based on one is compared as unknown\n", err)
+        self.assertIn("agent-strace", out)
 
     def test_a_failed_fetch_is_not_repeated(self):
         state = {**code_state.capture(self.repo, self.traces), "tree": "b" * 40}
