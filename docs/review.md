@@ -2617,6 +2617,10 @@ It skips a cancelled run or an empty output. Each rerun gets its own
 directory. Your team controls access and retention there. Save any CI
 reports you need separately. Copying the JSON preserves only the record.
 
+[`export --format changes --change-records DIR`](commands.md#export) lists every
+change merged in a period with the records saved this way, and the ones that
+have none.
+
 #### Sign the change record
 
 `integrity.record_sha256` shows that the record is consistent, not who wrote
