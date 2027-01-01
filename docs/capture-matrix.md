@@ -34,6 +34,9 @@ versioned, reproducible provider fixture for the adapter contract.
 | OpenCode | `agent-strace setup --cli opencode` | **partial**: start + end per run | captured | captured | provider-defined; errors captured | unverified |
 | Entire checkpoints | none: read by `agent-strace review --entire` and `import --entire` | written by agent-strace, not recorded | captured, from the compact transcript | captured | provider-defined | unverified |
 | Claude Code GitHub Action | none: read by `agent-strace import --claude-action FILE` | **partial**: written by agent-strace from the run's output | response only | captured | provider-defined | unverified |
+| Amp thread export | none: read by `agent-strace import FILE` | **partial**: written by agent-strace from the export | captured | captured | provider-defined | unverified |
+
+Gemini CLI, Cursor (now Grok Build) and the Amp plugin have no entry; see [Agents without an entry](#agents-without-an-entry).
 
 ## Background test runs
 
@@ -56,15 +59,15 @@ provider's hooks is tracked separately below.
 ## Claude Code
 
 - Config: `~/.claude/settings.json`
-- Setup only **prints** Claude hook JSON: manually copy or merge the generated `hooks` into `~/.claude/settings.json`; it does not write the file.
-- Rollback: remove only the agent-trace command hooks you manually merged into that file, retaining unrelated hooks.
+- Setup only **prints** Claude hook JSON: manually copy or merge the generated `hooks` into `~/.claude/settings.json`; it does not write the file. [`setup --global`](setup.md#global-setup) is the exception: it merges its hooks into the file and backs up an existing file once as `settings.json.agent-strace.bak`.
+- Rollback: remove only the agent-trace command hooks you manually merged into that file, retaining unrelated hooks. After `setup --global`, remove its hooks the same way or restore the backup.
 - Privacy: captured fields still pass through agent-trace redaction, but agent-trace cannot expose fields Claude Code never emits.
 - Coverage: session start and end, user prompts, the final response (`Stop`, recorded as an `assistant_response` with `last_assistant_message` as its text), tool calls and results paired by `tool_use_id`, and failed tools (`PostToolUseFailure`, recorded as `error` events). Setup registers 7 hooks: `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop` and `SessionEnd`.
 - Verified with Claude Code `2.1.353` on 2026-12-19 using the seven hooks printed by `agent-strace setup --cli claude`. Five `claude -p` sessions covered a plain prompt, a read followed by a shell command and an edit, two failed tools, a denied write and a `general-purpose` subagent running a shell command. The [sanitized recording](https://github.com/Siddhant-K-code/agent-trace/blob/main/tests/fixtures/capture_matrix/claude-2.1.353.json) uses synthetic values. Replay tests also cover `2.1.325`.
 - The runs used a throwaway workspace and trace directory, `--setting-sources project,local`, `--settings`, `--no-session-persistence` and scoped tool grants. Extra recorder hooks observed events outside the setup configuration.
 - Event order: `SessionStart` (source `startup`), `UserPromptSubmit`, the tool hooks, `Stop`, then `SessionEnd` (reason `other` in every `claude -p` run). `PreToolUse` and `PostToolUse` carry `tool_use_id`, and each result pairs with its call by that ID. Every hook that agent-strace needs fired in `-p` mode.
 - Failed tools: a read of a missing file and a shell command that exits 1 both fire `PostToolUseFailure` with the failure text in a top-level `error` field (for the shell command it starts with `Exit code 1`, followed by the command's error output), `is_interrupt` and `duration_ms`, and no `tool_response` or separate exit code. Each becomes an `error` event paired with its call and counted in the session's errors, with the `error` text as its text, cut to 500 characters by default that keep its start and end. `is_interrupt` and `duration_ms` are not recorded; the event's duration is measured from its `PreToolUse`.
-- For an uninterrupted pytest failure, the [local Claude Code hook](security.md#claude-code-pytest-errors) can omit the setup banner to keep a complete traceback within the 500-character limit.
+- For an uninterrupted pytest failure, the [local Claude Code hook](security.md#claude-code-pytest-errors) can omit the setup banner to keep a complete traceback within the error limit: 500 characters by default, or `capture.tool_error_chars` (see [`hook`](commands.md#hook)).
 - Tool results: `PostToolUse` sends `tool_response` as an object, for example `{"type": "text", "file": {...}}` for a read and `{"stdout": ..., "stderr": ..., "interrupted": ..., "isImage": ..., "noOutputExpected": ...}` for a shell command. The result stores it as compact JSON, cut to 1000 characters by default that keep its start and end; see [`hook`](commands.md#hook).
 - Subagents: a subagent is not a separate session. Its hooks arrive under the parent `session_id` with `agent_id` and `agent_type`. Its tool calls are recorded in the parent trace with those two fields, between the parent's `Agent` tool call and result; the parent's own tool events carry neither. `SubagentStart` and `SubagentStop` fire but are not registered, so no `subagent_start` or `subagent_stop` events are recorded. `SubagentStop` carries `agent_transcript_path` and `last_assistant_message`.
 - Hooks setup does not register: recorder-only hooks in the verification runs showed:
@@ -307,6 +310,23 @@ When the newest release fails, compare the kept repository's checkpoint with the
   - A thread can still be running, so the session ends at its last exported message.
   - A command that went on in the background, or timed out on a Mac satellite, has no exit code on its own call.
   - The export does not say which code a command ran on.
+
+## Agents without an entry
+
+Gemini CLI, Cursor (now Grok Build) and the [Amp plugin](amp.md#record-threads) record through `agent-strace hook`, but no entry describes what their hooks leave out. `health` assesses no provider limitations for their sessions and says so, so a session whose events all pair up reads `healthy`:
+
+```text
+Evidence health: healthy
+Provider:  gemini (from hook events)
+...
+Provider limitations (0):
+  not assessed
+
+Capture matrix: no entry applied
+Note: The capture matrix has no entry for provider 'gemini'; provider limitations were not assessed.
+```
+
+`healthy` here does not mean the agent sent every event. See [Gemini CLI hooks](setup.md#gemini-cli-hooks), [Cursor hooks](setup.md#cursor-hooks) and [Amp](amp.md#record-threads) for what each one records. An Amp thread read with `import` gets the [Amp thread export](#amp-thread-export) entry, also when the plugin later adds turns to it.
 
 ## Evidence from other tools
 
