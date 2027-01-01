@@ -624,8 +624,8 @@ workflow.
 | `python-version` | `3.12` | Python version |
 | `install-extras` | none | Optional extras, e.g. `openai,anthropic` |
 | `agent-strace-version` | none | CLI version to install from PyPI, e.g. `0.108.1`. Overrides the version taken from the Action ref. Use a version no older than the Action ref: the Action's scripts pass review flags that older versions reject, and the check then ends in error. |
-| `post-pr-comment` | `auto` | Post or update the structured session summary on the PR. `auto` posts on `pull_request` and `pull_request_target` events when `github-token` is set; a comment it cannot post is a warning and leaves the result unchanged. `true` posts on any event and fails the step when the comment is not posted. `false` never posts. A pull request from a fork, or a run with nothing to post, gets a notice and no comment with any value. Any other value fails the step. With `review`, also posts when no session exists but a review note or Entire checkpoints were read, [external evidence shows agent involvement](review.md#github-action), or the `review-disclosure` check fails |
-| `github-token` | `${{ github.token }}` | Token for PR comments, with `publish-pr-artifact` to publish to the pull request's Artifacts tab, in a [merge queue](review.md#merge-queues) to read the pull request a `gh-readonly-queue/*` branch tests, and with `cognitive-debt-team` to read the reviews of merged pull requests, with `review-ci-checks` to read check runs and commit statuses, and with `review-approvals` to read the pull request's reviews. The workflow token needs `pull-requests: write` to comment or publish and `pull-requests: read` to read reviews. |
+| `post-pr-comment` | `auto` | Post or update the structured session summary on the PR. `auto` posts on `pull_request` and `pull_request_target` events when `github-token` is set; a comment it cannot post is a warning and leaves the result unchanged. `true` posts on any event and fails the step when the comment is not posted. `false` never posts. A pull request from a fork, or a run with nothing to post, gets a notice and no comment, also with `true`. Any other value fails the step. With `review`, also posts when no session exists but a review note or Entire checkpoints were read, [external evidence shows agent involvement](review.md#github-action), or the `review-disclosure` check fails |
+| `github-token` | `${{ github.token }}` | Token for PR comments, with `publish-pr-artifact` to publish to the pull request's Artifacts tab, in a [merge queue](review.md#merge-queues) to read the pull request a `gh-readonly-queue/*` branch tests, with `cognitive-debt-team` to read the reviews of merged pull requests, with `review-ci-checks` to read check runs and commit statuses, and with `review-approvals` to read the pull request's reviews. The workflow token needs `pull-requests: write` to comment or publish and `pull-requests: read` to read reviews. |
 | `run-eval` | `auto` | Run `agent-strace eval`. `auto` runs it only when the `config` file exists, `true` always runs it, `false` never does. Any other value fails the step. |
 | `upload-traces` | `auto` | Upload `trace-dir` as the `agent-traces` artifact. `auto` uploads only when the eval runs, so a job without the eval uploads no raw traces. `true` uploads on every run, as earlier versions did. `false` never uploads. Any other value fails the step. |
 | `review` | `true` | Run `agent-strace review` and fail the step per the threshold. With `post-pr-comment`, the table is added to the single PR comment. `false` skips it. Any other value fails the step. |
@@ -651,7 +651,7 @@ workflow.
 | Output | Description |
 |---|---|
 | `passed` | `true` if all scorers passed, `false` if one failed; empty if the eval did not run |
-| `summary-path` | Path to the job's step summary file (`$GITHUB_STEP_SUMMARY`), which holds the eval table; empty if the eval did not run or failed |
+| `summary-path` | Path to the eval step's summary file (`$GITHUB_STEP_SUMMARY`), which holds the eval table; empty if the eval did not run or failed |
 | `review-passed` | `true` or `false` when `review` ran; empty otherwise. With `post-pr-comment: "true"`, a comment that was not posted makes it `false` while `review-result` stays `pass`. |
 | `review-result` | `pass`, `fail`, or `error` when `review` ran |
 | `review-markdown-path` | Path to `review.md` on the runner |
@@ -1664,7 +1664,7 @@ agent-strace push
 ```
 The collector accepted the key.
 ...
-Projects with sessions from the last 30 days in /tmp/demo/app/.agent-traces:
+Projects with sessions from the last 30 days in .agent-traces:
   1. on   /tmp/demo/app (1 session)
 Kept the list as shown (--yes).
 Saved this machine's key for http://127.0.0.1:4317 in /home/dev/.agent-strace/push.json.
@@ -1682,8 +1682,9 @@ Done: 1 uploaded, 0 up to date, 0 not uploaded.
 ```
 
 A second `push` sends nothing and prints `Done: 0 uploaded, 1 up to date, 0 not uploaded.`
-In a directory with no trace store, `push` prints `No sessions in DIR; nothing
-to push.` with a pointer to `push --discover DIR`, and exits 0.
+In a directory with no trace store, `push` prints `No sessions in
+.agent-traces; nothing to push.` with a pointer to `push --discover DIR`, and
+exits 0.
 
 **Send a check summary without events.** Choose a single recording by
 its full local ID. Previewing works offline without a saved key.
@@ -2551,7 +2552,7 @@ agent-strace replay [session-id] [--format terminal|html] [--live] [--speed N]
 |---|---|
 | `--format html` | Export a self-contained HTML replay: the same layout as [`share`](#share), with a play button and a slider |
 | `--diff SESSION_B` | Export side-by-side HTML diff against SESSION_B |
-| `-o`, `--output FILE` | File for `--format html` (default: `session-<first 12 characters of the ID>.html`) or `--diff` (default: `diff-<first 8 of each ID>-vs-<...>.html`, as in `diff-aaaa1111-vs-bbbb2222.html`) |
+| `-o`, `--output FILE` | File for `--format html` (default: `session-<first 12 characters of the ID>.html`) or `--diff` (default: the first 8 characters of each ID, as in `diff-aaaa1111-vs-bbbb2222.html`) |
 | `--live` | Pause between events for the time that passed between them, divided by `--speed`. Each pause is at most 2 seconds |
 | `--speed N` | Speed multiplier for `--live` (default: `0`, which prints every event at once, even with `--live`). Use `--live --speed 1` for real time and `--speed 2` for twice as fast |
 | `--filter TYPES` | Comma-separated event types to show, such as `tool_call,error`. An unknown type prints `Invalid filter` and exits 1 |
@@ -3199,8 +3200,8 @@ request for the branch, or a failed API request, each printed as
 success line tells the two apart. It exits 2 for a flag used without
 `--review` that needs it, an invalid threshold, a missing `--config` or
 unreadable `--pr-body` file, an artifact URL that is not https, or an
-`--entire` range it cannot read. A missing `--coverage`, `--otel-logs` or
-`--agent-trace-records` file, or a missing `--cognitive-debt` file in
+`--entire` range it cannot read. A missing `--evidence-packet`, `--coverage`,
+`--otel-logs` or `--agent-trace-records` file, or a missing `--cognitive-debt` file in
 `report` mode, does not change the exit code; the comment reports it.
 
 With `--review` on GitHub, and without `--repo`, `--pr` or `--api-url`, a
