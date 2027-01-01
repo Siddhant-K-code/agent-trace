@@ -3273,8 +3273,8 @@ agent-strace export <session-id> --format task --commits RANGE [--include-prompt
                     [--split] [--output FILE]
 agent-strace export --format eu-ai-act --all [--since DURATION_OR_DATE]
                     [--until DURATION_OR_DATE] [--output FILE]
-agent-strace export --format changes --since DURATION_OR_DATE [--until DURATION_OR_DATE]
-                    [--change-records DIR] [--sample N [--seed S]] [--csv] [--output FILE]
+agent-strace export --format changes|changes-csv --since DURATION_OR_DATE [--until DURATION_OR_DATE]
+                    [--change-records DIR] [--sample N [--seed S]] [--output FILE]
 agent-strace export [<session-id> | --since Nd] [--scores] [--metrics]
                     [--backend otlp|langfuse] [--langfuse-host URL] [--otlp-endpoint URL]
 ```
@@ -3477,7 +3477,7 @@ agent-strace export --format changes --since 2026-10-01 --until 2026-12-31 \
 The first line is the header. Then comes one row per pull request merged in the
 period, by merge time (`"record": "change"`), and after them one row per commit
 on the branch that no merged pull request covers (`"record": "direct_change"`).
-`--csv` writes the same as CSV: the header as `# name,value` rows, then a table.
+`--format changes-csv` takes the same flags and writes the same as CSV: the header as `# name,value` rows, then a table.
 
 | Field of a row | Contents |
 |---|---|
@@ -3486,9 +3486,9 @@ on the branch that no merged pull request covers (`"record": "direct_change"`).
 | `merged_at`, `time_from` | when it was merged, in UTC, and where that time is from: `github`, `commit` or `estimate` |
 | `authors` | the pull request author's login from GitHub, else the git author names of the commits |
 | `agent_sessions` | the linked sessions, each with its `link`: `commit_trailer` (`Agent-Strace-Session`, `Amp-Thread-ID`, `Claude-Session` or `Agent-Logs-Url`), `review_note`, `change_record`, or `merged_lines` when the commit adds lines that a session in the trace store wrote, matched as [`cognitive-debt`](cognitive-debt.md) does |
-| `review` | `result` is the gate's `pass` or `fail` from the change record. From a [review note](review.md#review-notes) alone it is `null`, with the status of each finding, because a note has no threshold |
+| `review` | `result` is the gate's `pass` or `fail` from the change record. From a [review note](review.md#review-notes) alone it is `null`, with the status of each finding, because a note has no threshold. A record of an earlier head (`covers_merged_head` `false`) gives no verdict here |
 | `change_record` | the record's `path` in `--change-records` and its `sha256`, `intact` when it still matches its own digest, and `covers_merged_head` when it was written for the pull request's last commit |
-| `approval_independent` | `yes`, `no`, `unknown` or `none`, from the record's [`approval` block](review.md#approvals). `null` when it did not read approvals |
+| `approval_independent` | `yes`, `no`, `unknown` or `none`, from the record's [`approval` block](review.md#approvals). `null` when it did not read approvals, or is of an earlier head |
 | `tickets` | the [ticket IDs](review.md#tickets) in commit subjects, pull request titles and branches (by `tickets.patterns` in the current directory's config file), linked sessions and the change record |
 | `sampled` | only with `--sample`: whether the draw picked the row |
 
@@ -3520,8 +3520,11 @@ grep -v '^"# ' changes.csv | shasum -a 256    # CSV
   fit between those of the commits around it is wrong. Such a commit is listed
   when it can be from the period, with the nearest time that fits (`estimate`),
   so that a wrong date does not hide it. It can then be in two periods.
-- A merge that `git pull` made has the local commits as its first parent and the
-  shared branch as its second. The commits on both sides are listed.
+- A merge of the shared branch into a local one, by `git pull` or `git merge main`,
+  has the local commits as its first parent and the shared branch as its second. When
+  it is pushed as the branch itself, the commits on both sides are listed. It is
+  known by the subject git gives it. For any merge that brought in commits whose
+  messages name numbers without a row, `limits` has a line.
 - `--change-records DIR` reads the `.json` files in DIR and below it that
   [`review --change-record`](review.md#change-record) wrote, matched by
   repository and number. When a pull request has several, the one for its last
@@ -3531,7 +3534,7 @@ grep -v '^"# ' changes.csv | shasum -a 256    # CSV
   and files over 4 MiB are not read.
 - `--sample N` marks N pull requests and leaves the other rows in place. The pull
   requests, by merge time, are cut into N groups of equal size, and Python's
-  `random.Random(SEED)` draws one in each. So the same pull requests and seed give
+  `random.Random(SEED)` draws one in each, where SEED is the string in `sample.seed`. So the same pull requests and seed give
   the same sample on every Python version.
   Without `--seed`, a random seed is made up and written to the header. Direct
   changes are not drawn from: look at each one. The sample is for your own
@@ -3730,14 +3733,14 @@ with `--format otlp`, `otlp-genai` and `temporal`, to a file or with
 OpenTelemetry GenAI conventions mark `gen_ai.agent.id` as Development.
 
 `--all`, `--since` and `--until` select sessions by start time, and for
-`--format changes` changes by merge time. Only three paths read them. Every other
+`--format changes` and `changes-csv` changes by merge time. Only three paths read them. Every other
 path exports one session and reads none of the three.
 
 | Path | Reads | Values |
 |---|---|---|
 | `--scores`, `--metrics` or `--backend`, with no session ID | `--since` | The last N days, as `N` or `Nd`, such as `7`, `7d` or `0.5d`. N is ASCII digits with at most one `.` between digits. `0d` selects nothing. |
 | `--format eu-ai-act --all` | `--since` and `--until` | A duration back from now, such as `7d` or `12h`, a date such as `2026-03-31`, a time such as `2026-03-31T12:00:00Z`, or Unix seconds. A date, or a time with no offset, is UTC. |
-| `--format changes` | `--since` and `--until` | A date, a time, or a duration back from now as `N`, `Nd` or `Nh`, where `N` alone is days, as [`mcp-scan`](#mcp-scan) reads them. A date, or a time with no offset, is UTC, and an `--until` date covers that whole day. `--since` is required. |
+| `--format changes` or `changes-csv` | `--since` and `--until` | A date, a time, or a duration back from now as `N`, `Nd` or `Nh`, where `N` alone is days, as [`mcp-scan`](#mcp-scan) reads them. A date, or a time with no offset, is UTC, and an `--until` date covers that whole day. `--since` is required. |
 
 `--scores`, `--metrics` and `--backend` with `--since` read every session in
 the store before they send anything. When the store refuses a session or
@@ -3826,9 +3829,10 @@ exit 1:
   Unix seconds`.
   With `--format changes`, Unix seconds are refused too, and the line names the
   forms it takes.
-- `--change-records`, `--sample`, `--seed` or `--csv` without `--format changes`:
-  `--sample is used only with --format changes`. And with it, a session ID,
-  `--all`, `--anonymize`, a missing `--since`, or `--seed` without `--sample`.
+- `--change-records`, `--sample` or `--seed` without `--format changes` or
+  `changes-csv`: `--sample is used only with --format changes or changes-csv`. And
+  with one of them, a session ID, `--all`, `--scores`, `--metrics`, `--backend`,
+  `--anonymize`, a missing `--since`, or `--seed` without `--sample`.
 
 The lines never repeat the URL or a header, which can carry a token. They never
 repeat a `--since` or `--until` value either.

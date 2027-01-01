@@ -23,10 +23,11 @@ try:
 except ImportError:  # pragma: no cover - run as a package module
     from tests import _no_telemetry  # noqa: F401
 
-from agent_trace.changes_export import _cell, _message_number, draw_sample
+from agent_trace.changes_export import _cell, _message_number, _Records, _Row, draw_sample
 from agent_trace.cli import _run_handler, build_parser, cmd_export
 from agent_trace.evidence_packet import canonical_digest
 from agent_trace.models import EventType, SessionMeta, TraceEvent
+from agent_trace.outcomes import _git_bytes
 from agent_trace.review_note import NOTES_REF, encode_note
 from agent_trace.store import TraceStore
 
@@ -149,8 +150,18 @@ class ChangesCase(unittest.TestCase):
         path.write_text(json.dumps(data))
         return path
 
-    def export(self, *flags, period=PERIOD):
-        argv = ["--trace-dir", str(self.traces), "export", "--format", "changes", *period, *flags]
+    def pull_merge(self, subject, files=None, shared_files=None):
+        """Merge a shared branch with a pull request into a local one with two commits."""
+        base = self.git("rev-parse", "HEAD")
+        local = [self.commit(f"hotfix {part}", SINCE + part * DAY, files if part == 1 else None) for part in (1, 2)]
+        self.git("switch", "-q", "-c", "shared", base)
+        pull = self.commit("feat: shared (#3)", SINCE + 3 * DAY, shared_files)
+        self.git("switch", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "shared", "-m", subject, when=SINCE + 4 * DAY)
+        return local, pull, self.git("rev-parse", "HEAD")
+
+    def export(self, *flags, period=PERIOD, form="changes"):
+        argv = ["--trace-dir", str(self.traces), "export", "--format", form, *period, *flags]
         out, err = io.StringIO(newline=""), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = _run_handler(build_parser().parse_args(argv), cmd_export)
@@ -301,22 +312,51 @@ class TestPopulation(ChangesCase):
         linked = {row["merge_commit"]: bool(row["agent_sessions"]) for row in others}
         self.assertEqual(linked, {hotfix: True, second: False, self.git("rev-parse", "HEAD"): False})
 
-    def pull_merge(self, subject, files=None):
-        """Merge a shared branch with a pull request into a local one with two commits."""
-        base = self.git("rev-parse", "HEAD")
-        local = [self.commit(f"hotfix {part}", SINCE + part * DAY, files if part == 1 else None) for part in (1, 2)]
-        self.git("switch", "-q", "-c", "shared", base)
-        pull = self.commit("feat: shared (#3)", SINCE + 3 * DAY)
-        self.git("switch", "-q", "main")
-        self.git("merge", "-q", "--no-ff", "shared", "-m", subject, when=SINCE + 4 * DAY)
-        return local, pull, self.git("rev-parse", "HEAD")
-
     def test_both_sides_of_a_pull_merge_are_listed(self):
         local, pull, merge = self.pull_merge("Merge branch 'main' of github.com:acme/app")
         header, pulls, others = self.changes()
         self.assertEqual([row["merge_commit"] for row in pulls], [pull])
         self.assertEqual([row["merge_commit"] for row in others], [*local, merge])
-        self.assertEqual(header["queries"][1:], ["git log --first-parent MERGE^2, for 1 merge(s) that git pull made"])
+        self.assertEqual(header["queries"][1:], ["git log --first-parent MERGE^2, for 1 merge(s) of main into a local branch"])
+
+    def test_main_merged_into_a_branch_that_became_main(self):
+        for subject in (None, "Merge branch 'main' of github.com:acme/app into dev"):
+            with self.subTest(subject):
+                self.setUp()
+                self.git("switch", "-q", "-c", "dev")
+                local = [self.commit(f"dev {day}", SINCE + day * DAY) for day in (1, 2)]
+                self.git("switch", "-q", "main")
+                merges = [self.merge(number, SINCE + (2 + number) * DAY)[0] for number in (1, 2)]
+                self.git("switch", "-q", "dev")
+                self.git(
+                    "merge", "-q", "--no-ff", "main", *(("-m", subject) if subject else ("--no-edit",)),
+                    when=SINCE + 5 * DAY,
+                )
+                merge = self.git("rev-parse", "HEAD")
+                if subject is None:
+                    self.assertEqual(self.git("log", "-1", "--format=%s"), "Merge branch 'main' into dev")
+                self.git("switch", "-q", "main")
+                self.git("merge", "-q", "--ff-only", "dev")
+                self.git("update-ref", "refs/remotes/origin/main", merge)
+                header, pulls, others = self.changes()
+                self.assertEqual([(row["number"], row["merge_commit"]) for row in pulls], [*zip((1, 2), merges)])
+                self.assertEqual([row["merge_commit"] for row in others], [*local, merge])
+                self.assertFalse(any("brought in commits" in limit for limit in header["limits"]))
+
+    def test_a_gitlab_merge_request_from_a_branch_named_main(self):
+        _, _, merge = self.pull_merge("Merge branch 'main' into 'main'\n\nTitle\n\nSee merge request acme/app!12")
+        _, pulls, others = self.changes()
+        self.assertEqual([(row["number"], row["merge_commit"]) for row in pulls], [(12, merge)])
+        self.assertEqual(len(others), 2)
+
+    def test_a_merge_that_can_hide_pull_requests_is_named(self):
+        self.pull_merge("sync with the shared branch")
+        header, pulls, _ = self.changes()
+        self.assertEqual(pulls, [])
+        self.assertTrue(any(
+            limit.startswith("1 merge(s) brought in commits whose messages name 1 other number(s), such as #3,")
+            for limit in header["limits"]
+        ))
 
     def test_a_title_that_looks_like_a_pull_merge_hides_nothing(self):
         local, _, merge = self.pull_merge("Merge branch 'main' of github.com:fork/app (#50)")
@@ -447,6 +487,26 @@ class TestGitHub(ChangesCase):
         self.assertEqual([row["commits"] for row in pulls], [[early, merge]])
         self.assertEqual([row["merge_commit"] for row in others], [direct])
 
+    def test_a_commit_long_before_the_merge_is_not_a_part_of_it(self):
+        early = self.commit("feat: pushed early", SINCE + DAY)
+        direct = self.commit("hotfix", SINCE + DAY + 10)
+        squash = self.commit("feat: the rest", SINCE + DAY + 600)
+        pull = self.pull(9, squash, SINCE + DAY + 600)
+        self.pulls, self.of_commit = [pull], {early: [pull]}
+        _, pulls, others = self.changes()
+        self.assertEqual([row["commits"] for row in pulls], [[early, squash]])
+        self.assertEqual([row["merge_commit"] for row in others], [direct])
+
+    def test_answers_that_name_different_merge_commits(self):
+        first = self.commit("feat: one", SINCE + DAY)
+        second = self.commit("feat: two", SINCE + DAY + 5)
+        self.pulls = [self.pull(5, "a" * 40, SINCE + DAY)]
+        self.of_commit = {first: [self.pull(5, second, SINCE + DAY)]}
+        header, pulls, others = self.changes()
+        self.assertEqual([(row["number"], row["commits"]) for row in pulls], [(5, [])])
+        self.assertEqual([row["merge_commit"] for row in others], [first, second])
+        self.assertTrue(any("1 pull request(s) have no commit on the branch" in limit for limit in header["limits"]))
+
     def test_a_rebase_merge_takes_one_request(self):
         parts = [self.commit(f"feat: part {part}", SINCE + DAY) for part in range(6)]
         pull = self.pull(4, parts[-1], SINCE + DAY)
@@ -575,6 +635,33 @@ class TestEvidence(ChangesCase):
         self.assertEqual([self.links(row) for row in pulls], [[("writer000001", "merged_lines")], []])
         self.assertFalse(any("holds no session" in limit for limit in header["limits"]))
 
+    def test_lines_on_the_shared_side_of_a_pull_merge_link_their_pull_request(self):
+        self.session("writer000001", when=SINCE)
+        self.pull_merge("Merge branch 'main' of host:app", shared_files={"app.py": CODE})
+        _, pulls, others = self.changes()
+        self.assertEqual([self.links(row) for row in pulls], [[("writer000001", "merged_lines")]])
+        self.assertEqual([self.links(row) for row in others], [[], [], []])
+
+    def test_only_the_messages_near_the_period_are_read(self):
+        old = self.commit("feat: long ago (#1)", SINCE - 5 * DAY)
+        self.session("writer000001", when=SINCE - 9 * DAY)
+        inside = self.commit("feat: total (#2)", SINCE + DAY, {"app.py": CODE})
+        late = self.commit("feat: later (#3)", SINCE + 95 * DAY)
+        asked = []
+
+        def read(cwd, *args, **kwargs):
+            if any("%B" in arg for arg in args):
+                asked.append(args)
+            return _git_bytes(cwd, *args, **kwargs)
+
+        with patch("agent_trace.changes_export._git_bytes", read), patch("agent_trace.outcomes._git_bytes", read):
+            _, pulls, _ = self.changes()
+        self.assertEqual([self.links(row) for row in pulls], [[("writer000001", "merged_lines")]])
+        self.assertEqual(len(asked), 1)
+        self.assertIn("--no-walk", asked[0])
+        self.assertIn(inside, asked[0])
+        self.assertFalse({old, late} & set(asked[0]))
+
     def test_a_link_stays_when_the_session_rewrites_its_lines_later(self):
         self.session("writer000001")
         self.commit("feat: total (#1)", SINCE + 2 * DAY, {"app.py": CODE})
@@ -661,7 +748,7 @@ class TestEvidence(ChangesCase):
 
     def test_the_record_of_the_merged_head_wins_then_the_latest_run(self):
         _, commits = self.merge(1, SINCE + DAY)
-        self.record("run-3/r.json", 1, "b" * 40, result="fail")
+        self.record("run-30/r.json", 1, "b" * 40, result="fail")
         self.record("run-9/r.json", 1, commits[-1], result="fail")
         self.record("run-10/r.json", 1, commits[-1], result="pass")
         _, pulls, _ = self.changes("--change-records", str(self.root / "records"))
@@ -669,15 +756,57 @@ class TestEvidence(ChangesCase):
         (self.root / "records/run-9/r.json").unlink()
         (self.root / "records/run-10/r.json").unlink()
         _, pulls, _ = self.changes("--change-records", str(self.root / "records"))
-        self.assertIs(pulls[0]["change_record"]["covers_merged_head"], False)
+        row = pulls[0]
+        self.assertEqual(row["change_record"]["path"], "run-30/r.json")
+        self.assertIs(row["change_record"]["covers_merged_head"], False)
+        # Its verdict is on other code than the code that was merged.
+        self.assertEqual((row["review"], row["approval_independent"]), (None, None))
+        self.assertEqual(self.links(row), [("recorded1", "change_record")])
+
+    def test_a_note_gives_the_findings_when_the_record_is_of_an_earlier_head(self):
+        _, commits = self.merge(1, SINCE + DAY)
+        self.note(commits[-1], "noted0000001")
+        self.record("r.json", 1, "b" * 40)
+        _, pulls, _ = self.changes("--change-records", str(self.root / "records"))
+        self.assertEqual((pulls[0]["review"]["source"], pulls[0]["review"]["result"]), ("review_note", None))
+
+    def test_only_the_best_record_of_a_listed_pull_request_is_kept(self):
+        self.merge(1, SINCE + DAY)
+        for run in (2, 10, 9):
+            self.record(f"run-{run}/r.json", 1)
+        self.record("other.json", 2)
+        edited = self.record("edited.json", 3)
+        edited.write_text(edited.read_text().replace("pass", "fail"))
+        rows = [_Row(1, SINCE, "commit"), _Row(None, SINCE, "commit")]
+        records = _Records(str(self.root / "records"), "acme/app", rows)
+        self.assertEqual({number: record.path for number, record in records._best.items()}, {"1": "run-10/r.json"})
+        self.assertIsNone(records.find(rows[1]))
+        # The counts cover every file.
+        self.assertEqual((records.changed, records.unreadable, records.other_repository), (1, 0, 0))
+
+    def test_a_record_over_4_mib_is_counted_and_not_used(self):
+        self.merge(1, SINCE + DAY)
+        cap = 4 * 1024 * 1024
+        empty = self.record("r.json", 1, padding="").stat().st_size
+        for size, used in ((cap, True), (cap + 1, False)):
+            with self.subTest(size):
+                path = self.record("r.json", 1, padding="x" * (size - empty))
+                self.assertEqual(path.stat().st_size, size)
+                header, pulls, _ = self.changes("--change-records", str(self.root / "records"))
+                record = pulls[0]["change_record"]
+                self.assertEqual(record and record["intact"], used or None)
+                self.assertEqual(
+                    any(limit.startswith("1 JSON file(s)") for limit in header["limits"]), not used,
+                )
 
     def test_an_edited_record_is_named_but_not_believed(self):
-        self.merge(1, SINCE + DAY)
-        path = self.record("r.json", 1, result="fail")
+        _, commits = self.merge(1, SINCE + DAY)
+        path = self.record("r.json", 1, commits[-1], result="fail")
         path.write_text(path.read_text().replace('"result": "fail"', '"result": "pass"'))
         header, pulls, _ = self.changes("--change-records", str(self.root / "records"))
         row = pulls[0]
         self.assertIs(row["change_record"]["intact"], False)
+        self.assertIsNone(row["change_record"]["covers_merged_head"])
         self.assertEqual((row["review"], row["approval_independent"], row["agent_sessions"]), (None, None, []))
         self.assertTrue(any("do not match their own digest" in limit for limit in header["limits"]))
 
@@ -703,16 +832,19 @@ class TestEvidence(ChangesCase):
 
     def test_approval_is_unknown_when_the_record_did_not_read_it(self):
         self.merge(1, SINCE + DAY)
-        self.record("r.json", 1, independent=None)
-        _, pulls, _ = self.changes("--change-records", str(self.root / "records"))
-        self.assertIsNone(pulls[0]["approval_independent"])
+        for approval in ({"recorded": False, "independent": "yes"}, {"independent": "yes"}, None):
+            with self.subTest(approval):
+                self.record("r.json", 1, approval=approval)
+                _, pulls, _ = self.changes("--change-records", str(self.root / "records"))
+                self.assertEqual(pulls[0]["review"]["result"], "pass")
+                self.assertIsNone(pulls[0]["approval_independent"])
 
     def test_tickets_come_from_subjects_and_sessions(self):
         (self.repo / ".agent-strace.yaml").write_text("tickets:\n  patterns:\n    - 'PAY-\\d+'\n")
         self.session("writer000001", tickets=[{"id": "pay-12", "source": "env"}, {"id": "OPS-1", "source": "env"}])
         self.commit("feat: PAY-12 total (#1)", SINCE + 2 * DAY, {"app.py": CODE})
         self.commit("feat: PAY-120 and PAY-3 (#2)", SINCE + 3 * DAY)
-        self.commit("feat: none (#3)", SINCE + 4 * DAY)
+        self.commit(f"feat: PAY-{'1' * 120} is no usable ID (#3)", SINCE + 4 * DAY)
         _, pulls, _ = self.changes()
         self.assertEqual([row["tickets"] for row in pulls], [["PAY-12", "OPS-1"], ["PAY-120", "PAY-3"], []])
 
@@ -721,23 +853,23 @@ class TestOutput(ChangesCase):
     def test_the_digest_is_of_the_rows_as_written(self):
         self.commit("feat: one (#1)", SINCE + DAY)
         self.commit("direct", SINCE + 2 * DAY)
-        for flags in ((), ("--csv",)):
-            with self.subTest(flags):
+        for form in ("changes", "changes-csv"):
+            with self.subTest(form):
                 path = self.root / "out"
-                code, out, err = self.export("--output", str(path), *flags)
+                code, out, err = self.export("--output", str(path), form=form)
                 self.assertEqual((code, out), (0, ""))
                 self.assertIn("1 pull request(s) and 1 direct change(s) from 2026-10-01T00:00:00Z", err)
                 lines = path.read_bytes().splitlines(keepends=True)
                 lead = [line for line in lines if line.startswith((b'"# ', b'{"record": "header"'))]
                 digest = hashlib.sha256(b"".join(lines[len(lead):])).hexdigest()
                 self.assertIn(digest.encode(), b"".join(lead))
-                self.assertEqual(self.export(*flags)[1].encode(), path.read_bytes())
+                self.assertEqual(self.export(form=form)[1].encode(), path.read_bytes())
 
     def test_csv_has_the_same_rows(self):
         _, commits = self.merge(1, SINCE + DAY, author="=cmd()")
         self.note(commits[-1], "noted0000001")
         self.commit("direct", SINCE + 2 * DAY)
-        code, out, err = self.export("--csv", "--sample", "1", "--seed", "x")
+        code, out, err = self.export("--sample", "1", "--seed", "x", form="changes-csv")
         self.assertEqual(code, 0, err)
         rows = list(csv.reader(io.StringIO(out, newline="")))
         lead = [row for row in rows if row[0].startswith("# ")]
@@ -755,7 +887,7 @@ class TestOutput(ChangesCase):
 
     def test_csv_quotes_every_field(self):
         self.commit("feat: one (#1)", SINCE + DAY, author='A "B", C')
-        out = self.export("--csv")[1]
+        out = self.export(form="changes-csv")[1]
         self.assertIn('"A ""B"", C"', out)
         for line in out.split("\r\n")[:-1]:
             self.assertRegex(line, r'^"(?:[^"]|"")*"(?:,"(?:[^"]|"")*")*$')
@@ -802,6 +934,10 @@ class TestRefusals(ChangesCase):
     def test_flags(self):
         for flags, reason in (
             (("--all",), "--all is not used with --format changes"),
+            (("--scores",), "--scores is not used with --format changes"),
+            (("--metrics",), "--metrics is not used with --format changes"),
+            (("--backend", "otlp"), "--backend is not used with --format changes"),
+            (("--backend", "langfuse", "--all"), "--backend is not used with --format changes"),
             (("abc",), "a session ID is not used"),
             (("--dry-run",), "--dry-run is not used with"),
             (("--anonymize",), "--anonymize is not used with"),
@@ -812,8 +948,17 @@ class TestRefusals(ChangesCase):
             (("--change-records", str(self.root / "none")), "--change-records is not a directory"),
             (("--output", str(self.root / "none" / "x")), "cannot write"),
         ):
-            with self.subTest(flags):
-                self.refused(reason, *flags)
+            for form in ("changes", "changes-csv"):
+                with self.subTest(flags, form=form):
+                    self.refused(reason.replace("--format changes", f"--format {form}"), *flags, form=form)
+
+    def test_a_metrics_export_is_refused_before_anything_is_sent(self):
+        self.session("writer000001", when=NOW - DAY)
+        with patch("agent_trace.cli.cmd_export_scores") as send:
+            for flags in (("--scores",), ("--metrics",), ("--backend", "otlp", "--otlp-endpoint", "http://127.0.0.1:9")):
+                with self.subTest(flags):
+                    self.refused(f"{flags[0]} is not used with", *flags, period=("--since", "7d"))
+        send.assert_not_called()
 
     def test_periods(self):
         for period, reason in (
@@ -841,11 +986,11 @@ class TestRefusals(ChangesCase):
                 self.assertEqual(self.changes(period=("--since", since))[0]["since"], utc(start))
 
     def test_flags_of_this_format_need_it(self):
-        for flag in (("--csv",), ("--sample", "1"), ("--seed", "x"), ("--change-records", ".")):
+        for flag in (("--sample", "1"), ("--seed", "x"), ("--change-records", ".")):
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 code = _run_handler(build_parser().parse_args(["export", *flag]), cmd_export)
-            self.assertEqual((code, err.getvalue()), (1, f"{flag[0]} is used only with --format changes\n"))
+            self.assertEqual((code, err.getvalue()), (1, f"{flag[0]} is used only with --format changes or changes-csv\n"))
 
     def test_outside_a_repository(self):
         os.chdir(self.root)

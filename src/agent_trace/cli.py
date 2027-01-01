@@ -689,6 +689,10 @@ def _readable_time_bound(value: str) -> float | None:
     return bound
 
 
+# One list of changes, as JSON lines or as CSV.
+_CHANGES_FORMATS = ("changes", "changes-csv")
+
+
 def _export_window_problem(args: argparse.Namespace) -> str | None:
     """Return why export would ignore or cannot read --all, --since or --until.
 
@@ -704,6 +708,8 @@ def _export_window_problem(args: argparse.Namespace) -> str | None:
     until = getattr(args, "until", None)
     if not every and since is None and until is None:
         return None
+    if getattr(args, "format", "") in _CHANGES_FORMATS:
+        return None  # _export_changes_problem checks them
     session_id = getattr(args, "session_id", None)
 
     for flag in ("scores", "metrics", "backend"):
@@ -724,8 +730,6 @@ def _export_window_problem(args: argparse.Namespace) -> str | None:
             return None
 
     fmt = getattr(args, "format", "json")
-    if fmt == "changes":
-        return None  # _export_changes_problem checks them
     if getattr(args, "anonymize", False) or fmt != "eu-ai-act":
         flag = "--all" if every else "--since" if since is not None else "--until"
         if getattr(args, "anonymize", False):
@@ -1074,30 +1078,34 @@ def _anonymized_session(
 
 
 def _export_changes_problem(args: argparse.Namespace) -> str | None:
-    """Return why export would ignore or cannot use the flags of --format changes, or None."""
+    """Return why export would ignore or cannot use the flags of --format changes and changes-csv, or None."""
     given = [
         flag for flag, name in (
-            ("--change-records", "change_records"), ("--sample", "sample"), ("--seed", "seed"), ("--csv", "csv"),
+            ("--change-records", "change_records"), ("--sample", "sample"), ("--seed", "seed"),
         )
-        if getattr(args, name, None) is not None and getattr(args, name) is not False
+        if getattr(args, name, None) is not None
     ]
-    if getattr(args, "format", "") != "changes":
-        return f"{given[0]} is used only with --format changes" if given else None
+    fmt = f"--format {getattr(args, 'format', '')}"
+    if getattr(args, "format", "") not in _CHANGES_FORMATS:
+        return f"{given[0]} is used only with --format changes or changes-csv" if given else None
+    for flag in ("scores", "metrics", "backend"):
+        if getattr(args, flag, None):
+            return f"--{flag} is not used with {fmt}, which sends nothing to a backend"
     if getattr(args, "anonymize", False):
-        return "--anonymize is not used with --format changes; it writes anonymized JSON only"
+        return f"--anonymize is not used with {fmt}; it writes anonymized JSON only"
     if getattr(args, "dry_run", False):
-        return "--dry-run is not used with --format changes; it needs --anonymize"
+        return f"--dry-run is not used with {fmt}; it needs --anonymize"
     if getattr(args, "session_id", None):
-        return "a session ID is not used with --format changes, which lists the changes of a period"
+        return f"a session ID is not used with {fmt}, which lists the changes of a period"
     if getattr(args, "all", False):
-        return "--all is not used with --format changes, which lists every change from --since to --until"
+        return f"--all is not used with {fmt}, which lists every change from --since to --until"
     if getattr(args, "since", None) is None:
-        return "--format changes needs --since, such as --since 2026-10-01 --until 2026-12-31"
+        return f"{fmt} needs --since, such as --since 2026-10-01 --until 2026-12-31"
     from .changes_export import PERIOD_FORM, period_bound
 
     for flag, value in (("--since", args.since), ("--until", getattr(args, "until", None))):
         if value is not None and period_bound(value) is None:
-            return f"invalid {flag} value: with --format changes, {PERIOD_FORM}"
+            return f"invalid {flag} value: with {fmt}, {PERIOD_FORM}"
     if "--sample" in given and args.sample < 1:
         return "invalid --sample value: use a number of pull requests from 1"
     if "--seed" in given:
@@ -1117,7 +1125,7 @@ def _export_changes(args: argparse.Namespace) -> int:
         export, text = export_changes(
             TraceStore(args.trace_dir), period_bound(args.since) or 0.0, until,
             change_records=args.change_records or "", sample=args.sample or 0, seed=args.seed or "",
-            as_csv=args.csv,
+            as_csv=args.format == "changes-csv",
         )
     except ChangesExportError as exc:
         sys.stderr.write(f"Error: {exc}\n")
@@ -1289,7 +1297,7 @@ def cmd_export(args: argparse.Namespace) -> int:
 
     if getattr(args, "format", "") == "eu-ai-act":
         return cmd_export_eu_ai_act(args)
-    if getattr(args, "format", "") == "changes":
+    if getattr(args, "format", "") in _CHANGES_FORMATS:
         return _export_changes(args)
     store = TraceStore(args.trace_dir)
 
@@ -3413,7 +3421,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_export = sub.add_parser("export", help="export a session")
     p_export.add_argument("session_id", nargs="?", help="session ID or prefix")
     p_export.add_argument("--format", choices=["json", "csv", "ndjson", "otlp", "otlp-genai", "temporal", "eu-ai-act",
-                                               "ocsf", "aw-session", "autofa", "atif", "task", "changes"],
+                                               "ocsf", "aw-session", "autofa", "atif", "task", "changes",
+                                               "changes-csv"],
                           default="json",
                           help="output format (temporal preserves an upstream activity parent span; ocsf "
                                "writes commands, file changes and tool calls as OCSF 1.10.0 JSON lines "
@@ -3423,7 +3432,7 @@ def build_parser() -> argparse.ArgumentParser:
                                "writes an ATIF v2.0 trajectories document, .atif.jsonl; task writes a "
                                "task to run again, with its base commit, reference patch and tests; "
                                "changes lists every change merged to the default branch from --since to "
-                               "--until with its evidence)")
+                               "--until with its evidence, as JSON lines, and changes-csv as CSV)")
     p_export.add_argument("--label", choices=["pass", "fail"], default=None,
                           help="with --format autofa: the session's outcome, written as is_correct and "
                                "reward (pass is true and 1.0, fail is false and 0.0); without it AutoFA "
@@ -3445,15 +3454,13 @@ def build_parser() -> argparse.ArgumentParser:
                           help="with --format task: add the first prompt as the problem statement; without "
                                "it the field is empty, because a prompt can hold private text")
     p_export.add_argument("--change-records", dest="change_records", default=None, metavar="DIR",
-                          help="with --format changes: read the change records that review --change-record "
+                          help="with --format changes or changes-csv: read the change records that review --change-record "
                                "wrote, from the .json files in DIR and below it")
     p_export.add_argument("--sample", type=int, default=None, metavar="N",
-                          help="with --format changes: mark N pull requests drawn at random and spread over "
+                          help="with --format changes or changes-csv: mark N pull requests drawn at random and spread over "
                                "the period; the same pull requests and seed give the same sample")
     p_export.add_argument("--seed", default=None, metavar="S",
                           help="with --sample: the seed of the draw (default: a random one, written to the header)")
-    p_export.add_argument("--csv", action="store_true",
-                          help="with --format changes: write CSV instead of JSON lines")
     p_export.add_argument("--endpoint",
                           help="OTLP/HTTP collector base URL for --format otlp, otlp-genai or temporal; "
                                "spans are POSTed to its /v1/traces path (e.g. http://localhost:4318)")
@@ -3482,11 +3489,11 @@ def build_parser() -> argparse.ArgumentParser:
                                "sessions of the last N days, as N or Nd (e.g. 7d); with --format "
                                "eu-ai-act --all: also 12h, a date such as 2026-01-01, a time such "
                                "as 2026-01-01T12:00:00Z, or Unix seconds; a date, or a time with "
-                               "no offset, is UTC; with --format changes: the start of the period, a "
+                               "no offset, is UTC; with --format changes or changes-csv: the start of the period, a "
                                "date, a time, or a duration back from now as N, Nd or Nh, where N is "
                                "days (required)")
     p_export.add_argument("--until", metavar="DATE",
-                          help="with --format changes, the end of the period, in the same forms as "
+                          help="with --format changes or changes-csv, the end of the period, in the same forms as "
                                "--since (default: now); with "
                                "--format eu-ai-act --all: export the sessions that started by "
                                "this time: a duration back from now such as 1d, a date such as "
@@ -3515,7 +3522,7 @@ def build_parser() -> argparse.ArgumentParser:
                                "export (requires --anonymize with --format json)")
     p_export.add_argument("--output", "-o", default="", metavar="FILE",
                           help="write the export to FILE (json, csv, ndjson, eu-ai-act, ocsf, aw-session, autofa, atif, "
-                               "task and changes default to stdout; "
+                               "task, changes and changes-csv default to stdout; "
                                "otlp, otlp-genai and temporal without --endpoint, and --anonymize, "
                                "default to a file named from the session ID)")
     p_export.add_argument("--dry-run", action="store_true",

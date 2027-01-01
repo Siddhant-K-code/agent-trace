@@ -61,7 +61,6 @@ from .mcp_scan import _SINCE_DURATION
 from .outcomes import (
     _OWN_NUMBER,
     _CLOCK_SLACK,
-    _PULL_MERGE,
     _SAME_MERGE,
     _add_merged,
     _default_branch,
@@ -94,14 +93,17 @@ CHANGE, DIRECT = "change", "direct_change"
 NOTE_LINK, RECORD_LINK, LINES_LINK = "review_note", "change_record", "merged_lines"
 SAMPLE_METHOD = (
     "rows with record=change in order, cut into SIZE groups of equal size; in each, in order, the row at "
-    "int(random() * length), with one Python random.Random(SEED)"
+    "int(random() * length), with one Python random.Random(SEED), where SEED is the string in sample.seed"
 )
 
 _DAY = 86400
 _PAGE_SIZE = 100
 _MAX_RECORD_BYTES = 4 * 1024 * 1024
 # Commits named on one git command line, which Linux limits to 2 MB in all.
-_PATCH_ID_BATCH = 500
+_COMMIT_BATCH = 500
+# The subject git gives a merge of the shared branch into a local one: git pull, and git merge main.
+# GitLab quotes the second name too, and its subject is that of a merge request.
+_BRANCH_MERGE = re.compile(r"Merge (?:branch '([^']+)' (?:of |into (?!'))|remote-tracking branch 'origin/([^']+)')")
 # The numbers in the merge messages of Bitbucket, of Gitea and Forgejo, and of
 # Azure Repos. cognitive-debt reads the other forms only.
 _NUMBERS = (
@@ -129,18 +131,17 @@ class ChangesExportError(ValueError):
 
 @dataclass
 class _Record:
-    """One change record file."""
+    """What the export uses of one change record file."""
 
     path: str
     sha256: str
     intact: bool
-    data: dict[str, Any]
-
-    def part(self, *names: str) -> Any:
-        value: Any = self.data
-        for name in names:
-            value = value.get(name) if isinstance(value, dict) else None
-        return value
+    head: str | None
+    result: str | None
+    approvals_read: bool
+    independent: str | None
+    sessions: list[str]
+    tickets: list[str]
 
 
 @dataclass
@@ -280,9 +281,9 @@ def _landed(
 class _Branch:
     """The commits that reached the branch in a period, oldest first.
 
-    That is its first-parent history. A merge that ``git pull`` made has the
-    local commits there, and the shared branch as its second parent, so that
-    side is read as well. The subject of a merge is untrusted, so it only ever
+    That is its first-parent history. A merge that ``git pull`` or ``git merge
+    main`` made has the local commits there, and the shared branch as its second
+    parent, so that side is read as well. The subject of a merge is untrusted, so it only ever
     adds commits. A merge that names its pull request is no pull.
     """
 
@@ -295,6 +296,7 @@ class _Branch:
         self.landed: dict[str, tuple[float, str]] = {}
         chains = self._chains(tip, name, commits)
         self.parents = {commit: commits[commit][0] for commit in self.order}
+        self.times = {commit: float(commits[commit][1]) for commit in self.order}
         if _git_line(cwd, "rev-parse", "--is-shallow-repository") == "true" and any(
             not commits[chain[0]][0] and float(commits[chain[0]][1]) >= since for _, chain in chains
         ):
@@ -315,7 +317,7 @@ class _Branch:
             if commit in self.landed or since - _CLOCK_SLACK <= float(commits[commit][1]) <= until + _CLOCK_SLACK
         }
         self.authors: dict[str, str] = {}
-        self.steps = self._steps(tip, commits)
+        self.steps = self._steps(commits)
 
     def _log(self, form: str, *revisions: str) -> dict[str, tuple[list[str], str, str]]:
         """Return the parents and the two fields of *form* of each commit in *revisions*."""
@@ -331,7 +333,7 @@ class _Branch:
     def _chains(
         self, tip: str, name: str, commits: Mapping[str, tuple[list[str], str, str]],
     ) -> list[tuple[str, list[str]]]:
-        """Return the branch, and each pull merge with its other side, each oldest first."""
+        """Return the branch, and each merge of the shared branch with its other side, each oldest first."""
         seen: set[str] = set()
         chains: list[tuple[str, list[str]]] = []
         sides: dict[str, list[str]] = {}
@@ -343,7 +345,7 @@ class _Branch:
                 seen.add(commit)
                 chain.append(commit)
                 parents, _, subject = commits[commit]
-                pulled = _PULL_MERGE.match(subject) if len(parents) == 2 else None
+                pulled = _BRANCH_MERGE.match(subject) if len(parents) == 2 else None
                 if pulled and (pulled[1] or pulled[2]) == name and _message_number(subject) is None:
                     waiting.append((parents[1], commit))
                 commit = parents[0] if parents else ""
@@ -362,7 +364,7 @@ class _Branch:
         self.order = {commit: index for index, commit in enumerate(reversed(newest))}
         return chains
 
-    def _steps(self, tip: str, commits: Mapping[str, tuple[list[str], str, str]]) -> list[_Step]:
+    def _steps(self, commits: Mapping[str, tuple[list[str], str, str]]) -> list[_Step]:
         """Return the commits in and near the period, each with the commits it merged."""
         ordered = sorted(self.order, key=self.order.__getitem__)
         first = next((index for index, commit in enumerate(ordered) if commit in self._near), None)
@@ -388,14 +390,11 @@ class _Branch:
                     found.append(other)
                     queue.extend(commits[other][0])
             merged[commit] = found
-        start = commits[ordered[first]][0]
-        details = self._log("%an%x00%B", tip, *(f"^{parent}" for parent in start[:1] if parent in commits))
-        # Another side of a pull merge can have commits that are older than the start.
-        late = [
-            commit for step in self._near for commit in (step, *merged[step]) if commit not in details
-        ]
-        for at in range(0, len(late), _PATCH_ID_BATCH):
-            details.update(self._log("%an%x00%B", "--no-walk", *late[at:at + _PATCH_ID_BATCH]))
+        # Only the messages that are needed: those of a whole history can take gigabytes.
+        needed = [commit for step in self._near for commit in (step, *merged[step])]
+        details: dict[str, tuple[list[str], str, str]] = {}
+        for at in range(0, len(needed), _COMMIT_BATCH):
+            details.update(self._log("%an%x00%B", "--no-walk", *needed[at:at + _COMMIT_BATCH]))
         steps = []
         for commit in ordered[first:]:
             if commit in self._near:
@@ -581,10 +580,16 @@ def _by_github(github: _GitHub, branch: _Branch, since: float) -> list[_Row]:
                 when, source = branch.landed[step.commit]
                 direct.append(_Row(None, when, source, [step], step.commit))
                 continue
-            rows = [pulls.setdefault(found.number, found)]
-            merge = rows[0].merge_commit or step.commit
+            pull = pulls.get(found.number, found)
+            merge = pull.merge_commit or step.commit
+            if merge not in branch.order:
+                # The list and this answer name different merge commits, and the clone lacks the list's.
+                when, source = branch.landed[step.commit]
+                direct.append(_Row(None, when, source, [step], step.commit))
+                continue
+            rows = [pulls.setdefault(found.number, pull)]
             if branch.order[merge] > branch.order[step.commit] and len(branch.parents[merge]) == 1:
-                rebased = rows[0]
+                rebased = pull
         for row in rows:
             row.steps.append(step)
     return [*pulls.values(), *direct]
@@ -639,11 +644,10 @@ def _merged_sessions(
 
     # A line two sessions wrote belongs to the first.
     sessions.sort(key=first_write)
-    history = _History(toplevel, first_write(sessions[0]), "", [
-        (commit, next(iter(parents), "")) for commit, parents in reversed(branch.parents.items())
-    ])
-    last = max((at for at, step in enumerate(history.steps) if step.commit in wanted), default=-1)
-    for step in history.steps[:last + 1]:
+    chain = [(commit, next(iter(parents), ""), branch.times[commit]) for commit, parents in branch.parents.items()]
+    last = max((at for at, (commit, _, _) in enumerate(chain) if commit in wanted), default=-1)
+    history = _History(toplevel, first_write(sessions[0]), "", chain[:last + 1])
+    for step in history.steps:
         _add_merged(step, sessions, history)
         for old, new in _new_paths(step).items():
             for session in sessions:
@@ -680,8 +684,8 @@ class _Notes:
         if unattached:
             self._index = _patch_index(self._attached, cwd=cwd)
         if self._index:
-            for at in range(0, len(unattached), _PATCH_ID_BATCH):
-                found = patch_ids(unattached[at:at + _PATCH_ID_BATCH], cwd=cwd)
+            for at in range(0, len(unattached), _COMMIT_BATCH):
+                found = patch_ids(unattached[at:at + _COMMIT_BATCH], cwd=cwd)
                 self.compared = self.compared and found is not None
                 self._patches.update(found or {})
 
@@ -724,11 +728,17 @@ def _reject_constant(name: str) -> Any:
 
 
 class _Records:
-    """The change records saved in a directory, by pull request number."""
+    """The change record of each row, from those saved in a directory.
 
-    def __init__(self, folder: str, repository: str) -> None:
+    Every file is read and counted, one at a time. A directory can hold a
+    record for each run of each pull request, so only the best one of a row is
+    kept, and of that only what the export uses.
+    """
+
+    def __init__(self, folder: str, repository: str, rows: Iterable[_Row]) -> None:
         self.unreadable = self.changed = self.other_repository = 0
-        self._by_number: dict[str, list[_Record]] = {}
+        self._rows = {str(row.number): row for row in rows if row.number is not None}
+        self._best: dict[str, _Record] = {}
         root = Path(folder)
         if not root.is_dir():
             raise ChangesExportError("--change-records is not a directory")
@@ -757,23 +767,50 @@ class _Records:
             return
         if not isinstance(data, dict) or data.get("schema") != CHANGE_RECORD_SCHEMA:
             return
-        record = _Record(name, hashlib.sha256(raw).hexdigest(), _intact(data), data)
-        named, number = record.part("change", "repository"), record.part("change", "id")
+        named, number = _part(data, "change", "repository"), _part(data, "change", "id")
         if not isinstance(named, str) or named.casefold() != repository or not isinstance(number, str):
             self.other_repository += 1
             return
-        self.changed += not record.intact
-        self._by_number.setdefault(number, []).append(record)
+        intact = _intact(data)
+        self.changed += not intact
+        row = self._rows.get(number)
+        if row is None:
+            return
+        listed = _part(data, "agent_involvement", "sessions")
+        sessions = [
+            item.get("session_id") if isinstance(item, dict) else None
+            for item in (listed if isinstance(listed, list) else ())
+        ]
+        record = _Record(
+            name, hashlib.sha256(raw).hexdigest(), intact, _sha(_part(data, "change", "head_sha")),
+            _one_of(_part(data, "gate", "result"), ("pass", "fail")),
+            _part(data, "approval", "recorded") is True,
+            _one_of(_part(data, "approval", "independent"), ("yes", "no", "unknown", "none")),
+            [session for session in sessions if isinstance(session, str) and printable_value(session)],
+            [
+                ticket["id"] for ticket in recorded_tickets(_part(data, "evidence", "request", "facts", "tickets"))
+                if printable_value(ticket["id"])
+            ],
+        )
+        best = self._best.get(number)
+        if best is None or _rank(record, row) > _rank(best, row):
+            self._best[number] = record
 
     def find(self, row: _Row) -> _Record | None:
         """Return the record of the head that was merged, else of the latest run."""
-        records = self._by_number.get(str(row.number), ()) if row.number is not None else ()
-        return max(records, default=None, key=lambda record: (
-            record.intact,
-            row.head is not None and record.part("change", "head_sha") == row.head,
-            record.part("approval", "recorded") is True,
-            _natural(record.path),
-        ))
+        return self._best.get(str(row.number))
+
+
+def _part(data: Any, *names: str) -> Any:
+    for name in names:
+        data = data.get(name) if isinstance(data, dict) else None
+    return data
+
+
+def _rank(record: _Record, row: _Row) -> tuple[Any, ...]:
+    return (
+        record.intact, row.head is not None and record.head == row.head, record.approvals_read, _natural(record.path),
+    )
 
 
 def _intact(data: dict[str, Any]) -> bool:
@@ -797,9 +834,8 @@ def _record_facts(row: _Row, record: _Record) -> dict[str, Any]:
     facts: dict[str, Any] = {
         "path": inert(record.path), "sha256": record.sha256, "intact": record.intact, "covers_merged_head": None,
     }
-    head = _sha(record.part("change", "head_sha"))
-    if record.intact and head and row.head:
-        facts["covers_merged_head"] = head == row.head
+    if record.intact and record.head and row.head:
+        facts["covers_merged_head"] = record.head == row.head
     return facts
 
 
@@ -809,42 +845,36 @@ def _row_dict(
 ) -> dict[str, Any]:
     note = notes.find(row)
     record = records.find(row) if records is not None else None
+    facts = _record_facts(row, record) if record else None
     used = record if record is not None and record.intact else None
+    # A verdict on an earlier head says nothing about the code that was merged.
+    judged = used if facts and facts["covers_merged_head"] is not False else None
     links: dict[str, str] = {}
     for session in _trailer_sessions(row.messages):
         links.setdefault(session, TRAILER_LINK)
     for item in note["sessions"] if note else ():
         links.setdefault(item["session_id"], NOTE_LINK)
-    listed = used.part("agent_involvement", "sessions") if used else None
-    for item in listed if isinstance(listed, list) else ():
-        session = item.get("session_id") if isinstance(item, dict) else None
-        if isinstance(session, str) and printable_value(session):
-            links.setdefault(session, RECORD_LINK)
+    for session in used.sessions if used else ():
+        links.setdefault(session, RECORD_LINK)
     for step in row.steps:
         for commit in (step.commit, *step.merged):
             for session in by_lines.get(commit, ()):
                 links.setdefault(session, LINES_LINK)
 
     review = None
-    if used:
-        review = {"source": RECORD_LINK, "result": _one_of(used.part("gate", "result"), ("pass", "fail"))}
+    if judged:
+        review = {"source": RECORD_LINK, "result": judged.result}
     elif note:
         # A note has no threshold, so it has findings but no verdict.
         review = {
             "source": NOTE_LINK, "result": None,
             "findings": {item["name"]: item["status"] for item in note["findings"]},
         }
-    independent = None
-    if used and used.part("approval", "recorded") is True:
-        independent = _one_of(used.part("approval", "independent"), ("yes", "no", "unknown", "none"))
     named = list(tickets)
     for session in links:
         named += session_tickets.get(session, ())
     if used:
-        named += [
-            ticket["id"] for ticket in recorded_tickets(used.part("evidence", "request", "facts", "tickets"))
-            if printable_value(ticket["id"])
-        ]
+        named += used.tickets
     unique: dict[str, str] = {}
     for ticket in named:
         unique.setdefault(ticket.casefold(), ticket)
@@ -858,8 +888,8 @@ def _row_dict(
         "authors": [inert(name) for name in row.authors],
         "agent_sessions": [{"session_id": session, "link": link} for session, link in links.items()],
         "review": review,
-        "change_record": _record_facts(row, record) if record else None,
-        "approval_independent": independent,
+        "change_record": facts,
+        "approval_independent": judged.independent if judged and judged.approvals_read else None,
         "tickets": list(unique.values()),
     }
 
@@ -937,7 +967,7 @@ def _read_changes(
     repository, host = _repository(toplevel)
     queries = [f"git log --first-parent {tip}"]
     if found.pulls:
-        queries.append(f"git log --first-parent MERGE^2, for {found.pulls} merge(s) that git pull made")
+        queries.append(f"git log --first-parent MERGE^2, for {found.pulls} merge(s) of {name} into a local branch")
     limits: list[str] = []
     token = _platform_token("github")[0]
     on_github = (
@@ -964,6 +994,7 @@ def _read_changes(
             f"Pull requests were found from merge and squash commit messages, because {why}. One whose "
             "commits do not name its number is listed as direct changes, and a message can name a wrong number."
         )
+    numbers = {row.number for row in rows}
     rows = sorted(
         (row for row in rows if since <= row.when <= until),
         key=lambda row: (row.number is None, row.when, row.number or 0),
@@ -974,6 +1005,18 @@ def _read_changes(
         limits.append(
             f"{missing} pull request(s) have no commit on the branch in this clone. Run git fetch and "
             "export again: direct changes can be missing too. If that does not help, the branch was rewritten."
+        )
+    steps = {step.commit: step for row in rows for step in row.steps}
+    hidden = [
+        named for step in steps.values()
+        if (named := {_message_number(text) for text in step.merged.values()} - numbers - {None})
+    ]
+    if hidden:
+        unlisted = set().union(*hidden)
+        limits.append(
+            f"{len(hidden)} merge(s) brought in commits whose messages name {len(unlisted)} other "
+            f"number(s), such as #{min(unlisted)}, that have no row of their own. A pull request that was "
+            f"merged to {name} before such a merge can be missing."
         )
     moved = sum(row.time_from == "estimate" for row in rows)
     if moved:
@@ -1011,7 +1054,7 @@ def export_changes(
         by_lines, compared = _merged_sessions(store, toplevel, branch, until, wanted)
     except _HistoryError as exc:
         raise ChangesExportError(str(exc) or "git history could not be read") from None
-    records = _Records(change_records, facts["repository"] or "") if change_records else None
+    records = _Records(change_records, facts["repository"] or "", rows) if change_records else None
     notes = _Notes(toplevel, rows)
     session_tickets = {
         meta.session_id: [ticket["id"] for ticket in recorded_tickets(meta.tickets)] for meta in store.list_sessions()
