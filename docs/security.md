@@ -458,15 +458,17 @@ write `\.` in single quotes, not `"\\."`. A rule without `replacement` uses
 `<REDACTED>`, and a pattern that is not a valid regular expression is
 skipped. With these rules, `ACME Corp staging at 192.168.1.5` is exported as
 `<company> staging at <internal-ip>`. A `--anonymize-config` file that is
-missing, cannot be read or is not UTF-8 stops the export with one `Error:`
-line that names it, and exit 1, so export never runs with other rules than
-the ones you named. The project file may be absent. When it cannot be read or
-is not UTF-8, export prints one `Warning:` line that names it and says its
-custom rules were not applied, and exports with the built-in rules. The
+missing, cannot be read, is not UTF-8 or holds no rule with a valid pattern
+stops the export with one `Error:` line that names it, and exit 1, so export
+never runs with other rules than the ones you named. The project file may be
+absent. When it cannot be read or is not UTF-8, export prints one `Warning:`
+line that names it and says its custom rules were not applied, and exports
+with the built-in rules. The
 summary lists each custom rule that matched, as `custom: <pattern>` or as the
 rule's `description`, so a missing line means that the rule matched nothing
 or that its pattern is not a valid regular expression.
-`--anonymize-config` cannot be combined with `--relative-tags`.
+`--anonymize-config` requires `--anonymize` and cannot be combined with
+`--relative-tags`.
 
 ### Number repeated identifiers
 

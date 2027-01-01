@@ -537,7 +537,8 @@ def _export_anonymize_not_used(args: argparse.Namespace) -> str | None:
     """Return why export would ignore --anonymize, or None.
 
     --scores, --metrics and --backend send the session as recorded, so the
-    flag is refused there instead of dropped.
+    flag is refused there instead of dropped. --anonymize-config without
+    --anonymize is refused too, since the export would then not be anonymized.
     """
     tags = getattr(args, "relative_tags", None)
     if tags is not None:
@@ -548,6 +549,8 @@ def _export_anonymize_not_used(args: argparse.Namespace) -> str | None:
         if getattr(args, "anonymize_config", None) is not None:
             return "--relative-tags cannot be combined with --anonymize-config"
     if not getattr(args, "anonymize", False):
+        if getattr(args, "anonymize_config", None) is not None:
+            return "--anonymize-config requires --anonymize"
         return None
     for flag in ("scores", "metrics", "backend"):
         if getattr(args, flag, None):

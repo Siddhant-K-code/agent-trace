@@ -3551,10 +3551,11 @@ document with the default `json`, and also with `csv`, `ndjson`, `otlp`,
 counts only and writes nothing. Export reads the rules from
 `--anonymize-config FILE`, else from `.agent-strace/anonymize.yaml` or
 `.agent-strace/anonymize.yml`, as UTF-8 with or without a byte order mark. A
-FILE that is missing, cannot be read or is not UTF-8 stops export with one
-line, such as `Error: cannot read --anonymize-config file rules.yaml: it does
-not exist`, and exit 1 before anything is written. The project file may be
-absent. When it cannot be read or is not UTF-8, export prints one `Warning:`
+FILE that is missing, cannot be read, is not UTF-8 or holds no rule with a
+valid pattern stops export with one line, such as `Error: cannot read
+--anonymize-config file rules.yaml: it does not exist`, and exit 1 before
+anything is written. The project file may be absent. When it cannot be read
+or is not UTF-8, export prints one `Warning:`
 line that names it and says its custom rules were not applied, and goes on
 with the built-in rules. See
 [Trace anonymization](security.md#trace-anonymization) for what is replaced
@@ -3666,6 +3667,8 @@ exit 1:
   anonymized JSON only`, or the flag it is not used with.
 - `--anonymize` with `--format aw-session`, `autofa` or `task`: `--anonymize
   is not used with --format task; it writes anonymized JSON only`.
+- `--anonymize-config` without `--anonymize`, which would export the session
+  as recorded: `--anonymize-config requires --anonymize`.
 - `--label` or `--label-from` without `--format autofa`: `--label is used
   only with --format autofa`. Both together: `--label and --label-from cannot
   be used together`.
@@ -5868,7 +5871,7 @@ agent-strace mcp-scan [--session ID] [--since DURATION_OR_DATE] [--watch]
 ```
 Scan recorded sessions for runtime MCP tool poisoning indicators. Checks include suspicious tool description instructions, description hash drift against earlier sessions, and risky sequences such as credential reads followed by external HTTP calls. It exits 1 when any finding has high severity or a session was not read in full, and 0 otherwise. `--watch` prints text whatever `--format` says, and exits 0 when the session's `session_end` event arrives.
 
-Without `--session`, mcp-scan scans every event it can read. It leaves out a line of `events.ndjson` that is not an event and an event whose data is not a JSON object. As in `--watch`, event numbers count every event but not a line that is not one. A session that has a mismatched event or cannot be read at all is not scanned and does not count in `Sessions scanned`. The report counts every session it did not read in full on a `Not read in full:` line, then names each one with the reason, such as `line 2 of events.ndjson is not valid JSON`, and never prints `No MCP poisoning indicators detected.` When it found nothing it prints `No MCP poisoning indicators in the events that were read.` JSON lists them in `unreadable` as `session_id` and `reason`, and counts them in `summary.unreadable`. `--session` refuses such a session instead, with one `Error:` line and exit 1 (see [non-object event data](#sessions-with-non-object-event-data) and [unreadable events](#sessions-with-mismatched-or-unreadable-events)).
+Without `--session`, mcp-scan scans every event it can read, in the sessions it scans and in the earlier sessions it compares tool descriptions with. It leaves out a line of `events.ndjson` that is not an event and an event whose data is not a JSON object. As in `--watch`, event numbers count every event but not a line that is not one. A session that has a mismatched event or cannot be read at all is not scanned and does not count in `Sessions scanned`. The report counts every session it did not read in full on a `Not read in full:` line, then names each one with the reason, such as `line 2 of events.ndjson is not valid JSON`, and never prints `No MCP poisoning indicators detected.` When it found nothing it prints `No MCP poisoning indicators in the events that were read.` JSON lists them in `unreadable` as `session_id` and `reason`, and counts them in `summary.unreadable`. `--session` refuses such a session instead, with one `Error:` line and exit 1 (see [non-object event data](#sessions-with-non-object-event-data) and [unreadable events](#sessions-with-mismatched-or-unreadable-events)).
 
 | Flag | Description |
 |---|---|

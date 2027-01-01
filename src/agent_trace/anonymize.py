@@ -340,7 +340,7 @@ _PROJECT_RULE_PATHS = (Path(".agent-strace/anonymize.yaml"), Path(".agent-strace
 
 
 class RulesFileError(ValueError):
-    """The --anonymize-config file cannot be read. The message names it."""
+    """The --anonymize-config file cannot be read or holds no usable rule. The message names it."""
 
 
 def _read_rules_text(path: Path) -> str:
@@ -364,9 +364,10 @@ def _load_custom_rules(
 ) -> list[AnonymizationRule]:
     """Return the custom rules from *config_path*, else from the project file.
 
-    A *config_path* that is missing, cannot be read or is not UTF-8 raises
-    RulesFileError, so export never runs with other rules than the ones
-    named. Without one, the first of .agent-strace/anonymize.yaml and
+    A *config_path* that is missing, cannot be read or is not UTF-8, or that
+    holds no rule with a valid pattern, raises RulesFileError, so export
+    never runs with other rules than the ones named. Without one, the first
+    of .agent-strace/anonymize.yaml and
     .agent-strace/anonymize.yml that exists is read. When it cannot be read
     or is not UTF-8, one warning line that names it goes to *warn*
     (default: stderr) and no custom rule is applied.
@@ -379,7 +380,14 @@ def _load_custom_rules(
             raise RulesFileError(
                 f"cannot read --anonymize-config file {inert(str(path))}: {exc}"
             ) from None
-        return _parse_custom_rules(text)
+        rules = _parse_custom_rules(text)
+        if not rules:
+            # A file read without a usable rule would export as if unnamed.
+            raise RulesFileError(
+                f"cannot use --anonymize-config file {inert(str(path))}: "
+                "it holds no rule with a valid pattern"
+            )
+        return rules
 
     for path in _PROJECT_RULE_PATHS:
         try:

@@ -282,14 +282,18 @@ def _previous_descriptions(
 ) -> dict[str, ToolDescription]:
     """Return the latest earlier description of each tool name.
 
-    With *skip_non_object*, an earlier event whose data is not an object is
-    left out. Without it, such a session_start raises, so a caller that
-    reads only checked sessions never compares with part of one.
+    With *skip_non_object*, as in the store scan, an earlier event whose
+    data is not an object and a line that is not an event are left out, and
+    the session's other events still count. Without it, such a session_start
+    raises, so a caller that reads only checked sessions never compares with
+    part of one.
     """
     previous: dict[str, ToolDescription] = {}
     for meta in _previous_sessions(store, current_session_id):
         try:
-            events = store.load_events(meta.session_id)
+            events = store.load_events(
+                meta.session_id, unreadable_lines=[] if skip_non_object else None,
+            )
         except Exception:
             continue
         if skip_non_object:

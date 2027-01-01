@@ -1156,6 +1156,37 @@ class TestRulesFiles(unittest.TestCase):
             1, "", "Error: cannot read --anonymize-config file latin1.yaml: it is not UTF-8 text\n",
         ))
 
+    def test_named_file_without_a_usable_rule_is_refused(self):
+        # Before, a typo such as "rule:", or only invalid patterns, exported
+        # with the built-in rules alone.
+        for name, text in (
+            ("typo.yaml", "rule:\n  - pattern: 'ACME Corp'\n"),
+            ("invalid.yaml", "rules:\n  - pattern: 'ACME[ Corp'\n"),
+        ):
+            with self.subTest(name=name):
+                Path(name).write_text(text, encoding="utf-8")
+                self.assertEqual(self.export("--anonymize-config", name, "--output", "anon.out"), (
+                    1, "", f"Error: cannot use --anonymize-config file {name}: "
+                    "it holds no rule with a valid pattern\n",
+                ))
+                self.assertFalse(Path("anon.out").exists())
+
+    def test_named_file_without_anonymize_is_refused(self):
+        # Before, export wrote the session as recorded, not anonymized.
+        Path("rules.yaml").write_text("rules:\n  - pattern: 'ACME Corp'\n", encoding="utf-8")
+        args = self.parser.parse_args([
+            "--trace-dir", str(self.store.base_dir), "export", self.meta.session_id,
+            "--anonymize-config", "rules.yaml", "--output", "out.json",
+        ])
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = self.cli.cmd_export(args)
+        self.assertEqual(
+            (code, out.getvalue(), err.getvalue()),
+            (1, "", "--anonymize-config requires --anonymize\n"),
+        )
+        self.assertFalse(Path("out.json").exists())
+
     def test_project_file_that_is_not_utf8_warns_once(self):
         # Before, the project rules were dropped without a message.
         self.write_project_rules(b"rules:\n  - pattern: 'caf\xe9'\n    replacement: '<cafe>'\n")
