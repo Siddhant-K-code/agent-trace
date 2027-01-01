@@ -21,13 +21,16 @@ Each session becomes an OpenTelemetry trace. Each tool call becomes a span with
 duration, input arguments, and output. Errors become spans with error status and
 exception events. User prompts and assistant responses become events on the root span.
 
+These examples use `--format otlp`. `--format otlp-genai` sends the same
+session with a span per model call, tokens and cost, and is what most
+recipes in the
+[per-backend setup](https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/production.md#per-backend-setup)
+use.
+
 ## Datadog
 
-Datadog accepts OTLP traces via the Datadog Agent or directly via their intake API.
-
-### Via Datadog Agent
-
-The Datadog Agent has a built-in OTLP receiver on port 4318. Enable it in
+Send traces through the Datadog Agent. The Agent has a built-in OTLP receiver
+on port 4318. Enable it in
 `datadog.yaml`:
 
 ```yaml
@@ -46,16 +49,10 @@ agent-strace export <session-id> --format otlp \
   --service-name my-coding-agent
 ```
 
-### Direct intake
-
-```bash
-agent-strace export <session-id> --format otlp \
-  --endpoint https://http-intake.logs.datadoghq.com:443 \
-  --header "DD-API-KEY: $DD_API_KEY" \
-  --service-name my-coding-agent
-```
-
-Traces appear in Datadog APM under the service name you specify.
+Traces appear in Datadog APM under the service name you specify. Send them
+to the Agent, not to the Datadog logs intake
+(`http-intake.logs.datadoghq.com`); see
+[production.md](https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/production.md#datadog).
 
 ## Honeycomb
 
@@ -120,8 +117,10 @@ agent-strace export <session-id> --format otlp \
 
 ## Automation
 
-Export every session automatically after Claude Code finishes by adding a
-`SessionEnd` hook:
+Export every session automatically after Claude Code finishes. Replace the
+`SessionEnd` hook that `agent-strace setup` wrote with this one, and keep
+anything its command had before `session-end`, such as
+`AGENT_TRACE_NO_REDACT=1`:
 
 ```json
 {
@@ -129,12 +128,21 @@ Export every session automatically after Claude Code finishes by adding a
     "SessionEnd": [{
       "hooks": [{
         "type": "command",
-        "command": "agent-strace hook session-end && agent-strace export $(cat .agent-traces/.active-session 2>/dev/null || echo latest) --format otlp --endpoint http://localhost:4318"
+        "command": "agent-strace hook session-end && agent-strace export --format otlp --endpoint http://localhost:4318"
       }]
     }]
   }
 }
 ```
+
+`hook session-end` closes the session first, and `export` without a session
+ID sends the newest session in the store, which is the one that just ended
+unless another session in the same repository started after it. On success
+`export` prints one line on stderr, such as
+`Exported 4 events to http://localhost:4318 (HTTP 200)`, and exits 0.
+
+Keep the two commands in one hook. Claude Code runs the hooks of one event
+in parallel, so a separate export hook can run before the session is closed.
 
 ## Inspecting the OTLP payload
 
@@ -150,22 +158,21 @@ Without `--output`, export writes `trace-<12-character session ID>-otlp.json`.
 
 ## What you see in your dashboard
 
-A typical agent session trace looks like:
+The repository's
+[synthetic session](https://github.com/Siddhant-K-code/agent-trace/blob/main/tests/fixtures/otlp_genai/session.json),
+exported with `--format otlp`, is this trace:
 
 ```
-agent-session (claude-code)                    [1m52s]
-├── Glob                                       [51ms]
-├── Glob                                       [51ms]
-├── Bash ($ python -m pytest tests/ -v)        [21.6s]  ERROR
-├── Bash ($ python3 -m pytest tests/ -v)       [10.7s]  ERROR
-├── Bash ($ which pytest)                      [51ms]
-├── Read (/pyproject.toml)                     [43ms]
-├── Bash ($ pip install -e ".[dev]")           [12.1s]
-└── Bash ($ uv run --with pytest pytest)       [5.88s]
+agent-session (claude-code)     [4.0s]   ERROR (ShellError)
+├── tool/Read                   [20ms]   tool.input.file_path: README.md
+├── tool/Bash                   [50ms]   ERROR, exception: command failed
+└── tool/Search                 [1ms]
 
 Events on root span:
-  user_prompt: "how many tests does this project have?"
-  assistant_response: "75 tests, all passing in 3.60s."
+  user_prompt: "[REDACTED:synthetic-secret] inspect the fixture"
+  gen_ai.system.message: chat, claude-3-5-sonnet, 12 input tokens
+  gen_ai.assistant.message: 8 output tokens, finish reason end_turn
+  assistant_response: "The fixture is complete."
 ```
 
 Each span has attributes for tool inputs and outputs. Errors have exception

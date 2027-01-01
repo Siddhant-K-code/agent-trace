@@ -4,6 +4,8 @@ Run a central collector so agents in containers, CI, and serverless functions ca
 
 One collector serves one organization and stores its traces as NDJSON files, with no database. See [ADR-0012](https://github.com/Siddhant-K-code/agent-trace/blob/main/ADRs/0012-server-side-event-collector.md) for design rationale.
 
+Sessions reach it in two ways: hooks stream each event as it happens ([Quick start](#quick-start)), or `push` uploads sessions the hooks saved locally ([Upload saved sessions with push](#upload-saved-sessions-with-push)). Any program can serve the same [collector wire contract](collector-contract.md). To send spans to an observability backend such as Datadog or Honeycomb instead, see [OTLP export](production.md).
+
 ---
 
 ## Local or remote collector
@@ -35,14 +37,64 @@ export AGENT_STRACE_ENDPOINT=http://collector:4317
 
 Only two producers read `AGENT_STRACE_ENDPOINT`:
 
-- The `agent-strace hook` commands that agent CLI hooks run (Claude Code, Codex, Gemini CLI, Cursor, and GitHub Copilot CLI; see [CLI hooks setup](setup.md#option-1-cli-hooks-recommended)). They send events and session metadata to the collector. With `--metadata-only` they send what [`push`](commands.md#push) sends under its metadata tier, with `upload_tier: "metadata"` on the session; see [`hook`](commands.md#hook).
+- The `agent-strace hook` commands that agent CLI hooks run (Claude Code, Codex, Gemini CLI, Cursor, GitHub Copilot CLI, OpenCode and Amp; see [CLI hooks setup](setup.md#option-1-cli-hooks-recommended)). They send events and session metadata to the collector. With `--metadata-only` they send what [`push`](commands.md#push) sends under its metadata tier, with `upload_tier: "metadata"` on the session; see [`hook`](commands.md#hook).
 - The Python framework integrations in `agent_trace.integrations` (see [integrations.md](integrations.md)). They send events only.
 
 Their POSTs do not follow redirects, so set the final URL.
 
-Any other process ignores it, including a plain `python my_agent.py`, `agent-strace record`, and `agent-strace watch`. To stream from `watch`, use `--stream-to` (see [Live streaming from watch](#live-streaming-from-watch)).
+Any other process ignores it, including a plain `python my_agent.py`, `agent-strace record`, `agent-strace watch` and `agent-strace push`. To stream from `watch`, use `--stream-to` (see [Live streaming from watch](#live-streaming-from-watch)). To upload sessions the hooks saved locally, use `push` (see [Upload saved sessions with push](#upload-saved-sessions-with-push)).
 
-The server writes traces in the same `.agent-traces/` format as local mode. All existing CLI commands work against its storage directory.
+The server writes traces in the same `.agent-traces/` format as local mode. All existing CLI commands work against its storage directory, so an auditor can read it in place:
+
+```bash
+agent-strace --trace-dir ./traces list
+agent-strace --trace-dir ./traces verify <session-id>
+agent-strace --trace-dir ./traces health <session-id>
+```
+
+`verify` checks the hash chain the collector built as it stored each line. A session that `push` uploaded carries `seq` and the [contract session fields](collector-contract.md#session-fields), so `agent-strace validate` reports it as `schema_invalid`. [Standalone reports](#api-reference) are separate files that `list` does not show. To read a collector you cannot reach on disk, use [`org-report --endpoint`](#organization-reports-from-a-collector).
+
+---
+
+## Upload saved sessions with push
+
+Hooks without `AGENT_STRACE_ENDPOINT` keep each session in the repository's `.agent-traces/`. To send those sessions to the collector later, sign the machine in once with [`login`](commands.md#login), then run [`push`](commands.md#push). `push` sends only the metadata tier: event types, times, IDs, counts and tool names, with prompts, commands, paths and tool output left out or replaced by `[OMITTED]`. It confirms each session by the collector's `event_count` and `max_seq`.
+
+```bash
+# On the collector host
+agent-strace server keygen
+agent-strace server --storage ./traces --auth-key ast_<key>
+
+# On each agent machine, in a repository with recorded sessions
+agent-strace login --endpoint https://collector.example.com
+agent-strace push --dry-run --show
+agent-strace push
+```
+
+`agent-strace server` has no [sign-in](collector-contract.md#sign-in), so `login` asks for the key and reads it without echo. Against a collector on `http://127.0.0.1:4317`:
+
+```text
+This machine signs in as work-laptop; --machine-name sets another name.
+http://127.0.0.1:4317 does not offer sign-in. Give a key it accepts, such as one from agent-strace server keygen.
+Key (not shown):
+The collector accepted the key.
+```
+
+It then lists the projects with recent sessions, asks which to turn off, and offers automatic uploads. A later `push` prints one line for each session it sends:
+
+```text
+Pushing to http://127.0.0.1:4317 (metadata tier).
+  sess-one  uploaded: 6 events confirmed (6 sent in this run)
+Done: 1 uploaded, 0 up to date, 0 not uploaded.
+```
+
+A run with nothing new prints `Done: 0 uploaded, 1 up to date, 0 not uploaded.` and sends no event line. The collector stores each (`session_id`, `seq`) once, so a run that is cut off or repeated stores nothing twice.
+
+- **CI job.** A job has no terminal, so pipe the key from a secret and keep the project list as shown: `printf '%s\n' "$COLLECTOR_KEY" | agent-strace login --endpoint "$COLLECTOR_URL" --key-stdin --yes`, then `agent-strace push`. Run both after the agent has recorded its sessions: `login` lists only projects that already have sessions, and `push` skips, with exit 0, the sessions of a project that `login` did not list. `push` exits 1 when a session it sends is not uploaded. To send each event as it happens instead, set `AGENT_STRACE_ENDPOINT` and `AGENT_STRACE_AUTH_KEY` for the hooks (see [Authentication](#authentication)).
+- **New sessions on a laptop.** `agent-strace push on --all`, in a terminal, opts this machine in to automatic uploads of new hook sessions. A hook then starts a detached upload. See [Upload sessions across repositories](setup.md#upload-sessions-across-repositories) for sessions in many repositories.
+- **What leaves the machine.** `push --dry-run --show` prints every body and line on your terminal and sends nothing. [push-files.md](push-files.md) has the files `login` and `push` keep.
+
+`push` sends the key saved in `~/.agent-strace/push.json`, only to the endpoint saved with it. It never reads `AGENT_STRACE_ENDPOINT` or `AGENT_STRACE_AUTH_KEY`, so hook streaming and `push` have separate settings.
 
 ---
 
@@ -97,6 +149,8 @@ docker build -t agent-strace-server .
 docker run -p 4317:4317 -v $(pwd)/traces:/data agent-strace-server
 ```
 
+`AGENT_STRACE_STORAGE` sets the storage directory when `--storage` is not given. The container listens on `0.0.0.0`, so give it a key for anything beyond your own machine: add `-e AGENT_STRACE_AUTH_KEY=ast_<key>` to `docker run` (see [Authentication](#authentication)).
+
 ---
 
 ## API reference
@@ -111,6 +165,21 @@ docker run -p 4317:4317 -v $(pwd)/traces:/data agent-strace-server
 | `GET` | `/sessions/<id>` | Read metadata for a session, with `event_count` and `max_seq` |
 | `GET` | `/sessions/<id>/events` | Stream events for a session |
 | `GET` | `/health` | Liveness check: `{"status": "ok", "sessions": N}` |
+
+The server does not serve the contract's `DELETE /sessions/<id>` and
+`DELETE /sessions`, which get 501, or its sign-in paths `POST /auth/device`
+and `POST /auth/token`, which get 401 without the key and 404 with it. See
+[What agent-strace server implements](collector-contract.md#what-agent-strace-server-implements).
+
+`POST /evidence` reads a body of at most 4096 bytes, or `--max-body-bytes`
+when that is lower, and answers 200 with the case code. The same report
+sent again gets 200, and a different report under the same case code gets
+409. A body that is not a valid report gets 400. `GET /evidence/<case code>`
+answers 400 for a path that is not a case code (`ev1_` and 32 lowercase hex
+digits) and 404 for a report it does not have. Each report is a file named
+`.<case code>.json`, with mode `0600`, in the storage directory, apart from
+the session directories. The access log names `/evidence` without the case
+code.
 
 Any POST with an `Origin` header gets `403`. On a loopback address without
 `--auth-key`, a GET whose `Host` is not `localhost`, an IP address or an
@@ -240,6 +309,18 @@ and a missing `timestamp` with the current time. An update ignores
 `_unknown_fields`, as it ignores every key that is not a metadata field, and
 a `POST /events` line keeps it.
 
+It also keeps the shapes of a
+[standalone report](collector-contract.md#standalone-check-reports) out of
+sessions. `POST /sessions`, on a create and on an update, gets 400
+`evidence requires a separate upload` when its `session_id` is a case code
+(`ev1_` and 32 hex digits, in any letter case), when its `upload_tier` is
+`evidence-only`, or when it has an `evidence` object with all four report
+markers `version`, `chain_ok`, `matched_retries` and `clean_passes`. A
+`POST /events` line with such a `session_id` is refused as
+`invalid_session_id`, and one with such a top-level field as
+`invalid_event`. An `evidence` field without all four markers is stored like
+any other field.
+
 GET session IDs are URL-decoded as one containment-safe path component, so
 legacy IDs containing spaces, Unicode, or more than 128 characters remain
 readable. POST routes retain the strict 1–128 character ASCII policy for new
@@ -305,12 +386,14 @@ lists them in `refused`, as the
 | is not JSON, such as a line with U+2028 outside its strings | `invalid_json` |
 | is JSON but not an object | `not_an_object` |
 | has no `session_id`, or one that is not a string of 1 to 128 characters from `A-Z a-z 0-9 . _ -`, such as a number, `true` or `null` | `invalid_session_id` |
+| has a `session_id` that is a standalone report case code, `ev1_` and 32 hex digits in any letter case | `invalid_session_id` |
 | has a `data` that is not an object | `invalid_data` |
 | has a `timestamp` that is not a Unix time in seconds | `invalid_timestamp` |
 | has a `seq` that is not a JSON integer from 1 to 2^53 - 1, such as `0`, `2.0` or `"1"` | `invalid_seq` |
 | has a `tenant_id` other than its session's | `tenant_mismatch` |
 | has no `event_type` or an unknown one, nests more than 128 levels, or has a `tenant_id` that is not a string, is only white space, has more than 256 Unicode code points or holds a character of Unicode category Cc | `invalid_event` |
 | is for a session that `agent-strace tenant delete` erased, or whose directory or `meta.json` is a symlink | `invalid_event` |
+| has a top-level `upload_tier` of `evidence-only`, or an `evidence` object with all four report markers | `invalid_event` |
 | is for a session whose stored files cannot be read, such as an `events.ndjson` with bytes that are not UTF-8, or a corrupt `meta.json` when the line has a `tenant_id` | `session_unreadable` |
 | could not be written, such as to a read-only storage directory | `internal_error` |
 
@@ -378,9 +461,10 @@ because an older collector stored them from a `POST /sessions` body. When
 cannot read it, 500 with `the collector could not read the session`, and the
 cause goes to stderr.
 
-The collector keeps no file besides `meta.json` and `events.ndjson`. It keeps,
-in memory, what each session's `events.ndjson` holds: its count, its `seq`
-values, and the point up to which it has read the file. The `seq` values are
+For a session, the collector keeps no file besides `meta.json` and
+`events.ndjson`. It keeps, in memory, what each session's `events.ndjson`
+holds: its count, its `seq` values, and the point up to which it has read
+the file. The `seq` values are
 kept as runs of consecutive numbers, 16 bytes per run, so a session numbered
 1, 2, 3 and on takes one run however long it is. The first request about a
 session after the collector starts reads its `events.ndjson` whole, which
@@ -553,6 +637,24 @@ export AGENT_STRACE_AUTH_KEY=ast_a3f9b2c1d4e5f6a7b8c9d0e1f2a3b4c5
 `agent-strace watch --stream-to` does not send an `Authorization` header and has no flag to add one, so a collector started with `--auth-key` rejects its requests with 401. Stream from `watch` only to a collector that runs without `--auth-key`.
 
 Key format: `ast_` prefix + 32 hex characters. Generated with `secrets.token_hex(16)` — no new dependencies.
+
+---
+
+## Stop sending to a collector
+
+Each way of sending has its own switch:
+
+| To stop | Do this |
+|---|---|
+| Hooks and Python integrations streaming events | Unset `AGENT_STRACE_ENDPOINT` in the environment the agent starts from. The hooks then write to the local `.agent-traces/` again |
+| Automatic uploads of new hook sessions | Run `agent-strace push off --all`. `agent-strace push off` in a directory excludes only that project, from manual and automatic uploads |
+| Every `push` in one environment, such as a CI job | Set `AGENT_STRACE_PUSH=0`. `push` then stops with `Error: uploads disabled by AGENT_STRACE_PUSH.` and exits 1. `push --dry-run` still prints, and hooks queue no automatic upload |
+| This machine's key | Run `agent-strace logout`. It keeps the project choices and sends no request |
+| The key at the collector | Start `agent-strace server` with a new `--auth-key`. Every client then needs the new key |
+
+`AGENT_STRACE_PUSH=0` does not stop hook streaming, and unsetting
+`AGENT_STRACE_ENDPOINT` does not stop `push`. Product telemetry is separate:
+see [Product telemetry](telemetry.md).
 
 ---
 
