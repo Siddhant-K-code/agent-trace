@@ -34,8 +34,9 @@ from optional or experimental surfaces.
    existing hooks instead of replacing unrelated settings. See the
    [Claude Code hook example](setup.md#option-1-cli-hooks-recommended).
    For Codex, back up an existing `~/.codex/hooks.json` before running
-   setup because the command overwrites that file. `--cli cursor` overwrites
-   `.cursor/hooks.json` the same way, with no backup.
+   setup because the command overwrites that file. `--cli cursor` merges into
+   an existing `.cursor/hooks.json` instead, keeping its other hooks, and
+   backs it up once as `.cursor/hooks.json.agent-strace.bak`.
 
 3. **Check the installed capture adapter.**
    Before recording, verify the provider config and agent-trace executable:

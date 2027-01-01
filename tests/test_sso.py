@@ -265,6 +265,18 @@ class TestTokenStorageLocking(unittest.TestCase):
         self.assertTrue(clear_auth_token("https://a.example.com"))
         self.assertEqual(self._auth_file.stat().st_mode & 0o777, 0o600)
 
+    @unittest.skipIf(os.name == "nt", "POSIX file modes")
+    def test_a_folder_others_can_read_is_set_to_0700(self):
+        # ~/.agent-strace also holds the push.json key; login sets it to 0700.
+        folder = self._auth_file.parent
+        folder.mkdir(parents=True)
+        folder.chmod(0o755)
+        save_auth_token("https://a.example.com", "tok", time.time() + 3600)
+        self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+        folder.chmod(0o755)
+        self.assertTrue(clear_auth_token("https://a.example.com"))
+        self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+
     def test_write_leaves_no_temp_files_and_keeps_format(self):
         save_auth_token("https://a.example.com", "tok", 123.0)
         names = sorted(p.name for p in self._auth_file.parent.iterdir())

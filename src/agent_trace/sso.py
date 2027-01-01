@@ -39,7 +39,7 @@ import urllib.error
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .fileutil import file_lock, write_atomic
+from .fileutil import file_lock, private_directory, write_atomic
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -287,7 +287,8 @@ def _write_auth_file(data: dict) -> None:
 
 
 def _auth_file_lock():
-    _AUTH_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # The folder holds tokens and the push.json key, so make it private, as login does.
+    private_directory(_AUTH_FILE.parent)
     return file_lock(_AUTH_FILE, timeout=_AUTH_LOCK_TIMEOUT)
 
 

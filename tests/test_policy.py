@@ -674,5 +674,79 @@ class TestGeneratedPolicyAuditsItsOwnSessionWithAbsolutePaths(unittest.TestCase)
         self._assert_passes(policy, audit, reads, writes)
 
 
+class TestPolicyWithoutOutput(unittest.TestCase):
+    """Without --output, ``policy generate`` prints the policy and writes
+    nothing, so a bare ``agent-strace policy`` keeps a hand-written
+    .agent-scope.json. It used to replace it, with exit 0."""
+
+    SESSION = "b2b2b2b2b2b2b2b2"
+    HAND_WRITTEN = '{\n  "files": {"write": {"deny": ["secrets/**"]}}\n}\n'
+    HINT = "No file written. To write this policy, add --output .agent-scope.json\n"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.traces = self.root / "traces"
+        store = TraceStore(str(self.traces), redact=False)
+        store.create_session(SessionMeta(session_id=self.SESSION, agent_name="claude-code", started_at=0.0))
+        for event_type, data in (
+            (EventType.SESSION_START, {"provider": "claude"}),
+            (EventType.TOOL_CALL, {"tool_name": "Bash", "tool_use_id": "t0",
+                                   "arguments": {"command": "pytest -q"}}),
+            (EventType.SESSION_END, {}),
+        ):
+            store.append_event(self.SESSION, TraceEvent(
+                event_type=event_type, timestamp=1.0, session_id=self.SESSION, data=data,
+            ))
+        self.scope = self.root / ".agent-scope.json"
+        self.scope.write_text(self.HAND_WRITTEN, encoding="utf-8")
+        self.env = without_telemetry({
+            key: value for key, value in os.environ.items()
+            if not key.startswith("AGENT_STRACE_") and key != "AGENT_TRACE_DIR"
+        })
+        self.env["HOME"] = str(self.root)
+        self.env["PYTHONPATH"] = os.pathsep.join(
+            item for item in (str(_SRC), self.env.get("PYTHONPATH", "")) if item
+        )
+
+    def run_cli(self, *argv):
+        return subprocess.run(
+            [sys.executable, "-m", "agent_trace.entry", "--trace-dir", str(self.traces), *argv],
+            capture_output=True, text=True, encoding="utf-8", env=self.env, cwd=self.root, timeout=120,
+        )
+
+    def test_bare_policy_and_generate_keep_the_existing_file(self):
+        for argv in (
+            ("policy",), ("policy", "generate"), ("policy", self.SESSION), ("policy", "--dry-run"),
+        ):
+            with self.subTest(argv=argv):
+                result = self.run_cli(*argv)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.scope.read_text(encoding="utf-8"), self.HAND_WRITTEN)
+                self.assertIn("Generated policy (dry run):", result.stdout)
+                self.assertIn('"pytest *"', result.stdout)
+                self.assertTrue(result.stdout.endswith(self.HINT), result.stdout)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), [".agent-scope.json", "traces"])
+
+    def test_output_replaces_the_named_file(self):
+        result = self.run_cli("policy", "--output", ".agent-scope.json")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "Policy written to .agent-scope.json\n")
+        self.assertEqual(json.loads(self.scope.read_text(encoding="utf-8"))["commands"]["allow"], ["pytest *"])
+
+    def test_dry_run_with_output_writes_nothing_and_needs_no_hint(self):
+        result = self.run_cli("policy", "generate", "--output", "other.json", "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Generated policy (dry run):", result.stdout)
+        self.assertNotIn("No file written", result.stdout)
+        self.assertFalse((self.root / "other.json").exists())
+
+    def test_output_has_no_default(self):
+        from agent_trace.cli import build_parser
+
+        self.assertIsNone(build_parser().parse_args(["policy", "generate"]).output)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -413,7 +413,8 @@ def cmd_policy(args: argparse.Namespace) -> int:
             return 1
         session_ids_raw = [s.session_id for s in all_sessions]
 
-    # Default: dry-run when no --output given
+    # Without --output, print the policy and write nothing, so a bare
+    # `agent-strace policy` never replaces a hand-written .agent-scope.json.
     if not output_path and not dry_run:
         dry_run = True
 
@@ -430,6 +431,10 @@ def cmd_policy(args: argparse.Namespace) -> int:
 
     if dry_run or not output_path:
         format_suggestion(suggestion, dry_run=True)
+        if not output_path:
+            sys.stdout.write(
+                "No file written. To write this policy, add --output .agent-scope.json\n"
+            )
         return 0
 
     policy_dict = render_policy_json(suggestion)
