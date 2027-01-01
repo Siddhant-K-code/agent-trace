@@ -651,7 +651,11 @@ def cmd_config_watch(args: argparse.Namespace) -> int:
         since_ts: float | None = None
         if since_str:
             from .lint import _parse_since
-            since_ts = _parse_since(since_str)
+            try:
+                since_ts = _parse_since(since_str)
+            except ValueError as exc:
+                sys.stderr.write(f"Error: {exc}\n")
+                return 1
         affected = find_affected_sessions(store, workspace_root, since=since_ts)
         if fmt == "json":
             sys.stdout.write(json.dumps([

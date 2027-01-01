@@ -725,7 +725,11 @@ def cmd_lint(args: argparse.Namespace) -> int:
     if lint_all:
         sessions = store.list_sessions()
         if since_str:
-            cutoff = _parse_since(since_str)
+            try:
+                cutoff = _parse_since(since_str)
+            except ValueError as exc:
+                sys.stderr.write(f"Error: {exc}\n")
+                return 1
             # A start that is not a usable time is in no window.
             sessions = [
                 s for s in sessions
@@ -800,7 +804,7 @@ def _parse_since(s: str) -> float:
 
     s = s.strip()
     multipliers = {"d": 86400, "h": 3600, "m": 60, "s": 1}
-    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([dhms])", s, re.IGNORECASE)
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([dDhHms])", s)
     if match is not None:
         offset = float(match.group(1)) * multipliers[match.group(2).lower()]
         if math.isfinite(offset):

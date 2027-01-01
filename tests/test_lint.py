@@ -1214,16 +1214,63 @@ class TestParseSince(unittest.TestCase):
             datetime(2026, 12, 5, 0, 0, tzinfo=timezone.utc).timestamp(),
         )
 
+    def test_naive_iso_is_utc_away_from_utc(self):
+        from datetime import datetime, timezone
+        from agent_trace.lint import _parse_since
+
+        try:
+            from test_models import use_time_zone
+        except ImportError:
+            from tests.test_models import use_time_zone
+
+        use_time_zone(self, "<-12>12")
+        self.assertEqual(
+            _parse_since("2026-12-05T12:00:00"),
+            datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc).timestamp(),
+        )
+        self.assertEqual(
+            _parse_since("2026-12-05"),
+            datetime(2026, 12, 5, 0, 0, tzinfo=timezone.utc).timestamp(),
+        )
+
     def test_invalid_values_raise_value_error(self):
         from agent_trace.lint import _parse_since
 
         for bad in (
             "", "   ", "d", "xd", "bogus", "infd", "nand", "-5d",
-            "1e2d", "\u0661d", "1" + "0" * 400 + "d", "2026-13-01",
+            "1e2d", "3M", "7\u017f", "\u0661d", "1" + "0" * 400 + "d", "2026-13-01",
         ):
             with self.subTest(bad=bad[:16]):
                 with self.assertRaises(ValueError):
                     _parse_since(bad)
+
+    def test_cli_commands_report_invalid_since_without_traceback(self):
+        import argparse
+        import io
+        from contextlib import redirect_stderr
+        from agent_trace.config_watch import cmd_config_watch
+        from agent_trace.lint import cmd_lint
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lint_args = argparse.Namespace(
+                trace_dir=tmp, config=None, strict=False, format="text",
+                all=True, since="infd", session_id=None,
+            )
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = cmd_lint(lint_args)
+            self.assertEqual(rc, 1)
+            self.assertEqual(err.getvalue(), "Error: Cannot parse --since value: 'infd'\n")
+
+            watch_args = argparse.Namespace(
+                trace_dir=tmp, config_watch_command="affected", since="bogus",
+                format="text",
+            )
+            err2 = io.StringIO()
+            with redirect_stderr(err2):
+                rc2 = cmd_config_watch(watch_args)
+            self.assertEqual(rc2, 1)
+            self.assertEqual(err2.getvalue(), "Error: Cannot parse --since value: 'bogus'\n")
 
 
 if __name__ == "__main__":
