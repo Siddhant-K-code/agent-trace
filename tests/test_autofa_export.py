@@ -531,7 +531,7 @@ class TestCli(unittest.TestCase):
         self.assertEqual(
             (code, out, err),
             (1, "", "--anonymize is not used with --format autofa; "
-                    "it writes anonymized JSON only\n"),
+                    "use --format json, ocsf or atif\n"),
         )
         self.assertFalse(path.exists())
 

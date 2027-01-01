@@ -3640,8 +3640,12 @@ appended, and export prints `OTLP metrics: exported N data points for M
 session(s)` on stderr. Without the
 keys or the endpoint, export prints `Langfuse credentials not set. ...` or
 `OTLP endpoint not set. ...` and exits 1. Export also exits 1 when a send
-fails: Langfuse must answer 200, 201 or 202, and the metrics endpoint 200 or
-202. See [Behavioral metrics](production.md#behavioral-metrics).
+fails: Langfuse must answer 200, 201 or 202. The metrics endpoint may answer
+any 2xx, as for `--endpoint` below. Any other answer, a network error, or no
+answer within 30 seconds prints `OTLP metrics export to scheme://host[:port]
+failed: <reason>`, followed by the first 200 characters of an error body on an
+indented line, as `--endpoint` prints them. See
+[Behavioral metrics](production.md#behavioral-metrics).
 
 In `--format otlp`, a failed tool call and a tool call with no result are
 `tool/{tool}` spans with the same `gen_ai.*` identity as a call that returned
@@ -3688,12 +3692,13 @@ cannot write its file, it prints one line such as `Error: cannot write
 out.json: No such file or directory` on stderr and exits 1. `--scores`, `--metrics` and `--backend` do
 not read `--output`.
 
-`--anonymize` writes one JSON document with `session_id`, `meta`,
-`anonymized` and `events`, and prints what it replaced. It writes that
-document with the default `json`, and also with `csv`, `ndjson`, `otlp`,
-`otlp-genai`, `temporal` and `eu-ai-act`, whose own format it does not write.
-`--format ocsf` and `atif` anonymize their own format, and `aw-session`,
-`autofa`, `task`, `changes` and `changes-csv` refuse the flag.
+`--anonymize` with the default `--format json` writes one JSON document with
+`session_id`, `meta`, `anonymized` and `events`, and prints what it replaced.
+`--format ocsf` and `atif` anonymize their own format. Every other format
+refuses the flag, also with `--dry-run` or `--output`, before anything is
+written: `--anonymize is not used with --format csv; use --format json, ocsf
+or atif`. Earlier versions wrote the JSON document instead of `csv`,
+`ndjson`, `otlp`, `otlp-genai`, `temporal` and `eu-ai-act`.
 `--anonymize --dry-run` prints the counts only and writes nothing. Export
 reads the rules from
 `--anonymize-config FILE`, else from `.agent-strace/anonymize.yaml` or
@@ -3814,9 +3819,10 @@ exit 1:
 - `--anonymize` with `--scores`, `--metrics` or `--backend`, which send the
   session as recorded: `--anonymize is not used with --backend; it writes
   anonymized JSON only`, or the flag it is not used with.
-- `--anonymize` with `--format aw-session`, `autofa`, `task`, `changes` or
-  `changes-csv`: `--anonymize is not used with --format task; it writes
-  anonymized JSON only`.
+- `--anonymize` with `--format csv`, `ndjson`, `otlp`, `otlp-genai`,
+  `temporal`, `eu-ai-act`, `aw-session`, `autofa`, `task`, `changes` or
+  `changes-csv`, also with `--dry-run` or `--output`: `--anonymize is not used
+  with --format task; use --format json, ocsf or atif`.
 - `--anonymize-config` without `--anonymize`, which would export the session
   as recorded: `--anonymize-config requires --anonymize`.
 - `--label` or `--label-from` without `--format autofa`: `--label is used
@@ -3872,11 +3878,12 @@ exit 1:
   `changes-csv`: `--sample is used only with --format changes or changes-csv`. And
   with one of them, a session ID, `--all`, `--scores`, `--metrics`, `--backend`,
   `--anonymize`, `--dry-run`, a missing `--since`, or `--seed` without
-  `--sample`, such as `--dry-run is not used with --format changes; it needs
-  --anonymize`. Neither `--anonymize` nor `--anonymize-config` applies to these
-  formats: `--anonymize-config` alone gets `--anonymize-config requires
-  --anonymize`, and with `--anonymize` the line is `--anonymize is not used
-  with --format changes; it writes anonymized JSON only`. A `--sample` below 1
+  `--sample`, such as `--dry-run is not used with --format changes, which does
+  not take --anonymize; drop it`. Neither `--anonymize` nor
+  `--anonymize-config` applies to these formats: `--anonymize-config` alone
+  gets `--anonymize-config requires --anonymize`, and with `--anonymize` the
+  line is `--anonymize is not used with --format changes; use --format json,
+  ocsf or atif`. A `--sample` below 1
   gets `invalid --sample value: use a number of pull requests from 1`, and a
   `--seed` that is empty, over 100 characters or not printable gets `invalid
   --seed value: use 1 to 100 printable characters`.
@@ -5344,7 +5351,7 @@ Live session monitor with kill-switch rules.
 | `--checkpoint-at RATIO` | Context fill ratio that triggers a checkpoint (default: `0.80`). The limit is the one a request records in `context_window`, `context_window_tokens` or `max_context_tokens`, or else is found as for [`token-budget`](#token-budget). A model with no known limit uses 200,000 tokens |
 | `--policy FILE` | Scope policy file to enforce (default: `.agent-scope.json`). Watch reads its `files.write.deny` globs and alerts `ScopeWatcher: write to PATH denied by policy` once for each denied path that an edit names, from any edit tool, `file_write` event, or `apply_patch` or OpenCode `patch` call, in every shape the patch is stored. A patch is checked for each file it names, both ends of a move too. PATH is resolved as described in **Paths and edits** below. Watch reads the policy once, at startup, so a run enforces the rules it started with. Restart watch to apply an edit. A given file that is missing, can't be read, is not a JSON object, or is a pipe or another file that is not a regular file exits 2. One whose rules have the wrong shape exits 1. Both happen before watch starts; `--policy ''` keeps the default file, which may be missing. A default `.agent-scope.json` that can't be used means no scope check, and watch says so once at startup |
 | `--rules FILE_OR_BUILTINS` | A JSON or YAML rules file (see **Rules file format** below), or comma-separated built-in rules such as `mcp-poisoning,loop:3/10,budget:5,timeout:30m,cognitive-debt:0.8` (see **Built-in rules** below). A value that names an existing file is a rules file. Watch refuses a value it cannot use, with one line and exit 1, before it reads the session or writes anything |
-| `--stream-to URL` | POST events as NDJSON to this `http://` or `https://` URL while watching. Watch refuses at startup, with one line and exit 1, a URL with any other scheme or none, no host, a bad port, spaces or control characters, or a user name or password. A failed POST prints one line that names only the URL's `scheme://host[:port]`, and watch goes on. Redirects are not followed, so pass the final URL. When watch stops, it waits up to 15 seconds for the last POST; if the wait runs out or Ctrl-C stops it, one line gives the number of events not confirmed sent |
+| `--stream-to URL` | POST events as NDJSON to this `http://` or `https://` URL while watching. Watch refuses at startup, with one line and exit 1, a URL with any other scheme or none, no host, a bad port, spaces or control characters, or a user name or password. Any 2xx answer is success. A failed POST prints one line that names only the URL's `scheme://host[:port]`, and watch goes on. Redirects are not followed, so pass the final URL. When watch stops, it waits up to 15 seconds for the last POST; if the wait runs out or Ctrl-C stops it, one line gives the number of events not confirmed sent |
 | `--stream-otlp` | With `--stream-to`, POST OTLP/HTTP spans instead of NDJSON, as JSON unless `--protocol` says otherwise. Trailing slashes are dropped from the URL path and `/v1/traces` is appended unless the path already ends with it; the query is kept. Pass the collector base URL, such as `http://localhost:4318`. See [Live OTLP streaming](production.md#live-otlp-streaming) |
 | `--protocol http/json\|http/protobuf` | With `--stream-otlp`, the OTLP/HTTP encoding: `http/json` (`application/json`) or `http/protobuf` (`application/x-protobuf`), which Phoenix needs. Without the flag, watch reads `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, then `OTEL_EXPORTER_OTLP_PROTOCOL`; with neither set it sends JSON. Watch refuses at startup, with one line and exit 1, `grpc`, any other value, and `--protocol` without `--stream-to` and `--stream-otlp`. The first POST answered 415 adds a line that names the other `--protocol`. NDJSON streaming ignores the variables. See [export](#export) |
 | `--agent-id ID` | With `--stream-otlp`, put `gen_ai.agent.id` = ID on every streamed span, for a backend that finds an agent's spans by it, such as a Microsoft Foundry external agent. Without the flag, watch reads `AGENT_STRACE_AGENT_ID`; an empty or blank variable counts as unset, and with neither watch emits no `gen_ai.agent.id`. Watch refuses at startup, with one line and exit 1, an empty or blank value and `--agent-id` without `--stream-to` and `--stream-otlp`. NDJSON streaming ignores the variable. See [export](#export) |

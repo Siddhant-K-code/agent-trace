@@ -45,8 +45,8 @@ from .models import (
     usable_time,
 )
 from .failures import llm_failure, session_errors
-from .http_post import no_redirect_opener, post_error_detail
-from .otlp import model_request_usage
+from .http_post import no_redirect_opener, post_error_detail, url_endpoint
+from .otlp import _reply_excerpt, model_request_usage
 from .pairing import (
     LLM_REQUEST_TYPES,
     TOOL_REQUEST_TYPES,
@@ -553,26 +553,38 @@ def export_metrics_to_otlp(
     url = config.endpoint.rstrip("/") + "/v1/metrics"
     req_headers = {"Content-Type": "application/json"}
     req_headers.update(config.headers)
+    # As trace export does: any 2xx answer is success, and a failure line
+    # names only scheme://host[:port], because the rest can carry a token.
+    shown = url_endpoint(url)
+    target = f" to {shown}" if shown else ""
 
-    req = urllib.request.Request(url, data=payload, headers=req_headers, method="POST")
     try:
+        req = urllib.request.Request(url, data=payload, headers=req_headers, method="POST")
         with no_redirect_opener().open(req, timeout=30) as resp:
-            ok = resp.status in (200, 202)
-    except (urllib.error.URLError, ValueError) as exc:
+            status = resp.status
+    except urllib.error.HTTPError as exc:
+        excerpt = _reply_excerpt(exc)
+        sys.stderr.write(f"OTLP metrics export{target} failed: {post_error_detail(exc)}\n")
+        if excerpt:
+            sys.stderr.write(f"  {excerpt}\n")
+        return False
+    except Exception as exc:
         # http.client refuses a header with a newline by a ValueError that
         # repeats it, and a header can be a secret; post_error_detail gives
         # only its class name.
-        if isinstance(exc, urllib.error.HTTPError):
-            exc.close()
-        sys.stderr.write(f"OTLP metrics export failed: {post_error_detail(exc)}\n")
+        sys.stderr.write(f"OTLP metrics export{target} failed: {post_error_detail(exc)}\n")
+        return False
+    if not 200 <= status < 300:
+        # The opener raises HTTPError for every other status; this keeps a
+        # non-2xx answer from ever being reported as exported.
+        sys.stderr.write(f"OTLP metrics export{target} failed: HTTP {status}\n")
         return False
 
-    if ok:
-        sys.stderr.write(
-            f"OTLP metrics: exported {len(metrics)} data points "
-            f"for {len(session_ids)} session(s)\n"
-        )
-    return ok
+    sys.stderr.write(
+        f"OTLP metrics: exported {len(metrics)} data points "
+        f"for {len(session_ids)} session(s)\n"
+    )
+    return True
 
 
 # ---------------------------------------------------------------------------
