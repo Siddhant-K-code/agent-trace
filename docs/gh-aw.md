@@ -99,7 +99,7 @@ agent-strace review <session-id> --commits origin/main..HEAD
 
 The text report then says `(named on the command line)` after the session.
 Without the ID, `review` can only link the session by the files it wrote or by
-time, and a time link is reported as `Evidence:  weak`. See
+time, and either link is reported as `Evidence:  weak`. See
 [How sessions are linked](review.md#how-sessions-are-linked).
 
 ## Grade firewall evidence locally

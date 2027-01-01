@@ -38,7 +38,7 @@ Tool output can include file paths, commands, and arguments recorded in your tra
 | `skills` | `session_id` (omit to aggregate), `since` (default `30d`), `workspace`, `skills_dirs`, `min_sessions` (default 5, at least 1) |
 | `review` | See [review](#review) |
 
-A session ID can be a unique prefix. The `search_events` filters combine, and each one keeps a single event type: `tool_name` matches `tool_call` events by case-insensitive substring, `file_path` matches the path of `file_read` and `file_write` events, `exit_code` matches `tool_result` events, and `has_error` keeps `error` events. So `tool_name` with `exit_code` finds nothing. The Claude Code and Copilot CLI hooks record no `file_read` or `file_write` events, because the paths are in tool arguments (see the [capture matrix](capture-matrix.md)); find those with `tool_name` or `get_session`. Each event `search_events` returns also has `_session_id`.
+A session ID can be a unique prefix. The `search_events` filters combine, and each one keeps a single event type: `tool_name` matches `tool_call` events by case-insensitive substring, `file_path` matches the path of `file_read` and `file_write` events, `exit_code` matches `tool_result` events, and `has_error` keeps `error` events. So `tool_name` with `exit_code` finds nothing. Of the agent hooks, only Cursor's record `file_write` events, and none record `file_read`: the others put paths in tool arguments (see the [capture matrix](capture-matrix.md)). Find those with `tool_name` or `get_session`. Each event `search_events` returns also has `_session_id`.
 
 `estimated_cost_usd` in `list_sessions` and `cost_delta_usd` in `diff_sessions` use a flat $0.003 per 1,000 tokens, not the model prices that [`cost`](commands.md#cost) uses. `diff_sessions` returns at most 10 error messages for each session.
 
@@ -48,7 +48,7 @@ Runs the same check as [`agent-strace review`](review.md) and returns its report
 
 | Argument | CLI flag | Meaning |
 |---|---|---|
-| `session_ids` | positional `SESSION_ID...` | Session IDs or prefixes. Linked as `explicit`. Empty links by branch, then head commit time, then latest |
+| `session_ids` | positional `SESSION_ID...` | Session IDs or prefixes. Linked as `explicit`. Empty links by branch, then by the files `commits` changes, then head commit time, then latest |
 | `branch` | `--branch` | Branch to link sessions by. Default: the CI source branch or the git branch of the server's working directory |
 | `commits` | `--commits` | Git revision range for commit trailers and git-ai notes, such as `origin/main..HEAD`. A value starting with `-` is rejected |
 | `otel_logs` | `--otel-logs` | Claude Code OpenTelemetry logs file. Relative paths resolve against the server's working directory. Only the file name is returned |

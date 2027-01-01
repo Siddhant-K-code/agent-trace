@@ -42,14 +42,15 @@ pip install agent-strace
 # Print the hooks JSON to add to a settings file
 agent-strace setup
 
-# Or write user-level hooks that record in every git repository
-agent-strace setup --global
+# Or write user-level Claude Code hooks that record in every git repository
+agent-strace setup --global --cli claude
 ```
 
 `agent-strace setup` prints the JSON you need to add to your settings file. It
-does not edit any file. `agent-strace setup --global` merges hooks into
-`~/.claude/settings.json` itself, and those hooks record only inside git
-repositories. See [Global setup](https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/setup.md#global-setup).
+does not edit any file. `agent-strace setup --global --cli claude` merges hooks
+into `~/.claude/settings.json` itself, and those hooks record only inside git
+repositories. Without `--cli claude`, `--global` writes hooks for every
+supported agent. See [Global setup](https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/setup.md#global-setup).
 
 The [Claude Code plugin](https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/claude-code-plugin.md)
 installs the same hooks without editing settings. Use one of these, not both.

@@ -15,7 +15,7 @@ The **agent-strace** extension shows live session activity without leaving the e
 | Gutter annotations | Blue border on files the agent read, amber on files it modified. Inline label shows read/write counts. |
 | Evidence review | Ordered local evidence with capture identity, evidence health, gaps, raw fields, annotations, relationships, and reviewer filters. |
 | Pause button | Stops the agent mid-session via SIGSTOP. Requires `agent-strace watch --agent-pid PID` running in a terminal. |
-| Watchdog status bar | Elapsed time against a timeout and cost against a budget, redrawn every 5 seconds (configurable). It reads them from `watchdog_timeout_seconds` (or `max_duration_seconds`) and `watchdog_budget_dollars` (or `max_cost_dollars`) in the session's `meta.json`. `agent-strace` does not write these fields yet, so the item stays hidden. |
+| Watchdog status bar | Elapsed time against a timeout and cost against a budget, redrawn every 5 seconds (configurable). It reads them from `watchdog_timeout_seconds` (or `max_duration_seconds`) and `watchdog_budget_dollars` (or `max_cost_dollars`) in the session's `meta.json`. `agent-strace` does not write these fields, so the item stays hidden. |
 | Post-mortem viewer | Auto-opens when a session is killed by the watchdog. Shows kill reason, cost at death, and a copyable recovery context. |
 | Session browser | Explorer sidebar tree listing all sessions. Select one to open its evidence review. |
 
