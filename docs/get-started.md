@@ -94,7 +94,7 @@ Pick your agent. Each one gets hooks that record its session events.
     agent-strace setup --cli cursor
     ```
 
-    This replaces an existing `.cursor/hooks.json`, so save any custom hooks first.
+    An existing `.cursor/hooks.json` keeps its other hooks, and setup backs it up once as `.cursor/hooks.json.agent-strace.bak` before changing it.
 
 === "OpenCode"
 

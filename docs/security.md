@@ -666,7 +666,7 @@ files a recorded code state lists without a blob ID, and which changed files
 # Dry-run: print the suggested policy
 agent-strace policy --dry-run
 
-# Write it to disk
+# Write it to disk; a file it replaces is kept as .agent-scope.json.agent-strace.bak
 agent-strace policy --output .agent-scope.json
 
 # Observe a specific set of sessions
@@ -771,7 +771,11 @@ Readers never see a partial file, and concurrent writers do not lose each
 other's changes. The lock files are left in place on purpose.
 
 `auth.json`, `push.json` and `telemetry.json` are always written with mode
-`0600`, and a missing `~/.agent-strace` directory is created with mode `0700`. If `auth.json`
+`0600`, and a missing `~/.agent-strace` directory is created with mode `0700`.
+`login`, `logout`, `auth login` and `auth logout` also set an existing
+`~/.agent-strace` that gives its group or others any access to `0700`. The
+[`identity`](commands.md#identity) signing key in `~/.agent-trace/identity.json`
+gets the same modes, `0600` in a `0700` folder. If `auth.json`
 cannot be locked within 10 seconds, `auth login` and `auth logout` exit with
 an error instead of writing. Telemetry waits at most 2 seconds and then skips
 the update silently, so it never blocks or fails a command or hook.

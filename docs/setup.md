@@ -534,7 +534,7 @@ Cursor is now [Grok Build](https://docs.grok.com/build/). The Grok Build desktop
 └── hooks.json
 ```
 
-**Save any custom hooks first.** `setup --cli cursor` and `--cli all` replace an existing `.cursor/hooks.json` with no backup. `setup --global` merges into `~/.cursor/hooks.json` instead and keeps a backup.
+When `.cursor/hooks.json` already exists, `setup --cli cursor` and `--cli all` merge into it, as `setup --global` does with `~/.cursor/hooks.json`. They keep its other keys and every hook that does not run `agent-strace hook`, and replace the agent-strace hooks already there. Before the first change, setup copies the file to `.cursor/hooks.json.agent-strace.bak` and prints `Backed up the existing Cursor (Grok Build) hooks file: PATH`. Later runs keep that copy, so it holds the file as it was before the first setup run that changed it. Restore it with `cp .cursor/hooks.json.agent-strace.bak .cursor/hooks.json`, in `$CURSOR_CONFIG_DIR` when that is set. A file that is not valid JSON, or whose `hooks` value has the wrong shape, stops setup with exit 1, and nothing is written for any agent. Earlier versions replaced the whole file with no backup.
 
 Set `CURSOR_CONFIG_DIR` to write the file somewhere else. The generated config registers Cursor-native prompt, shell, file-edit, assistant-response, session-start, and session-end command hooks:
 

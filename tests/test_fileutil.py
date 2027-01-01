@@ -117,6 +117,46 @@ class TestWriteAtomic(unittest.TestCase):
         self.assertEqual([p.name for p in self.dir.iterdir()], ["config.json"])
 
 
+class TestPrivateDirectory(unittest.TestCase):
+    """private_directory gives a folder that holds a key mode 0700."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(os.umask, os.umask(0o022))
+
+    def test_creates_missing_folders(self):
+        folder = self.dir / "a" / "b"
+        fileutil.private_directory(folder)
+        self.assertTrue(folder.is_dir())
+
+    @unittest.skipIf(os.name != "posix", "POSIX file modes")
+    def test_new_folder_is_0700(self):
+        folder = self.dir / "keys"
+        fileutil.private_directory(folder)
+        self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+
+    @unittest.skipIf(os.name != "posix", "POSIX file modes")
+    def test_folder_others_can_use_is_set_to_0700(self):
+        for loose in (0o755, 0o750, 0o701, 0o777):
+            with self.subTest(mode=oct(loose)):
+                folder = self.dir / f"keys-{loose:o}"
+                folder.mkdir()
+                folder.chmod(loose)
+                fileutil.private_directory(folder)
+                self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+
+    @unittest.skipIf(os.name != "posix", "POSIX file modes")
+    def test_private_folder_is_left_as_it_is(self):
+        folder = self.dir / "keys"
+        folder.mkdir()
+        folder.chmod(0o500)
+        self.addCleanup(folder.chmod, 0o700)
+        fileutil.private_directory(folder)
+        self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o500)
+
+
 def _release_a_reader(path):
     """Let go a reader that waits in its open of the pipe at *path*."""
     try:

@@ -2040,12 +2040,18 @@ def _copilot_config_dir() -> Path:
     return Path(default_copilot_dir()).expanduser()
 
 
-def _write_cursor_hooks_config(args: argparse.Namespace) -> Path:
-    config_dir = _cursor_config_dir()
-    config_dir.mkdir(parents=True, exist_ok=True)
-    hooks_path = config_dir / "hooks.json"
-    hooks_path.write_text(json.dumps(_cursor_hooks_config(args), indent=2) + "\n", newline="\n")
-    return hooks_path
+def _plan_cursor_hooks(args: argparse.Namespace):
+    """Plan the merge of the agent-strace hooks into the project Cursor hooks file.
+
+    Hooks that do not run agent-strace, and other keys, are kept, as
+    ``setup --global`` keeps them in ~/.cursor/hooks.json. Raises SetupError
+    when the file cannot be merged. Writes nothing.
+    """
+    from .global_setup import plan_hook_merge
+
+    return plan_hook_merge(
+        _cursor_config_dir() / "hooks.json", _cursor_hooks_config(args), grouped=False
+    )
 
 
 def _note_grok_build_double_hooks(cli: str) -> None:
@@ -2516,7 +2522,7 @@ def _setup_here(enable: bool) -> int:
     return (enable_here if enable else disable_here)(Path.cwd(), sys.stderr)
 
 
-def _write_planned(name: str, plan) -> None:
+def _write_planned(name: str, plan, written: str = "hooks") -> None:
     from .global_setup import write_hook_file
 
     backup, created = write_hook_file(plan)
@@ -2527,7 +2533,7 @@ def _write_planned(name: str, plan) -> None:
         sys.stderr.write(f"Backed up the existing {name} hooks file: {backup}\n")
     elif backup is not None:
         sys.stderr.write(f"Preserved existing {name} backup (not overwritten): {backup}\n")
-    sys.stderr.write(f"Wrote {name} hooks: {plan.path}\n")
+    sys.stderr.write(f"Wrote {name} {written}: {plan.path}\n")
     if plan.replaced:
         sys.stderr.write(
             f"Replaced {plan.replaced} agent-strace hook{'s' if plan.replaced != 1 else ''} "
@@ -2848,6 +2854,19 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
         codex_plugins = find_codex_plugins(_codex_config_dir())
         if codex_plugins:
             _report_codex_plugin(codex_plugins, args)
+    cursor_plan = None
+    if cli in ("cursor", "all"):
+        from .global_setup import SetupError
+
+        # Plan before any write, so a file that cannot be merged stops setup
+        # with nothing changed.
+        try:
+            cursor_plan = _plan_cursor_hooks(args)
+        except SetupError as exc:
+            sys.stderr.write(
+                f"{_label(sys.stderr, 'Setup failed:', 'red')} {exc}\nNothing was written.\n"
+            )
+            return 1
     if cli in ("codex", "all") and not codex_plugins:
         previous_path = _codex_config_dir() / "hooks.json"
         if previous_path.exists():
@@ -2876,9 +2895,8 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
             f"Wrote Gemini CLI extension manifest: {manifest_path}\n"
             f"Wrote Gemini CLI hooks config: {hooks_path}\n"
         )
-    if cli in ("cursor", "all"):
-        hooks_path = _write_cursor_hooks_config(args)
-        sys.stderr.write(f"Wrote Cursor (Grok Build) hooks config: {hooks_path}\n")
+    if cursor_plan is not None:
+        _write_planned("Cursor (Grok Build)", cursor_plan, "hooks config")
     copilot_plugins: list[Path] = []
     if cli in ("copilot", "all"):
         copilot_plugins = find_copilot_plugins(_copilot_config_dir())
