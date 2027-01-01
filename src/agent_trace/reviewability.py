@@ -2895,8 +2895,10 @@ def _broad_commits(session: _Session) -> set[str]:
     if not any(_is_shell_call(e) and "git" in _command_text(e) for e in events):
         return set()
     outcomes, results = _call_outcomes(events)
+    attribution = usable_object(session.meta.attribution)
+    cwd = _session_cwd(events) or _absolute_cwd(attribution.get("working_dir"))
     return broad_commits(
-        (_command_text(events[i]), output_text(events[results[i]]) or "")
+        (_call_directory(events[i], cwd), _command_text(events[i]), output_text(events[results[i]]) or "")
         for i in sorted(results)
         if _is_shell_call(events[i]) and not is_intent_marker(events[i])
         and outcomes[i][0] != "failed" and not is_redacted(events[i])

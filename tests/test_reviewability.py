@@ -2264,6 +2264,37 @@ class TestFileOverlapLinking(_StoreCase):
     def link(self, *requested: str, changed=None):
         return link_sessions(self.store, requested, branch=BRANCH, changed_files=changed)
 
+    def test_broad_merge_reports_each_unwritten_path_once(self):
+        self.git("checkout", "-q", "-b", "side", self.base)
+        (self.repo / "side.py").write_text("side")
+        self.git("add", "side.py")
+        self.git("commit", "-qm", "side")
+        self.git("checkout", "-q", BRANCH)
+        self.git("merge", "--no-commit", "side")
+        (self.repo / "src/auth.py").write_text("merged")
+        self.git("commit", "-qam", "merge")
+        head = self.git("rev-parse", "HEAD")
+        b = _Builder(self.store, "gitmerge0001", start=HEAD_TIME)
+        b.tool("Bash", command="git commit -am merge", result=f"[feature {head[:8]}] merge")
+        report = build_report(self.store, [LinkedSession(b.save(), "explicit")], Threshold(),
+                              branch=BRANCH, changed_files=pr_changed_files(self.range))
+        paths = [item["path"] for item in self.finding(report, "scope").facts["swept_files"]]
+        self.assertEqual(paths.count("src/auth.py"), 1)
+        self.assertIn("side.py", paths)
+
+    def test_broad_staging_stays_in_the_shell_calls_directory(self):
+        head = self.git("rev-parse", "HEAD")
+        for i, directory in enumerate(("/other", "/current", "relative")):
+            with self.subTest(directory=directory):
+                b = _Builder(self.store, f"gitdir0000{i}", start=HEAD_TIME)
+                b.tool("Bash", command="git add -A", workdir=directory, result="ok")
+                b.tool("Bash", command="git commit -m example", cwd="/current",
+                       result=f"[feature {head[:8]}] example")
+                report = build_report(self.store, [LinkedSession(b.save(), "explicit")], Threshold(),
+                                      branch=BRANCH, changed_files=pr_changed_files(self.range))
+                scope = self.finding(report, "scope")
+                self.assertEqual(bool(scope.facts.get("swept_files")), directory == "/current")
+
     def test_broad_staging_only_attributes_unwritten_paths_in_the_matched_commit(self):
         (self.repo / ".env.test").write_text("fixture-only\n")
         self.git("add", "-A")

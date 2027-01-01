@@ -15,34 +15,35 @@ class TestGitActivity(unittest.TestCase):
     def test_broad_index_is_consumed_by_one_commit(self):
         for stage in ("git add .", "git add -u", "git add -A"):
             with self.subTest(stage=stage):
-                calls = [(stage, ""), ("git commit -m first", "[main abc1234] first"),
-                         ("git commit -m second", "[main def5678] second")]
+                calls = [("/repo", stage, ""), ("/repo", "git commit -m first", "[main abc1234] first"),
+                         ("/repo", "git commit -m second", "[main def5678] second")]
                 self.assertEqual(broad_commits(calls), {"abc1234"})
-        self.assertEqual(broad_commits([("git commit -am test", "[main abc1234] test")]), {"abc1234"})
+        self.assertEqual(broad_commits([("/repo", "git commit -am test", "[main abc1234] test")]), {"abc1234"})
 
     def test_directory_options_in_a_chain_and_root_commit(self):
         command = "git -C repo add . && git -C repo commit -m first"
-        self.assertEqual(broad_commits([(command, "[main (root-commit) abc1234] first")]), {"abc1234"})
+        self.assertEqual(broad_commits([("/repo", command, "[main (root-commit) abc1234] first")]), {"abc1234"})
 
     def test_message_and_path_are_not_flags(self):
         for command in ("git commit -m -data", "git commit -- -a", "git commit --amend"):
-            self.assertFalse(broad_commits([(command, "[main abc1234] msg")]))
+            self.assertFalse(broad_commits([("/repo", command, "[main abc1234] msg")]))
 
     def test_staging_in_a_different_repository_is_not_carried_over(self):
-        for command in ("git -C other add -A && git commit", "git add . && git -C other commit"):
-            self.assertEqual(broad_commits([(command, "[main abc1234] msg")]), set())
+        for command in ("git -C other add -A && git commit", "git add . && git -C other commit",
+                        "cd vendor/lib && git add -A && cd ../.. && git commit"):
+            self.assertEqual(broad_commits([("/repo", command, "[main abc1234] msg")]), set())
 
     def test_no_inference_from_text_or_uncertain_results(self):
         for command in ("echo git commit -a", "git add -A && git reset && git commit",
                         "git add --dry-run . && git commit", "git add src/api.py && git commit",
                         "git commit -a || echo ok", "git commit --dry-run -a"):
             with self.subTest(command=command):
-                self.assertEqual(broad_commits([(command, "[main abc1234] msg")]), set())
-        self.assertEqual(broad_commits([("git commit -a", "unrelated abc1234")]), set())
+                self.assertEqual(broad_commits([("/repo", command, "[main abc1234] msg")]), set())
+        self.assertEqual(broad_commits([("/repo", "git commit -a", "unrelated abc1234")]), set())
 
     def test_multiple_results_or_unreadable_history_are_quiet(self):
         output = "[main abcdef1] first\n[main abcdef2] next"
-        self.assertFalse(broad_commits([("git commit -a", output)]))
+        self.assertFalse(broad_commits([("/repo", "git commit -a", output)]))
         with patch("agent_trace.git_activity._git", return_value=None) as git:
             self.assertFalse(swept_files({"abcd"}, "base...head", ["x"]))
             self.assertFalse(swept_files({"abcd"}, "--all", ["x"]))

@@ -37,12 +37,12 @@ def _commit_all(args: list[str]) -> bool:
     return False
 
 
-def broad_commits(calls: Iterable[tuple[str, str]]) -> set[str]:
+def broad_commits(calls: Iterable[tuple[str | None, str, str]]) -> set[str]:
     """Track staging within one linked session until the next commit or reset."""
     # Staging in a nested repository must not carry over to its parent.
-    staged: set[tuple[str, ...]] = set()
+    staged: set[tuple[str | None, tuple[str, ...]]] = set()
     commits = set()
-    for command, output in calls:
+    for cwd, command, output in calls:
         if "git" not in command:
             continue
         parts = simple_commands(command) or []
@@ -50,16 +50,21 @@ def broad_commits(calls: Iterable[tuple[str, str]]) -> set[str]:
         if not parts or any(sep not in ("", "&&", ";", "\n") for _, sep in parts):
             staged.clear()
             continue
+        # A shell directory change can cross a repository boundary within this call.
+        if any(words[:1] in (["cd"], ["pushd"], ["popd"]) for words, _ in parts):
+            staged.clear()
+            continue
         commands = [_git_words(words) for words, _ in parts]
         ids = _COMMIT.findall(output)
         single = sum(words[:1] == ["commit"] for _, words in commands) == 1
-        for directory, words in commands:
+        for options, words in commands:
             if not words:
                 continue
+            directory = (cwd, options)
             action, args = words[0], words[1:]
             if "--dry-run" in args or "--help" in args:
                 continue
-            if action == "add" and "-n" not in args:
+            if action == "add" and cwd is not None and "-n" not in args:
                 if any(a in (".", "-A", "-u", "--all", "--update") for a in args):
                     staged.add(directory)
             elif action == "commit":
@@ -93,7 +98,8 @@ def swept_files(prefixes: set[str], spec: str, missing: Sequence[str]) -> list[d
         if len(matches) == 1:
             broad.add(matches[0])
     for sha in sorted(broad):
-        paths = _git(["diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", sha, "--"], None)
+        # A merge lists paths once per parent. The set below folds duplicate names.
+        paths = _git(["diff-tree", "-m", "--root", "--no-commit-id", "--name-only", "-r", "-z", sha, "--"], None)
         if not paths:
             continue
         for path in set(paths.split("\0")).intersection(missing):
