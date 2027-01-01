@@ -1649,8 +1649,11 @@ class TestHooksRedactBeforeCut(unittest.TestCase):
     def post_in(self, workspace, output, failed=False):
         err = io.StringIO()
         with redirect_stderr(err):
+            # The session ID: without one, only a hook in the directory the
+            # session started in records into it.
             handle_post_tool(
-                {"tool_name": "Bash", "tool_response": output, "cwd": workspace}, failed=failed,
+                {"session_id": self.session_id, "tool_name": "Bash", "tool_response": output, "cwd": workspace},
+                failed=failed,
             )
         return self.last_result(self.session_id), err.getvalue()
 
@@ -2256,6 +2259,37 @@ class TestConcurrentAgentIsolation(unittest.TestCase):
         _clear_active_session("amp")
         self.assertFalse(os.path.exists(os.path.join(self.tmpdir, ".active-session")))
 
+    def test_payload_without_an_id_stays_with_the_agent_that_started(self):
+        """Another agent's hook without a session ID leaves the session alone.
+
+        Hooks run in processes of their own, so none has a provider session
+        ID in its environment, and each reads the canonical marker.
+        """
+        sid = "agentsession0000"
+        handle_session_start({"session_id": "agentsession00001", "source": "startup"})
+        store = TraceStore(self.tmpdir)
+        with patch.dict(os.environ):
+            for variable in _PROVIDER_ENV.values():
+                os.environ.pop(variable, None)
+            for provider in ("codex", "gemini", "cursor", "copilot", "opencode", "amp"):
+                handle_user_prompt({"prompt": "hi"}, provider=provider)
+                handle_pre_tool({"tool_name": "Bash"}, provider=provider)
+                handle_post_tool({"tool_name": "Bash", "tool_output": "ok"}, provider=provider)
+                handle_stop({"last_assistant_message": "done"}, provider=provider)
+                handle_session_end({}, provider=provider)
+            self.assertEqual([e.event_type for e in store.load_events(sid)], [EventType.SESSION_START])
+            self.assertIsNone(store.load_meta(sid).ended_at)
+            self.assertEqual(_read_active_session(), sid)
+
+            handle_pre_tool({"tool_name": "Bash"})
+            handle_session_end({})
+        self.assertEqual(
+            [e.event_type for e in store.load_events(sid)],
+            [EventType.SESSION_START, EventType.TOOL_CALL, EventType.SESSION_END],
+        )
+        self.assertIsNotNone(store.load_meta(sid).ended_at)
+        self.assertEqual(list(Path(self.tmpdir).glob(".active-session*")), [])
+
     def test_distinct_raw_provider_ids_cannot_collide(self):
         os.environ["AGENT_TRACE_CLAUDE_SESSION_ID"] = "same/id"
         first = _state_suffix("claude")
@@ -2656,8 +2690,10 @@ _DEEP_VALUE_CASES = (
     ("codex", "post-model-request", "error", ("error",), None),
     ("claude", "file-write", "diff", ("diff",), None),
 )
-# What PreToolUse records for an empty payload.
-_EMPTY_CALL = {"tool_name": "unknown", "arguments": {}}
+# What a hook prints, with exit 0, when stdin holds no JSON object.
+NOT_RECORDED = "agent-strace: hook payload not recorded: it is not a JSON object\n"
+# The docs review piped these through Claude, Codex and Gemini hooks.
+_REVIEW_PAYLOADS = (b"not json", b"\377", b"[1,2]")
 
 
 def _nested(kind, levels, leaf):
@@ -2751,9 +2787,12 @@ class TestHooksPayloadOnStdin(unittest.TestCase):
                 TraceEvent.from_json(line)
             store.load_events(path.parent.name)
 
-    def start(self, session):
-        stdin = json.dumps({"session_id": session, "source": "startup"}).encode()
-        self.assertEqual(self.hook(["session-start"], stdin), "")
+    def start(self, session, provider="claude", cwd=None):
+        payload = {"session_id": session, "source": "startup"}
+        if cwd is not None:
+            payload["cwd"] = str(cwd)
+        stdin = json.dumps(payload).encode()
+        self.assertEqual(self.hook(["--provider", provider, "session-start"], stdin), "")
 
     def new_session(self):
         self.sessions += 1
@@ -2766,28 +2805,146 @@ class TestHooksPayloadOnStdin(unittest.TestCase):
     def last(self):
         return TraceStore(str(self.traces), redact=False).load_events(self.SESSION)[-1]
 
-    def test_payload_that_is_not_an_object_reads_as_empty(self):
-        # _normalise_payload copied such a payload with dict(), which raised
-        # before any handler ran: a traceback and exit 1. A list of pairs
-        # became an object, here one that names another session.
-        self.assertEqual(self.hook(["pre-tool"], b"not json"), "")
-        self.assertEqual(self.last().data, _EMPTY_CALL)
-        for stdin in (b"[1, 2]", b'"text"', b"42", b"null", b"true", b'[["session_id", "otherpayload0001"]]'):
+    def files(self):
+        """Return each file in the trace store with its content."""
+        return {path: path.read_bytes() for path in self.traces.rglob("*") if path.is_file()}
+
+    def assert_writes_nothing(self, args, stdin, stderr=NOT_RECORDED, env=None):
+        """Run a hook and fail unless it printed ``stderr`` and left the store as it was."""
+        before = self.files()
+        self.assertEqual(self.hook(args, stdin, env=env), stderr)
+        self.assertEqual(self.files(), before)
+
+    def workspace(self, name):
+        path = Path(self.env["TMPDIR"]) / name
+        path.mkdir()
+        return path
+
+    def test_payload_that_is_not_an_object_is_not_recorded(self):
+        # It names no session. It read as an empty payload, which went to the
+        # session the shared .active-session marker named. Before that,
+        # _normalise_payload copied it with dict(), which raised before any
+        # handler ran (a traceback and exit 1), or turned a list of pairs into
+        # an object, here one that names another session.
+        for stdin in (b"not json", b"[1, 2]", b'"text"', b"42", b"null", b"true", b"", b" \n",
+                      b'[["session_id", "otherpayload0001"]]'):
             with self.subTest(stdin=stdin):
-                self.assertEqual(self.hook(["pre-tool"], stdin), "")
-                self.assertEqual(self.last().data, _EMPTY_CALL)
+                self.assert_writes_nothing(["pre-tool"], stdin)
         sessions = [path.parent.name for path in self.traces.glob("*/events.ndjson")]
         self.assertEqual(sessions, [self.SESSION])
+        self.assertEqual(len(self.events(self.SESSION, EventType.TOOL_CALL)), 0)
 
-    def test_every_hook_reads_a_non_object_payload_as_empty(self):
+    def test_no_hook_records_a_non_object_payload(self):
+        # session-start made a session with a new ID, and session-end ended
+        # the active one.
         for provider in _PROVIDER_ENV:
             with self.subTest(provider=provider):
-                self.assertEqual(self.hook(["--provider", provider, "pre-tool"], b"[1, 2]"), "")
+                self.assert_writes_nothing(["--provider", provider, "pre-tool"], b"[1, 2]")
         for event in _HOOK_EVENT_TYPES:
             with self.subTest(event=event):
-                self.assertEqual(self.hook([event], b"[1, 2]"), "")
+                self.assert_writes_nothing([event], b"[1, 2]")
+        self.assertIsNone(TraceStore(str(self.traces), redact=False).load_meta(self.SESSION).ended_at)
 
-    def test_payload_that_cannot_be_read_reads_as_empty(self):
+    def test_unusable_payload_after_another_agents_start_is_not_recorded(self):
+        # The docs review: after a Claude Code session-start, these payloads
+        # through the Claude, Codex and Gemini hooks left a tool_result and
+        # two tool_call events for an unknown tool in the Claude session. Here
+        # a Codex session starts last, so the canonical marker names it, and
+        # a Claude session is active too.
+        codex = self.new_session()
+        self.start(codex, provider="codex", cwd=self.workspace("repo"))
+        for provider in ("claude", "codex", "gemini"):
+            for event in ("pre-tool", "post-tool"):
+                for stdin in _REVIEW_PAYLOADS:
+                    with self.subTest(provider=provider, event=event, stdin=stdin):
+                        self.assert_writes_nothing(["--provider", provider, event], stdin)
+        for session in (self.SESSION, codex):
+            events = TraceStore(str(self.traces), redact=False).load_events(session)
+            self.assertEqual([event.event_type for event in events], [EventType.SESSION_START])
+
+    def test_payload_without_a_session_id_needs_the_same_agent_and_directory(self):
+        # The .active-session marker holds only a session ID and every
+        # provider shares it, so it named whichever session started last.
+        repo, other = self.workspace("repo"), self.workspace("other")
+        call = json.dumps({"tool_name": "Bash", "tool_input": {"command": "true"}, "cwd": str(repo)}).encode()
+        elsewhere = json.dumps({"tool_name": "Bash", "tool_input": {"command": "true"}, "cwd": str(other)}).encode()
+        linked = Path(self.env["TMPDIR"]) / "linked"
+        linked.symlink_to(repo, target_is_directory=True)
+        through_link = json.dumps({"tool_name": "Bash", "cwd": str(linked)}).encode()
+        claude = self.new_session()
+        self.start(claude, cwd=repo)
+        for args, stdin in (
+            (["--provider", "codex", "pre-tool"], call),
+            (["--provider", "gemini", "pre-tool"], call),
+            (["--provider", "copilot", "pre-tool"], call),
+            (["--provider", "codex", "session-end"], call),
+            (["pre-tool"], elsewhere),
+        ):
+            with self.subTest(args=args, stdin=stdin):
+                self.assert_writes_nothing(args, stdin, stderr="")
+        # The agent that started the session still records into it from its
+        # directory, under any path to it.
+        self.assertEqual(self.hook(["pre-tool"], call), "")
+        self.assertEqual(self.hook(["pre-tool"], through_link), "")
+        self.assertEqual(len(self.events(claude, EventType.TOOL_CALL)), 2)
+        self.assertEqual(self.hook(["session-end"], call), "")
+        self.assertIsNotNone(TraceStore(str(self.traces), redact=False).load_meta(claude).ended_at)
+
+        # Once another agent starts, the marker names its session, so a
+        # Claude payload without an ID is not recorded, not even in the Claude
+        # session that is still active, and a Codex one goes to Codex.
+        claude = self.new_session()
+        self.start(claude, cwd=repo)
+        codex = self.new_session()
+        self.start(codex, provider="codex", cwd=repo)
+        self.assert_writes_nothing(["pre-tool"], call, stderr="")
+        self.assertEqual(self.hook(["--provider", "codex", "pre-tool"], call), "")
+        self.assertEqual(len(self.events(codex, EventType.TOOL_CALL)), 1)
+        self.assertEqual(self.events(claude, EventType.TOOL_CALL), [])
+
+    def test_payload_without_a_session_id_needs_the_sessions_metadata(self):
+        repo = self.workspace("repo")
+        call = json.dumps({"tool_name": "Bash", "cwd": str(repo)}).encode()
+        claude = self.new_session()
+        self.start(claude, cwd=repo)
+        meta_path = self.traces / claude / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        for name, stored in (
+            ("working_dir is not text", {**meta, "attribution": {**meta["attribution"], "working_dir": [str(repo)]}}),
+            ("no attribution", {**meta, "attribution": None}),
+            ("agent_name is not text", {**meta, "agent_name": None}),
+        ):
+            with self.subTest(name):
+                meta_path.write_text(json.dumps(stored), encoding="utf-8")
+                self.assert_writes_nothing(["pre-tool"], call, stderr="")
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        for name, marked in (("no such session", "missingsession01"), ("not a session ID", "../outside")):
+            with self.subTest(name):
+                (self.traces / ".active-session").write_text(marked, encoding="utf-8")
+                self.assert_writes_nothing(["pre-tool"], call, stderr="")
+                self.assertFalse((self.traces / marked).exists())
+        (self.traces / ".active-session").write_text(claude, encoding="utf-8")
+        self.assertEqual(self.hook(["pre-tool"], call), "")
+        self.assertEqual(len(self.events(claude, EventType.TOOL_CALL)), 1)
+
+    def test_opencode_and_amp_payloads_need_a_session_id(self):
+        # Unchanged: their plugins send the session ID with every hook, and
+        # several of their sessions can run at once, so the active session is
+        # never used for them, not even their own from the same directory.
+        repo = self.workspace("repo")
+        for provider, raw in (("opencode", "ses_opencodenoid01"), ("amp", "T-019b0000-0000-7000-8000-000000000001")):
+            with self.subTest(provider=provider):
+                self.start(raw, provider=provider, cwd=repo)
+                call = {"tool_name": "bash", "tool_input": {"command": "true"}, "cwd": str(repo)}
+                self.assert_writes_nothing(["--provider", provider, "pre-tool"], json.dumps(call).encode(), stderr="")
+                for stdin in _REVIEW_PAYLOADS:
+                    self.assert_writes_nothing(["--provider", provider, "pre-tool"], stdin)
+                call["session_id"] = raw
+                self.assertEqual(self.hook(["--provider", provider, "pre-tool"], json.dumps(call).encode()), "")
+                local = raw if provider == "amp" else raw[:16]
+                self.assertEqual(len(self.events(local, EventType.TOOL_CALL)), 1)
+
+    def test_payload_that_cannot_be_read_is_not_recorded(self):
         # Under a UTF-8 locale such as en_US.UTF-8, stdin decodes strictly:
         # bytes that are not UTF-8 raised UnicodeDecodeError, a traceback.
         strict = {"PYTHONIOENCODING": "utf-8:strict"}
@@ -2800,28 +2957,29 @@ class TestHooksPayloadOnStdin(unittest.TestCase):
             cases.append(("long integer", digits, {}))
         for name, stdin, env in cases:
             with self.subTest(name):
-                self.assertEqual(self.hook(["user-prompt"], stdin, env=env), "")
-                self.assertEqual(self.last().data, {"prompt": ""})
+                self.assert_writes_nothing(["user-prompt"], stdin, env=env)
 
     @unittest.skipIf(os.name == "nt", "closes stdin with a POSIX shell")
-    def test_closed_stdin_reads_as_empty(self):
+    def test_closed_stdin_is_not_recorded(self):
         # With file descriptor 0 closed, sys.stdin is None, so reading it
         # raised AttributeError.
         command = ["/bin/sh", "-c", 'exec "$0" -m agent_trace.entry hook pre-tool <&-', sys.executable]
-        self.assertEqual(self.run_hook(command, b""), "")
-        self.assertEqual(self.last().data, _EMPTY_CALL)
+        before = self.files()
+        self.assertEqual(self.run_hook(command, b""), NOT_RECORDED)
+        self.assertEqual(self.files(), before)
 
-    def test_stdin_that_cannot_be_read_reads_as_empty(self):
+    def test_stdin_that_cannot_be_read_is_not_recorded(self):
         # Reading a file opened only for writing raises OSError (EBADF).
         path = Path(self.env["TMPDIR"]) / "write-only"
         fd = os.open(path, os.O_WRONLY | os.O_CREAT)
         self.addCleanup(os.close, fd)
+        before = self.files()
         proc = subprocess.run(
             [sys.executable, "-m", "agent_trace.entry", "hook", "pre-tool"],
             stdin=fd, capture_output=True, env=self.env, timeout=120,
         )
-        self.assertEqual((proc.returncode, proc.stderr), (0, b""))
-        self.assertEqual(self.last().data, _EMPTY_CALL)
+        self.assertEqual((proc.returncode, proc.stderr), (0, NOT_RECORDED.encode()))
+        self.assertEqual(self.files(), before)
 
     def test_value_nested_too_deeply_is_replaced(self):
         # 500 levels: json.loads reads that on every supported Python. Most
@@ -2911,8 +3069,8 @@ class TestHooksPayloadOnStdin(unittest.TestCase):
         # longer marks its value: a "password" beside it was stored as sent.
         # That was from about 490 levels of arrays (980 of objects) on 3.10
         # and 3.11, and about 985 levels on 3.12 and later. 600 levels parse
-        # on every supported Python; 1500 parse on 3.12 and later and read
-        # as an empty payload before that.
+        # on every supported Python; 1500 parse on 3.12 and later, and before
+        # that the payload cannot be read, so it is not recorded.
         password = "hunter2-plain-pw"
         for levels in (600, 1500):
             for kind in ("array", "object"):
@@ -2999,20 +3157,27 @@ class TestHooksPayloadOnStdin(unittest.TestCase):
 
     def test_payload_too_deep_to_parse(self):
         # Python 3.10 raises RecursionError on JSON past about 1000 levels,
-        # which was a traceback and exit 1; 3.14 reads about 100000. Either
-        # way the call is recorded: as for an empty payload, or as sent with
-        # the value cut.
+        # which was a traceback and exit 1; 3.14 reads about 100000. A
+        # payload it cannot parse, or that is an array, is not recorded. An
+        # object it parses is recorded with the value cut. The payload that is
+        # one deep object names no session or tool, so it goes to the active
+        # session of the same agent and directory as a call to no known tool.
         fields = {"session_id": self.SESSION, "tool_name": "Bash"}
         for levels in (2000, 100000):
             for kind in ("array", "object"):
                 cut = {"tool_name": "Bash", "arguments": _nested(kind, 126, NESTED_TOO_DEEPLY)}
-                for nested, stdin, expected in (
-                    ("payload", _nested_text(kind, levels).encode(), [_EMPTY_CALL]),
-                    ("value", _payload_text(fields, "tool_input", _nested_text(kind, levels)), [_EMPTY_CALL, cut]),
+                for nested, stdin, parsed in (
+                    ("payload", _nested_text(kind, levels).encode(), {"tool_name": "unknown", "arguments": {}}),
+                    ("value", _payload_text(fields, "tool_input", _nested_text(kind, levels)), cut),
                 ):
                     with self.subTest(levels=levels, kind=kind, nested=nested):
-                        self.assertEqual(self.hook(["pre-tool"], stdin), "")
-                        self.assertIn(self.last().data, expected)
+                        calls = self.events(self.SESSION, EventType.TOOL_CALL)
+                        stderr = self.hook(["pre-tool"], stdin)
+                        if stderr or (nested, kind) == ("payload", "array"):
+                            self.assertEqual(stderr, NOT_RECORDED)
+                            self.assertEqual(self.events(self.SESSION, EventType.TOOL_CALL), calls)
+                        else:
+                            self.assertEqual(self.last().data, parsed)
 
 
 if __name__ == "__main__":
