@@ -6,7 +6,7 @@ Works in VS Code, Cursor, and any Open VSX-compatible editor.
 
 ## Features
 
-**Status bar** — live cost, tool call count, and active tool name, updated on every event. Click to open the event stream panel.
+**Status bar** — live cost, tool call count, and active tool name, updated on every event. Click to open the evidence review.
 
 ```
 $(pulse) agent  $0.0042  47 calls  [Read]
@@ -19,9 +19,9 @@ src/auth/middleware.ts  ← agent read 3×, modified 1× this session
 src/db/schema.ts        ← agent read 1× this session
 ```
 
-**Event stream panel** — live feed of every tool call, file op, LLM request, and error in the Explorer sidebar.
+**Evidence review**: the Agent Trace Review view in the Explorer sidebar shows the active or selected session's events in order, with evidence health, gaps, raw fields and reviewer filters. See [Evidence review](https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/vscode.md#evidence-review).
 
-**Session browser** — Explorer sidebar tree listing all sessions with timestamp, duration, tool calls, and error count. Click any session to open a summary.
+**Session browser**: the Agent Trace Sessions tree in the Explorer sidebar lists sessions by day, with each one's status, short ID, estimated cost and agent name. Click a session to open it in the evidence review.
 
 **Post-mortem viewer** — when `agent-strace watch` kills a session (timeout, budget, or rule), the viewer opens automatically. Shows kill reason, cost at death, last tool call, and a copyable recovery context for pasting into a new session.
 
@@ -30,7 +30,7 @@ src/db/schema.ts        ← agent read 1× this session
 ## Requirements
 
 - [agent-strace](https://pypi.org/project/agent-strace/) installed: `pip install agent-strace` or `uv tool install agent-strace`
-- A session started via `agent-strace setup` (Claude Code hooks) or `agent-strace record` (MCP proxy)
+- A session recorded by agent-strace hooks or plugins ([setup](https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/setup.md) for Claude Code, Codex, Copilot CLI and other agents) or by `agent-strace record` (MCP proxy)
 
 The extension activates automatically when a `.agent-traces/` directory exists in the workspace root.
 
@@ -40,7 +40,7 @@ The extension activates automatically when a `.agent-traces/` directory exists i
 # 1. Install agent-strace
 pip install agent-strace
 
-# 2. Add hooks to Claude Code (one-time)
+# 2. Print the Claude Code hooks and add them to ~/.claude/settings.json (one-time)
 agent-strace setup
 
 # 3. Open your project in VS Code / Cursor
@@ -55,11 +55,11 @@ All commands are available from the Command Palette (`Cmd/Ctrl+Shift+P`):
 
 | Command | Description |
 |---|---|
-| `agent-trace: Open Live Stream` | Open the event stream panel |
-| `agent-trace: Open Event Stream` | Open the main agent-strace panel |
-| `agent-trace: View Post-Mortem` | View the watchdog post-mortem for the latest killed session |
+| `agent-trace: Open Live Stream` | Open a window that reads server-sent events from `<agentTrace.collectorEndpoint>/events/stream`. `agent-strace server` does not serve that path, so it shows no events from it |
+| `agent-trace: Open Evidence Review` | Open the Agent Trace Review view for the active or selected session |
+| `agent-trace: View Post-Mortem` | Open a session's watchdog post-mortem. From the Command Palette it asks for the session ID |
 | `agent-trace: Refresh Session Browser` | Reload the session list |
-| `agent-trace: Reveal Session in Browser` | Jump to a session by ID |
+| `agent-trace: Reveal Session in Browser` | Reload the session browser. It does not select a session |
 | `agent-trace: Pause Agent` | Send SIGSTOP to the agent (requires `watch --agent-pid` running) |
 | `agent-trace: Resume Agent` | Send SIGCONT to resume a paused agent (requires `watch` running) |
 | `agent-trace: Clear File Decorations` | Remove all gutter annotations from the editor |
@@ -82,8 +82,8 @@ When the watchdog kills a session, the post-mortem viewer opens automatically. T
 | Setting | Default | Description |
 |---|---|---|
 | `agentTrace.traceDir` | `.agent-traces` | Path to trace store, relative to workspace root |
-| `agentTrace.collectorEndpoint` | `""` | Remote collector URL (leave empty for local mode) |
-| `agentTrace.watchdogPollIntervalSeconds` | `5` | How often (seconds) the status bar polls for updates |
+| `agentTrace.collectorEndpoint` | `""` | Collector URL for Open Live Stream only. Everything else reads the local trace directory |
+| `agentTrace.watchdogPollIntervalSeconds` | `5` | How often (seconds) the watchdog status bar redraws elapsed time and cost |
 | `agentTrace.sessionBrowserRefreshInterval` | `5` | How often (seconds) the session browser refreshes |
 | `agentTrace.showGutterAnnotations` | `true` | Gutter icons on agent-touched files |
 | `agentTrace.showInlineText` | `true` | Inline read/write counts at top of file |

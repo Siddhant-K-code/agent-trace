@@ -25,7 +25,7 @@ It writes two files at the repository root and prints the hooks JSON:
 | `.github/hooks/agent-strace.json` | Registers 9 hook events as `bash` command hooks |
 | `.github/hooks/agent-strace-cloud.sh` | Runs `agent-strace hook --provider copilot EVENT` and always exits 0 |
 
-`--cli all` does not include `copilot-cloud`, and `--verify` does not support it. `--no-redact` adds `AGENT_TRACE_NO_REDACT=1` to each hook's `env`.
+`--cli all` does not include `copilot-cloud`, and `--verify` does not support it. `--no-redact` adds `AGENT_TRACE_NO_REDACT=1` to each hook's `env`. Setup refuses `--code-state`, which records only in a local trace, and `--global`, and exits 2.
 
 Then:
 
