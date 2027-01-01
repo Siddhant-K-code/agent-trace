@@ -358,8 +358,9 @@ agent-strace export SESSION_ID --anonymize --output trace-anon.json
 `--anonymize` writes one JSON file, to `--output` or to
 `session-<12-character session ID>-anon.json`. `--format ocsf` and
 `--format atif` write their own format, anonymized. Export refuses
-`--anonymize` with `--format aw-session`, `autofa` or `task`, and with
-`--scores`, `--metrics` or `--backend`, which send the session as recorded.
+`--anonymize` with `--format aw-session`, `autofa`, `task`, `changes` or
+`changes-csv`, and with `--scores`, `--metrics` or `--backend`, which send the
+session as recorded.
 
 Anonymized by default:
 - Home directory paths → `~/relative/path`

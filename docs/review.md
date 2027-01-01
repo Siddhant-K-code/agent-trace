@@ -2619,7 +2619,7 @@ reports you need separately. Copying the JSON preserves only the record.
 
 [`export --format changes --change-records DIR`](commands.md#export) lists every
 change merged in a period with the records saved this way, and the ones that
-have none.
+have none, as JSON lines. `--format changes-csv` writes the same list as CSV.
 
 #### Sign the change record
 
