@@ -179,6 +179,21 @@ class TestCollapseCommands(unittest.TestCase):
         self.assertTrue(any("git" in r for r in result))
         self.assertTrue(any("npm" in r for r in result))
 
+    def test_bare_and_argument_variants_both_kept(self):
+        from agent_trace.audit import _cmd_matches
+
+        patterns = _collapse_commands(["git", "git status"])
+        self.assertEqual(patterns, ["git", "git *"])
+        self.assertTrue(_cmd_matches("git", patterns))
+        self.assertTrue(_cmd_matches("git status", patterns))
+
+    def test_repeated_bare_command_keeps_bare_pattern(self):
+        from agent_trace.audit import _cmd_matches
+
+        patterns = _collapse_commands(["git", "git", "git  "])
+        self.assertEqual(patterns, ["git"])
+        self.assertTrue(_cmd_matches("git", patterns))
+
 
 class TestObserveSession(unittest.TestCase):
     def test_reads_files(self):

@@ -145,7 +145,8 @@ def _collapse_commands(cmds: list[str]) -> list[str]:
     """Collapse commands to their base executable (first token).
 
     e.g. ``pytest tests/foo.py -x`` → ``pytest *``
-    Deduplicates by base command and emits ``<cmd> *`` patterns.
+    Deduplicates by base command, keeping the bare command when it was
+    observed and ``<cmd> *`` when variants with arguments were observed.
     """
     if not cmds:
         return []
@@ -156,9 +157,10 @@ def _collapse_commands(cmds: list[str]) -> list[str]:
 
     patterns: list[str] = []
     for base, variants in bases.items():
-        if len(variants) == 1 and variants[0] == base:
+        bare = base.strip()
+        if any(cmd.strip() == bare for cmd in variants):
             patterns.append(base)
-        else:
+        if any(cmd.strip() != bare for cmd in variants):
             patterns.append(f"{base} *")
 
     return sorted(patterns)
