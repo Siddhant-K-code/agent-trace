@@ -4235,9 +4235,8 @@ def build_parser() -> argparse.ArgumentParser:
         "session_ids", nargs="*", help="session IDs to analyse (default: all)"
     )
     p_policy_generate.add_argument(
-        "--output", "-o", default=None,
-        help="write the policy to this file, such as .agent-scope.json "
-             "(default: print it and write nothing)",
+        "--output", "-o", default=".agent-scope.json",
+        help="output path (default: .agent-scope.json)",
     )
     p_policy_generate.add_argument(
         "--dry-run", action="store_true", help="print policy without writing"

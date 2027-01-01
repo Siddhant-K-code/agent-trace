@@ -179,11 +179,12 @@ def _write_identity(path: Path, identity: AgentIdentity) -> None:
     """Replace *path* with *identity* atomically, with mode 0600 on POSIX.
 
     A symlink is kept and its target replaced. The default folder is made
-    private; a folder that AGENT_TRACE_IDENTITY_FILE names is only created.
+    private; any other folder, such as one that AGENT_TRACE_IDENTITY_FILE
+    names or the folder a symlinked key file points into, is only created.
     """
     target = Path(os.path.realpath(path))
     try:
-        if path.parent == DEFAULT_IDENTITY_DIR:
+        if target.parent == Path(os.path.realpath(DEFAULT_IDENTITY_DIR)):
             private_directory(target.parent)
         else:
             target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)

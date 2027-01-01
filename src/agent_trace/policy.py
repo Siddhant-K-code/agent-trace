@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import secrets
+import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +20,7 @@ from typing import TextIO
 
 from .audit import _extract_urls, policy_check
 from .event_data import require_object_event_data
+from .fileutil import commit_atomic, discard_staged
 from .inert import inert
 from .models import EventType
 from .store import TraceStore
@@ -413,8 +417,8 @@ def cmd_policy(args: argparse.Namespace) -> int:
             return 1
         session_ids_raw = [s.session_id for s in all_sessions]
 
-    # Without --output, print the policy and write nothing, so a bare
-    # `agent-strace policy` never replaces a hand-written .agent-scope.json.
+    # --output defaults to .agent-scope.json, so only an empty --output ""
+    # gets here without a file to write; print the policy instead.
     if not output_path and not dry_run:
         dry_run = True
 
@@ -431,14 +435,78 @@ def cmd_policy(args: argparse.Namespace) -> int:
 
     if dry_run or not output_path:
         format_suggestion(suggestion, dry_run=True)
-        if not output_path:
-            sys.stdout.write(
-                "No file written. To write this policy, add --output .agent-scope.json\n"
-            )
         return 0
 
     policy_dict = render_policy_json(suggestion)
     out_path = Path(output_path)
-    out_path.write_text(json.dumps(policy_dict, indent=2) + "\n", newline="\n")
+    backup = write_policy_file(out_path, json.dumps(policy_dict, indent=2) + "\n")
+    if backup is not None:
+        sys.stderr.write(f"Backed up the previous policy file: {inert(backup)}\n")
     sys.stdout.write(f"Policy written to {out_path}\n")
     return 0
+
+
+# ---------------------------------------------------------------------------
+# Writing the policy file
+# ---------------------------------------------------------------------------
+
+def write_policy_file(path: Path, text: str) -> Path | None:
+    """Write *text* to *path*, first keeping the content it replaces in ``<name>.bak``.
+
+    Returns the backup path, or None when there was no file to back up. A
+    file that already holds *text* is left as it is, with no backup.
+
+    setup keeps ``<name>.agent-strace.bak`` once, since that copy holds the
+    file from before agent-strace changed it. A policy file is generated
+    again and again, and a hand-written one may be edited between runs, so
+    this backup is replaced on every run: it always holds the version this
+    run replaced.
+
+    Both files are written atomically. The policy keeps the mode of the file
+    it replaces, or gets the default mode of a new file, 0666 less the umask,
+    and the backup gets the mode of the file it copies. A symlinked *path*
+    stays a link: its target is replaced, and the backup goes beside *path*.
+    """
+    target = Path(os.path.realpath(path))
+    data = text.encode("utf-8")
+    try:
+        previous = target.read_bytes()
+    except FileNotFoundError:
+        _replace_bytes(target, data, None)
+        return None
+    if previous == data:
+        return None
+    mode = stat.S_IMODE(os.stat(target).st_mode)
+    backup = path.with_name(path.name + ".bak")
+    _replace_bytes(backup, previous, mode)
+    _replace_bytes(target, data, mode)
+    return backup
+
+
+def _replace_bytes(path: Path, data: bytes, mode: int | None) -> None:
+    """Write *data* to a new file beside *path*, then rename it over *path*.
+
+    With *mode* None the new file gets 0666 less the umask, as a plain write
+    gives a new file.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    for _ in range(100):
+        temporary = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
+        try:
+            descriptor = os.open(temporary, flags, 0o666)
+        except FileExistsError:
+            continue
+        break
+    else:
+        raise FileExistsError(f"no free temporary name beside {inert(path)}")
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if mode is not None:
+            os.chmod(temporary, mode)
+        commit_atomic(str(temporary), path)
+    except BaseException:
+        discard_staged(str(temporary))
+        raise

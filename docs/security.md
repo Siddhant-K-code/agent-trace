@@ -424,10 +424,10 @@ A path's `.`, `..` and repeated slashes are resolved as text before a rule match
 ### Auto-generate a policy from traces
 
 ```bash
-# Print the suggested policy and write nothing (the default without --output)
-agent-strace policy
+# Dry-run: print the suggested policy
+agent-strace policy --dry-run
 
-# Write it to disk, replacing an existing file
+# Write it to disk; a file it replaces is kept as .agent-scope.json.bak
 agent-strace policy --output .agent-scope.json
 
 # Observe a specific set of sessions

@@ -1,13 +1,17 @@
 """Tests for policy suggestion (issue #19)."""
 
+import argparse
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -674,18 +678,22 @@ class TestGeneratedPolicyAuditsItsOwnSessionWithAbsolutePaths(unittest.TestCase)
         self._assert_passes(policy, audit, reads, writes)
 
 
-class TestPolicyWithoutOutput(unittest.TestCase):
-    """Without --output, ``policy generate`` prints the policy and writes
-    nothing, so a bare ``agent-strace policy`` keeps a hand-written
-    .agent-scope.json. It used to replace it, with exit 0."""
+class TestPolicyOutputBackup(unittest.TestCase):
+    """``policy generate`` still writes --output, .agent-scope.json by
+    default, since labs commands keep their output. A file it replaces is
+    first kept in ``<name>.bak``, so a hand-written policy with deny rules is
+    no longer lost; it used to be replaced with no copy, with exit 0."""
 
     SESSION = "b2b2b2b2b2b2b2b2"
     HAND_WRITTEN = '{\n  "files": {"write": {"deny": ["secrets/**"]}}\n}\n'
-    HINT = "No file written. To write this policy, add --output .agent-scope.json\n"
+    GENERATED = json.dumps({"commands": {"allow": ["pytest *"]}}, indent=2) + "\n"
+    BACKUP_LINE = "Backed up the previous policy file: {}\n"
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        # The child inherits it, so a new file is 0644.
+        self.addCleanup(os.umask, os.umask(0o022))
         self.root = Path(tmp.name)
         self.traces = self.root / "traces"
         store = TraceStore(str(self.traces), redact=False)
@@ -700,7 +708,7 @@ class TestPolicyWithoutOutput(unittest.TestCase):
                 event_type=event_type, timestamp=1.0, session_id=self.SESSION, data=data,
             ))
         self.scope = self.root / ".agent-scope.json"
-        self.scope.write_text(self.HAND_WRITTEN, encoding="utf-8")
+        self.backup = self.root / ".agent-scope.json.bak"
         self.env = without_telemetry({
             key: value for key, value in os.environ.items()
             if not key.startswith("AGENT_STRACE_") and key != "AGENT_TRACE_DIR"
@@ -716,36 +724,123 @@ class TestPolicyWithoutOutput(unittest.TestCase):
             capture_output=True, text=True, encoding="utf-8", env=self.env, cwd=self.root, timeout=120,
         )
 
-    def test_bare_policy_and_generate_keep_the_existing_file(self):
-        for argv in (
-            ("policy",), ("policy", "generate"), ("policy", self.SESSION), ("policy", "--dry-run"),
+    def names(self):
+        return sorted(p.name for p in self.root.iterdir())
+
+    def test_a_hand_written_file_is_kept_in_bak(self):
+        for argv, name in (
+            (("policy",), ".agent-scope.json"),
+            (("policy", "generate"), ".agent-scope.json"),
+            (("policy", self.SESSION), ".agent-scope.json"),
+            (("policy", "generate", "-o", "other.json"), "other.json"),
         ):
+            with self.subTest(argv=argv):
+                path, backup = self.root / name, self.root / f"{name}.bak"
+                path.write_text(self.HAND_WRITTEN, encoding="utf-8")
+                backup.unlink(missing_ok=True)
+                result = self.run_cli(*argv)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, f"Policy written to {name}\n")
+                self.assertEqual(result.stderr, self.BACKUP_LINE.format(f"{name}.bak"))
+                self.assertEqual(path.read_text(encoding="utf-8"), self.GENERATED)
+                self.assertEqual(backup.read_text(encoding="utf-8"), self.HAND_WRITTEN)
+
+    def test_unchanged_content_writes_nothing(self):
+        first = self.run_cli("policy")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assertEqual(first.stderr, "")  # a new file replaces nothing
+        self.assertEqual(self.scope.read_text(encoding="utf-8"), self.GENERATED)
+        os.utime(self.scope, ns=(1_000_000_000, 1_000_000_000))
+        before = os.stat(self.scope)
+
+        second = self.run_cli("policy")
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertEqual(second.stdout, "Policy written to .agent-scope.json\n")
+        self.assertEqual(second.stderr, "")
+        after = os.stat(self.scope)
+        self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, 1_000_000_000))
+        self.assertEqual(self.names(), [".agent-scope.json", "traces"])
+
+    def test_a_second_run_replaces_the_bak(self):
+        self.scope.write_text(self.HAND_WRITTEN, encoding="utf-8")
+        self.assertEqual(self.run_cli("policy").returncode, 0)
+        self.assertEqual(self.backup.read_text(encoding="utf-8"), self.HAND_WRITTEN)
+
+        edited = self.HAND_WRITTEN.replace("secrets/**", "build/**")
+        self.scope.write_text(edited, encoding="utf-8")
+        result = self.run_cli("policy")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, self.BACKUP_LINE.format(".agent-scope.json.bak"))
+        self.assertEqual(self.backup.read_text(encoding="utf-8"), edited)
+        self.assertEqual(self.scope.read_text(encoding="utf-8"), self.GENERATED)
+        self.assertEqual(self.names(), [".agent-scope.json", ".agent-scope.json.bak", "traces"])
+
+    @unittest.skipIf(os.name != "posix", "POSIX file modes")
+    def test_modes(self):
+        self.assertEqual(self.run_cli("policy").returncode, 0)
+        self.assertEqual(stat.S_IMODE(os.stat(self.scope).st_mode), 0o644)
+        self.scope.write_text(self.HAND_WRITTEN, encoding="utf-8")
+        self.scope.chmod(0o640)
+        self.assertEqual(self.run_cli("policy").returncode, 0)
+        self.assertEqual(stat.S_IMODE(os.stat(self.scope).st_mode), 0o640)
+        self.assertEqual(stat.S_IMODE(os.stat(self.backup).st_mode), 0o640)
+
+    def test_both_files_are_replaced_by_a_rename(self):
+        from agent_trace import policy as policy_module
+
+        self.scope.write_text(self.HAND_WRITTEN, encoding="utf-8")
+        renames = []
+        real_replace = os.replace
+
+        def replace(source, target):
+            renames.append((Path(source), Path(target)))
+            return real_replace(source, target)
+
+        args = argparse.Namespace(
+            trace_dir=str(self.traces), session_ids=[], output=str(self.scope), dry_run=False,
+        )
+        out, err = io.StringIO(), io.StringIO()
+        with patch("agent_trace.fileutil.os.replace", side_effect=replace), \
+                redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(policy_module.cmd_policy(args), 0)
+        self.assertEqual([target for _, target in renames], [self.backup, Path(os.path.realpath(self.scope))])
+        for source, target in renames:
+            self.assertEqual(source.parent, target.parent)
+            self.assertTrue(source.name.startswith(f".{target.name}."), source)
+        self.assertEqual(err.getvalue(), self.BACKUP_LINE.format(self.backup))
+        self.assertEqual(self.names(), [".agent-scope.json", ".agent-scope.json.bak", "traces"])
+
+    @unittest.skipIf(not hasattr(os, "symlink"), "symlinks unavailable")
+    def test_a_symlinked_policy_file_stays_a_link(self):
+        shared = self.root / "shared" / "scope.json"
+        shared.parent.mkdir()
+        shared.write_text(self.HAND_WRITTEN, encoding="utf-8")
+        try:
+            self.scope.symlink_to(shared)
+        except OSError:
+            self.skipTest("cannot create symlinks")
+        result = self.run_cli("policy")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(self.scope.is_symlink())
+        self.assertEqual(shared.read_text(encoding="utf-8"), self.GENERATED)
+        self.assertEqual(self.backup.read_text(encoding="utf-8"), self.HAND_WRITTEN)
+        self.assertEqual(sorted(p.name for p in shared.parent.iterdir()), ["scope.json"])
+
+    def test_dry_run_writes_nothing(self):
+        self.scope.write_text(self.HAND_WRITTEN, encoding="utf-8")
+        for argv in (("policy", "--dry-run"), ("policy", "generate", "-o", "other.json", "--dry-run")):
             with self.subTest(argv=argv):
                 result = self.run_cli(*argv)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(self.scope.read_text(encoding="utf-8"), self.HAND_WRITTEN)
                 self.assertIn("Generated policy (dry run):", result.stdout)
-                self.assertIn('"pytest *"', result.stdout)
-                self.assertTrue(result.stdout.endswith(self.HINT), result.stdout)
-        self.assertEqual(sorted(p.name for p in self.root.iterdir()), [".agent-scope.json", "traces"])
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(self.scope.read_text(encoding="utf-8"), self.HAND_WRITTEN)
+        self.assertEqual(self.names(), [".agent-scope.json", "traces"])
 
-    def test_output_replaces_the_named_file(self):
-        result = self.run_cli("policy", "--output", ".agent-scope.json")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(result.stdout, "Policy written to .agent-scope.json\n")
-        self.assertEqual(json.loads(self.scope.read_text(encoding="utf-8"))["commands"]["allow"], ["pytest *"])
-
-    def test_dry_run_with_output_writes_nothing_and_needs_no_hint(self):
-        result = self.run_cli("policy", "generate", "--output", "other.json", "--dry-run")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("Generated policy (dry run):", result.stdout)
-        self.assertNotIn("No file written", result.stdout)
-        self.assertFalse((self.root / "other.json").exists())
-
-    def test_output_has_no_default(self):
+    def test_output_defaults_to_agent_scope_json(self):
         from agent_trace.cli import build_parser
 
-        self.assertIsNone(build_parser().parse_args(["policy", "generate"]).output)
+        self.assertEqual(build_parser().parse_args(["policy", "generate"]).output, ".agent-scope.json")
 
 
 if __name__ == "__main__":

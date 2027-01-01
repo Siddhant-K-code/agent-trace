@@ -1,6 +1,7 @@
 """Tests for machine identity and session signing (issue #141)."""
 
 import argparse
+import errno
 import io
 import json
 import os
@@ -221,6 +222,45 @@ class TestIdentityFileModes(_IdentityFileCase):
         self.assertEqual(saved["identity_id"], created.identity_id)
         self.assertEqual(saved["agent_name"], "named")
 
+    @unittest.skipIf(not hasattr(os, "symlink"), "symlinks unavailable")
+    def test_folder_a_symlinked_default_key_file_points_into_is_left_as_it_is(self):
+        dotfiles = self.root / "dotfiles"
+        dotfiles.mkdir()
+        dotfiles.chmod(0o755)
+        self.default_dir.mkdir(parents=True)
+        self.default_file.symlink_to(dotfiles / "identity.json")
+        load_or_create_identity()
+        self.assertTrue(self.default_file.is_symlink())
+        self.assertEqual(_mode(dotfiles / "identity.json"), 0o600)
+        self.assertEqual(_mode(dotfiles), 0o755)
+
+    @unittest.skipIf(not hasattr(os, "symlink"), "symlinks unavailable")
+    def test_folder_a_symlinked_default_folder_points_to_is_set_to_0700(self):
+        real = self.root / "sync" / "agent-trace"
+        real.mkdir(parents=True)
+        real.chmod(0o755)
+        self.default_dir.parent.mkdir(parents=True)
+        self.default_dir.symlink_to(real, target_is_directory=True)
+        load_or_create_identity()
+        self.assertTrue(self.default_dir.is_symlink())
+        self.assertEqual(_mode(real / "identity.json"), 0o600)
+        self.assertEqual(_mode(real), 0o700)
+
+    def test_key_file_that_cannot_be_set_to_0600_is_read_with_a_warning(self):
+        self.default_dir.mkdir(parents=True)
+        self.default_file.write_text(AgentIdentity().to_json(), encoding="utf-8")
+        self.default_file.chmod(0o644)
+        err = io.StringIO()
+        denied = PermissionError(errno.EPERM, "Operation not permitted")
+        with patch.object(identity_module.os, "chmod", side_effect=denied), redirect_stderr(err):
+            self.assertIsNotNone(load_identity())
+        self.assertEqual(
+            err.getvalue(),
+            f"Warning: could not set {self.default_file} to mode 0600, so other users may "
+            "read its signing key: Operation not permitted\n",
+        )
+        self.assertEqual(_mode(self.default_file), 0o644)
+
 
 class TestUnusableIdentityFile(_IdentityFileCase):
     """A file that is not a usable identity is refused and kept: a new key
@@ -228,6 +268,7 @@ class TestUnusableIdentityFile(_IdentityFileCase):
 
     CASES = {
         "not JSON": (b"{not json", "is not valid JSON"),
+        "too deep": (b"[" * 1_000_000, "is not valid JSON"),  # RecursionError
         "empty": (b"", "is not valid JSON"),
         "not UTF-8": (b"\xff\xfe{}", "is not UTF-8 text"),
         "a list": (b"[]", "is not a JSON object"),
@@ -236,6 +277,8 @@ class TestUnusableIdentityFile(_IdentityFileCase):
         "no ID": (b'{"key_hex": "00ff"}', "has no identity_id"),
         "bad name": (b'{"identity_id": "a", "key_hex": "00", "agent_name": 5}', "agent_name"),
         "bad time": (b'{"identity_id": "a", "key_hex": "00", "created_at": "x"}', "created_at"),
+        "NaN time": (b'{"identity_id": "a", "key_hex": "00", "created_at": NaN}', "created_at"),
+        "bool time": (b'{"identity_id": "a", "key_hex": "00", "created_at": true}', "created_at"),
     }
 
     def write(self, raw: bytes) -> Path:
@@ -313,6 +356,26 @@ class TestIdentityCommands(_IdentityFileCase):
         status, out, _ = self.run_cli("show")
         self.assertEqual(status, 0)
         self.assertNotIn("No identity found", out)
+
+    def test_show_prints_a_created_at_the_clock_cannot_format_as_a_number(self):
+        self.default_dir.mkdir(parents=True)
+        self.default_file.write_text(
+            json.dumps({"identity_id": "a", "key_hex": "00", "created_at": 1e300}), encoding="utf-8"
+        )
+        status, out, err = self.run_cli("show")
+        self.assertEqual(status, 0, err)
+        self.assertIn("  Created:    1e+300\n", out)
+
+    def test_key_file_that_cannot_be_written_is_refused_with_one_line(self):
+        full = OSError(errno.ENOSPC, "No space left on device")
+        with patch.object(identity_module, "write_atomic", side_effect=full):
+            status, out, err = self.run_cli("show")
+        self.assertEqual(status, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(
+            err, f"Error: cannot write the identity file {self.default_file}: No space left on device\n"
+        )
+        self.assertFalse(self.default_file.exists())
 
     def test_sign_saves_agent_name_on_an_unnamed_identity(self):
         created = load_or_create_identity()
