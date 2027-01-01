@@ -1434,6 +1434,16 @@ change Scope's status. A
 PR that changes more than 10,000 files is treated as one whose files are
 unknown.
 
+### Broad staging
+
+Scope lists paths in `facts.swept_files` when a linked session used
+`git add .`, `git add -A`, `git add -u` or `git commit -a`, the commit output
+identifies a unique commit in the PR range and no linked session recorded a
+write to the path. Check the paths marked sensitive first. A missing write
+can also mean the capture was incomplete.
+
+These facts leave the gate result alone. Only paths and commit IDs are shown.
+
 ### Strict links
 
 `--strict-links` reviews only agent-trace sessions with a strong link: named

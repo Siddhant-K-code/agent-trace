@@ -149,6 +149,8 @@ from .pr_comment import (
 )
 from .test_independence import Independence
 from .runner_log import RunnerLogs, logged_segment
+from .file_writes import session_writes
+from .git_activity import broad_commits, swept_files
 from .shell_split import write_targets
 from .session_paths import (
     absolute_cwd as _absolute_cwd,
@@ -2888,6 +2890,34 @@ def strict_link_split(
     return kept, refused
 
 
+def _broad_commits(session: _Session) -> set[str]:
+    events = session.events
+    if not any(_is_shell_call(e) and "git" in _command_text(e) for e in events):
+        return set()
+    outcomes, results = _call_outcomes(events)
+    return broad_commits(
+        (_command_text(events[i]), output_text(events[results[i]]) or "")
+        for i in sorted(results)
+        if _is_shell_call(events[i]) and not is_intent_marker(events[i])
+        and outcomes[i][0] != "failed" and not is_redacted(events[i])
+    )
+
+
+def _swept_paths(sessions: Sequence[_Session], files: PRFiles, missing: list[str]) -> list[dict]:
+    prefixes = {sha for session in sessions for sha in _broad_commits(session)}
+    if not prefixes:
+        return []
+    # The PR write index already covers applied patches and shell redirects.
+    # Include secondary file arguments too, without changing session linking.
+    extra = set()
+    for session in sessions:
+        cwd = _session_cwd(session.events)
+        for paths in session_writes(session.events).values():
+            extra.update(_written_path(_normalise_path(path, cwd), cwd) for path in paths if path)
+    covered = _pr_files_written(extra, missing, _checkout_for(files, ".").root)
+    return swept_files(prefixes, files.spec, [path for path in missing if path not in covered])
+
+
 def _with_pr_files(
     finding: Finding,
     sessions: Sequence[_Session],
@@ -2918,6 +2948,11 @@ def _with_pr_files(
             covered.update(context.pr_writes(data).files)
     missing = [path for path in changed_files if path not in covered]
     facts = dict(finding.facts)
+    if missing and isinstance(changed_files, PRFiles) and changed_files.spec:
+        swept = _swept_paths(sessions, changed_files, missing)
+        if swept:
+            facts["swept_files"] = swept[:_MAX_NOT_WRITTEN]
+            facts["swept_files_count"] = len(swept)
     facts["pr_files"] = len(changed_files)
     facts["pr_files_not_written"] = [_display_path(path) for path in missing[:_MAX_NOT_WRITTEN]]
     facts["pr_files_not_written_count"] = len(missing)
@@ -3031,6 +3066,14 @@ def review_session_findings(store: TraceStore, session_id: str) -> tuple[Finding
 def _scope_paths(finding: Finding) -> list[str]:
     paths = finding.facts.get("ungrounded") or []
     return [str(path) for path in paths]
+
+
+def _staging_lines(finding: Finding) -> Iterable[str]:
+    for item in finding.facts.get("swept_files", [])[:_PATH_PREVIEW]:
+        warning = " (sensitive path)" if item["sensitive"] else ""
+        yield f"Broad staging, no linked write: {item['path']}{warning} ({item['commit'][:12]})"
+    if (more := finding.facts.get("swept_files_count", 0) - _PATH_PREVIEW) > 0:
+        yield f"+{more} more paths from broad staging"
 
 
 def _numeric_lines(finding: Finding) -> list[str]:
@@ -3515,6 +3558,8 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
             shown = paths[:_PATH_PREVIEW]
             more = f" (+{len(paths) - len(shown)} more)" if len(paths) > len(shown) else ""
             w(f"  Not named or read: {', '.join(inert(path) for path in shown)}{more}\n")
+        for line in _staging_lines(finding):
+            w(f"  {inert(line)}\n")
         if numeric := _numeric_lines(finding):
             w(f"  Numeric/time-zone changes (warning only): {', '.join(inert(line) for line in numeric)}\n")
         reads = _scope_reads(finding)
@@ -3722,6 +3767,8 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
             shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
             more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
             detail += f" Not named or read: {shown}{more}"
+        for line in _staging_lines(finding):
+            detail += f" {_table_text(line)}"
         if numeric := _numeric_lines(finding):
             detail += " Numeric/time-zone changes (warning only): " + ", ".join(
                 f"`{_code_cell(line)}`" for line in numeric

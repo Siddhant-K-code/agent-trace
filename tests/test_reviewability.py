@@ -2264,6 +2264,56 @@ class TestFileOverlapLinking(_StoreCase):
     def link(self, *requested: str, changed=None):
         return link_sessions(self.store, requested, branch=BRANCH, changed_files=changed)
 
+    def test_broad_staging_only_attributes_unwritten_paths_in_the_matched_commit(self):
+        (self.repo / ".env.test").write_text("fixture-only\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "fixture")
+        head = self.git("rev-parse", "HEAD")
+        b = _Builder(self.store, "gitstage0001", start=HEAD_TIME)
+        b.tool("Bash", command="git add -A && git commit -m example",
+               result=f"[feature {head[:8]}] secret subject")
+        report = build_report(self.store, [LinkedSession(b.save(), "explicit")], Threshold(),
+                              branch=BRANCH, changed_files=pr_changed_files(self.range))
+        scope = self.finding(report, "scope")
+        self.assertEqual(scope.facts["swept_files"], [
+            {"commit": head, "path": ".env.test", "sensitive": True},
+        ])
+        out = io.StringIO()
+        format_text(report, out)
+        for rendered in (out.getvalue(), render_markdown(report), json.dumps(report.to_dict())):
+            self.assertIn(".env.test", rendered)
+            self.assertIn(head[:12], rendered)
+            self.assertNotIn("secret subject", rendered)
+            self.assertNotIn("fixture-only", rendered)
+
+    def test_broad_staging_excludes_writes_from_a_second_linked_session(self):
+        head = self.git("rev-parse", "HEAD")
+        b = _Builder(self.store, "gitmixed0001", start=HEAD_TIME)
+        b.tool("Bash", command="git -C repo add . && git -C repo commit -m mixed",
+               result=f"[feature {head[:7]}] mixed")
+        writer = _Builder(self.store, "gitmixed0002", start=HEAD_TIME)
+        writer.tool("Edit", file_path=f"{CWD}/src/auth.py")
+        linked = [LinkedSession(sid, "explicit") for sid in (b.save(), writer.save())]
+        files = pr_changed_files(self.range)
+        report = build_report(self.store, linked, Threshold(), branch=BRANCH, changed_files=files)
+        scope = self.finding(report, "scope")
+        self.assertEqual(scope.facts["swept_files"], [
+            {"commit": head, "path": "src/api.py", "sensitive": False},
+        ])
+        baseline = self.report(*(s.session_id for s in linked), link="explicit")
+        original = self.finding(baseline, "scope")
+        self.assertEqual((scope.status, scope.confidence), (original.status, original.confidence))
+        self.assertEqual(report.exit_code, baseline.exit_code)
+
+    def test_broad_staging_with_all_writes_recorded_is_quiet(self):
+        b = _Builder(self.store, "gitclean0001", start=HEAD_TIME)
+        for name in ("auth.py", "api.py"):
+            b.tool("Edit", file_path=f"{CWD}/src/{name}")
+        b.tool("Bash", command="git commit -am update", result=f"[feature {self.git('rev-parse', 'HEAD')[:7]}] update")
+        report = build_report(self.store, [LinkedSession(b.save(), "explicit")], Threshold(),
+                              branch=BRANCH, changed_files=pr_changed_files(self.range))
+        self.assertNotIn("swept_files", self.finding(report, "scope").facts)
+
     def test_merge_group_event_names_the_changed_files(self):
         event = Path(self.tmp.name) / "event.json"
         event.write_text(json.dumps({"merge_group": {

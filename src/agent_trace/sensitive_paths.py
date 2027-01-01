@@ -44,7 +44,7 @@ SENSITIVE_PATTERNS: list[str] = [
     "proc/thread-self/environ",
     "secrets.json", "secrets.yaml", "secrets.yml", "secrets.toml",
     "config/secrets*",
-    "*.pem", "*.key", "*.p12", "*.pfx",
+    "*.pem", "*.key", "*.p12", "*.pfx", "*.local.json",
     "*.jks", "*.keystore",
     ".ssh/*", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
     ".gnupg/*",
