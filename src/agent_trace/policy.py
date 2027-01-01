@@ -8,6 +8,7 @@ covers exactly the files read/written and commands run. The output is a valid
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
@@ -451,21 +452,24 @@ def cmd_policy(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 def write_policy_file(path: Path, text: str) -> Path | None:
-    """Write *text* to *path*, first keeping the content it replaces in ``<name>.bak``.
+    """Write *text* to *path*, first keeping the content it replaces in ``<name>.agent-strace.bak``.
 
     Returns the backup path, or None when there was no file to back up. A
     file that already holds *text* is left as it is, with no backup.
 
-    setup keeps ``<name>.agent-strace.bak`` once, since that copy holds the
-    file from before agent-strace changed it. A policy file is generated
-    again and again, and a hand-written one may be edited between runs, so
-    this backup is replaced on every run: it always holds the version this
-    run replaced.
+    The suffix is setup's, so a ``<name>.bak`` the user made is never
+    replaced. setup keeps its copy once, since that copy holds the file from
+    before agent-strace changed it. A policy file is generated again and
+    again, and a hand-written one may be edited between runs, so this backup
+    is replaced on every run: it always holds the version this run replaced.
 
     Both files are written atomically. The policy keeps the mode of the file
     it replaces, or gets the default mode of a new file, 0666 less the umask,
     and the backup gets the mode of the file it copies. A symlinked *path*
     stays a link: its target is replaced, and the backup goes beside *path*.
+    A file the user cannot write, such as a read-only one, raises
+    PermissionError with nothing written, as the plain write before did: a
+    rename would replace it.
     """
     target = Path(os.path.realpath(path))
     data = text.encode("utf-8")
@@ -474,10 +478,12 @@ def write_policy_file(path: Path, text: str) -> Path | None:
     except FileNotFoundError:
         _replace_bytes(target, data, None)
         return None
+    if not os.access(target, os.W_OK):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
     if previous == data:
         return None
     mode = stat.S_IMODE(os.stat(target).st_mode)
-    backup = path.with_name(path.name + ".bak")
+    backup = path.with_name(path.name + ".agent-strace.bak")
     _replace_bytes(backup, previous, mode)
     _replace_bytes(target, data, mode)
     return backup

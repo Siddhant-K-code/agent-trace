@@ -681,7 +681,7 @@ class TestGeneratedPolicyAuditsItsOwnSessionWithAbsolutePaths(unittest.TestCase)
 class TestPolicyOutputBackup(unittest.TestCase):
     """``policy generate`` still writes --output, .agent-scope.json by
     default, since labs commands keep their output. A file it replaces is
-    first kept in ``<name>.bak``, so a hand-written policy with deny rules is
+    first kept in ``<name>.agent-strace.bak``, so a hand-written policy with deny rules is
     no longer lost; it used to be replaced with no copy, with exit 0."""
 
     SESSION = "b2b2b2b2b2b2b2b2"
@@ -708,7 +708,7 @@ class TestPolicyOutputBackup(unittest.TestCase):
                 event_type=event_type, timestamp=1.0, session_id=self.SESSION, data=data,
             ))
         self.scope = self.root / ".agent-scope.json"
-        self.backup = self.root / ".agent-scope.json.bak"
+        self.backup = self.root / ".agent-scope.json.agent-strace.bak"
         self.env = without_telemetry({
             key: value for key, value in os.environ.items()
             if not key.startswith("AGENT_STRACE_") and key != "AGENT_TRACE_DIR"
@@ -735,13 +735,13 @@ class TestPolicyOutputBackup(unittest.TestCase):
             (("policy", "generate", "-o", "other.json"), "other.json"),
         ):
             with self.subTest(argv=argv):
-                path, backup = self.root / name, self.root / f"{name}.bak"
+                path, backup = self.root / name, self.root / f"{name}.agent-strace.bak"
                 path.write_text(self.HAND_WRITTEN, encoding="utf-8")
                 backup.unlink(missing_ok=True)
                 result = self.run_cli(*argv)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(result.stdout, f"Policy written to {name}\n")
-                self.assertEqual(result.stderr, self.BACKUP_LINE.format(f"{name}.bak"))
+                self.assertEqual(result.stderr, self.BACKUP_LINE.format(f"{name}.agent-strace.bak"))
                 self.assertEqual(path.read_text(encoding="utf-8"), self.GENERATED)
                 self.assertEqual(backup.read_text(encoding="utf-8"), self.HAND_WRITTEN)
 
@@ -770,10 +770,10 @@ class TestPolicyOutputBackup(unittest.TestCase):
         self.scope.write_text(edited, encoding="utf-8")
         result = self.run_cli("policy")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(result.stderr, self.BACKUP_LINE.format(".agent-scope.json.bak"))
+        self.assertEqual(result.stderr, self.BACKUP_LINE.format(".agent-scope.json.agent-strace.bak"))
         self.assertEqual(self.backup.read_text(encoding="utf-8"), edited)
         self.assertEqual(self.scope.read_text(encoding="utf-8"), self.GENERATED)
-        self.assertEqual(self.names(), [".agent-scope.json", ".agent-scope.json.bak", "traces"])
+        self.assertEqual(self.names(), [".agent-scope.json", ".agent-scope.json.agent-strace.bak", "traces"])
 
     @unittest.skipIf(os.name != "posix", "POSIX file modes")
     def test_modes(self):
@@ -784,6 +784,25 @@ class TestPolicyOutputBackup(unittest.TestCase):
         self.assertEqual(self.run_cli("policy").returncode, 0)
         self.assertEqual(stat.S_IMODE(os.stat(self.scope).st_mode), 0o640)
         self.assertEqual(stat.S_IMODE(os.stat(self.backup).st_mode), 0o640)
+
+    @unittest.skipIf(os.name != "posix" or os.geteuid() == 0, "POSIX file modes, not as root")
+    def test_a_read_only_file_is_refused_as_before(self):
+        for content in (self.HAND_WRITTEN, self.GENERATED):
+            with self.subTest(same=content == self.GENERATED):
+                self.scope.write_text(content, encoding="utf-8")
+                self.scope.chmod(0o444)
+                result = self.run_cli("policy")
+                self.scope.chmod(0o644)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertTrue(
+                    result.stderr.endswith(
+                        "PermissionError: [Errno 13] Permission denied: '.agent-scope.json'\n"
+                    ),
+                    result.stderr,
+                )
+                self.assertEqual(self.scope.read_text(encoding="utf-8"), content)
+                self.assertEqual(self.names(), [".agent-scope.json", "traces"])
 
     def test_both_files_are_replaced_by_a_rename(self):
         from agent_trace import policy as policy_module
@@ -808,7 +827,24 @@ class TestPolicyOutputBackup(unittest.TestCase):
             self.assertEqual(source.parent, target.parent)
             self.assertTrue(source.name.startswith(f".{target.name}."), source)
         self.assertEqual(err.getvalue(), self.BACKUP_LINE.format(self.backup))
-        self.assertEqual(self.names(), [".agent-scope.json", ".agent-scope.json.bak", "traces"])
+        self.assertEqual(self.names(), [".agent-scope.json", ".agent-scope.json.agent-strace.bak", "traces"])
+
+    def test_a_new_file_is_written_by_a_rename(self):
+        from agent_trace import policy as policy_module
+
+        renames = []
+        real_replace = os.replace
+
+        def replace(source, target):
+            renames.append((Path(source), Path(target)))
+            return real_replace(source, target)
+
+        with patch("agent_trace.fileutil.os.replace", side_effect=replace):
+            self.assertIsNone(policy_module.write_policy_file(self.scope, self.GENERATED))
+        self.assertEqual([target for _, target in renames], [Path(os.path.realpath(self.scope))])
+        self.assertEqual(renames[0][0].parent, renames[0][1].parent)
+        self.assertEqual(self.scope.read_text(encoding="utf-8"), self.GENERATED)
+        self.assertEqual(self.names(), [".agent-scope.json", "traces"])
 
     @unittest.skipIf(not hasattr(os, "symlink"), "symlinks unavailable")
     def test_a_symlinked_policy_file_stays_a_link(self):

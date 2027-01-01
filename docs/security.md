@@ -427,7 +427,7 @@ A path's `.`, `..` and repeated slashes are resolved as text before a rule match
 # Dry-run: print the suggested policy
 agent-strace policy --dry-run
 
-# Write it to disk; a file it replaces is kept as .agent-scope.json.bak
+# Write it to disk; a file it replaces is kept as .agent-scope.json.agent-strace.bak
 agent-strace policy --output .agent-scope.json
 
 # Observe a specific set of sessions
