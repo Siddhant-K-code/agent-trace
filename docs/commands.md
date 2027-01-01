@@ -2830,11 +2830,17 @@ This also applies to metadata-only streaming. It does not enable redaction
 for a full-content hook. Set the variable before capture if the local
 recording itself is metadata-only. A later push cannot restore omitted text.
 
+The hook reads the payload as UTF-8, whatever the locale. On Windows without
+`PYTHONUTF8=1`, earlier versions read it with the code page, such as cp1252,
+so a non-ASCII file name or prompt was recorded as other characters or not at
+all. Under the C locale or in UTF-8 mode, they recorded bytes that are not
+UTF-8 as lone surrogates, such as `\udce9`; such a payload is now not recorded,
+as under a UTF-8 locale.
+
 A payload the hook cannot use is not recorded in any session: text that is not
-JSON, JSON that is not an object, bytes that are not valid UTF-8 under a UTF-8
-locale, JSON nested too deeply to parse or holding an integer with more digits
-than Python reads, empty input, and a closed or unreadable standard input. The
-hook prints
+JSON, JSON that is not an object, bytes that are not valid UTF-8, JSON nested
+too deeply to parse or holding an integer with more digits than Python reads,
+empty input, and a closed or unreadable standard input. The hook prints
 `agent-strace hook error: payload not recorded: it is not a JSON object`
 on stderr and exits 0. Nothing in the trace store records it, so `health` does
 not report it. Earlier versions read such a payload as an empty one, which
@@ -6052,8 +6058,8 @@ Without `--session`, mcp-scan scans every event it can read, in the sessions it 
 | `--session ID` | Scan one session by ID or prefix |
 | `--since DURATION_OR_DATE` | Scan recent sessions since a duration or ISO date (default: `7d`) |
 | `--watch` | Tail the selected/latest session and alert as new events arrive |
-| `--patterns FILE` | Read extra regex patterns from FILE instead of `~/.agent-strace/mcp-patterns.txt`. The built-in patterns always apply. A FILE that is missing, cannot be read or is not UTF-8, or a line that is not a valid regex, is refused with one line, such as `invalid --patterns file rules.txt: line 3 is not a valid regular expression (...)`, and exit 1 before the store is read |
-| `--project-root DIR` | Root used to detect writes outside the project (default: `.`) |
+| `--patterns FILE` | Read extra regex patterns from FILE instead of `~/.agent-strace/mcp-patterns.txt`. The built-in patterns always apply. A FILE that is missing, cannot be read or is not UTF-8, or a line that is not a valid regex, is refused with one line, such as `invalid --patterns file rules.txt: line 3 is not a valid regular expression (...)`, and exit 1 before the store is read. So is an empty FILE (`invalid --patterns file '': the name is empty`) and a `~user` path for a user this machine does not have |
+| `--project-root DIR` | Root used to detect writes outside the project (default: `.`). A write to a `~user` path for a user this machine does not have counts as outside; such a path used to stop the scan with a traceback |
 | `--format text\|json` | Output format (default: `text`) |
 
 `--since` is a duration as `N`, `Nd` or `Nh`, such as `7d` or `24h`, or an ISO
@@ -6088,7 +6094,7 @@ form remains an alias for `policy generate`.
 | `--days N` | Evaluate sessions started in the last N days (default: `30`) |
 | `--show-sessions` | List session IDs containing calls that would be blocked |
 | `--show-uncovered` | List calls that did not match an explicit rule |
-| `generate --output FILE`, `-o FILE` | Write the policy to FILE (default: `.agent-scope.json`), so `agent-strace policy` with no flags writes `.agent-scope.json` in the current directory. Before it replaces an existing file with other content, it saves that content as `FILE.agent-strace.bak`, such as `.agent-scope.json.agent-strace.bak`, with that file's mode, and prints `Backed up the previous policy file: FILE.agent-strace.bak` on standard error. A `FILE.bak` of your own is never touched. Each run that replaces the file replaces that backup too, so it holds the version just replaced. A file that already holds the same policy is left as it is, with no backup. A FILE you cannot write, such as a read-only one, is refused with exit 1, as before, and nothing is written. The file is written to a temporary file in the same folder, which then replaces it, and keeps its mode; a new file gets the mode your umask gives, such as `0644`. A symlinked FILE stays a link, and its target is replaced |
+| `generate --output FILE`, `-o FILE` | Write the policy to FILE (default: `.agent-scope.json`), so `agent-strace policy` with no flags writes `.agent-scope.json` in the current directory. Before it replaces an existing file with other content, it saves that content as `FILE.agent-strace.bak`, such as `.agent-scope.json.agent-strace.bak`, with that file's mode, and prints `Backed up the previous policy file: FILE.agent-strace.bak` on standard error. A `FILE.bak` of your own is never touched. Each run that replaces the file replaces that backup too, so it holds the version just replaced. A file that already holds the same policy is left as it is, with no backup. A FILE you cannot write, such as a read-only one, is refused with exit 1, as before, and nothing is written. The file is written to a temporary file in the same folder, which then replaces it, and keeps its mode; a new file gets the mode your umask gives, such as `0644`. A symlinked FILE stays a link, and its target is replaced, when the target is in the project: see [Policy file links](#policy-file-links) |
 | `generate --dry-run` | Print the suggested patterns and the policy JSON, and write no file, even with `--output` |
 | `--format text\|json` | Human-readable or machine-readable output |
 
@@ -6124,6 +6130,45 @@ not in the policy, so `audit` with that policy reports it as a violation.
 
 Backtesting is read-only and uses the same matching semantics as `audit`; it
 never enforces a policy or contacts a remote service.
+
+#### Policy file links
+
+`generate` follows every link on the way to FILE, then writes only when the
+file it would replace is inside FILE's project folder:
+
+- For a FILE in the current directory's git work tree, such as the default
+  `.agent-scope.json`, that is the work tree. Outside git it is the current
+  directory.
+- For any other FILE, it is the work tree around FILE, or FILE's folder outside
+  git.
+
+A worktree or a submodule is a work tree of its own, as in
+[Recorded setup](#recorded-setup). A work tree that is your home folder or a
+folder above it, such as a dotfiles repository in your home folder, does not
+count: the project folder is then the current directory, or FILE's folder.
+
+A FILE that leads out of its project folder, as a link to a file elsewhere or
+through a linked folder, is refused with exit 1. Nothing is read or written and
+no backup is made. One line on standard error names FILE and where it leads:
+
+```
+Not written: .agent-scope.json links to /home/me/notes/scope.json, outside /home/me/src/app
+```
+
+A link that does not resolve, such as a loop, is refused in the same way with
+`Not written: FILE is a link that does not resolve to a file`. So is a FILE in
+a linked folder that leads out, even when FILE links back in, since the backup
+would go beside FILE: `Not written: the folder of FILE links to ...`.
+
+A link whose target is inside, such as one to a policy shared across the
+repository, works as before: the target is replaced, and the backup goes beside
+the link. A link to a file that does not exist yet creates that file, inside
+only.
+
+`--output` follows the same rule, so naming a link does not let it lead out.
+To write a file outside the project, name that file itself. Earlier versions
+followed such a link, replaced the file it pointed to and copied that file's
+content into the backup beside the link, in the project folder.
 
 ### `verify`
 ```
@@ -6675,6 +6720,14 @@ without `--dry-run`, before it deletes anything, with one line such as
 `[retention] cannot read --config file policy.yaml: No such file or directory`.
 A policy that
 cannot be used prints one `[retention]` line on stderr and exits 2.
+`max_sessions` must be a nonnegative integer, and `max_size_mb` and
+`max_age_days` finite numbers, with `max_size_mb` nonnegative, in a policy file
+or as a flag. Any other value, such as `max_sessions: abc`,
+`max_sessions: 10.0`, `max_size_mb: inf` or `--max-sessions -1`, stops `status`
+and `clean`, with or without `--dry-run`, before anything is deleted, with a
+line such as `[retention] max_sessions must be a nonnegative integer`. Before,
+a value that was not a number stopped them with a traceback, and a negative
+limit selected every closed session.
 `--config` is a `clean` flag only: `retention status`, `health` and
 `audit-readiness` read the project policy, and `retention hold` reads none.
 

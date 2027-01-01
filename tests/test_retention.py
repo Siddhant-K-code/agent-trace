@@ -614,6 +614,101 @@ class TestNamedConfigMustBeRead(unittest.TestCase):
         self.assertEqual(_left(self.store), self.kept)
 
 
+# Each limit that is not a number, or is out of range, with the one line it
+# gives. A value that was not a number stopped status and clean with a
+# TypeError traceback, exit 1; a 400-digit age with an OverflowError; and a
+# negative count or size selected every closed session.
+_BAD_LIMITS = (
+    ("max_sessions: abc", "max_sessions must be a nonnegative integer"),
+    ("max_sessions: 1.5", "max_sessions must be a nonnegative integer"),
+    ("max_sessions: yes", "max_sessions must be a nonnegative integer"),
+    ("max_sessions: -1", "max_sessions must be a nonnegative integer"),
+    ("max_size_mb: abc", "max_size_mb must be a finite nonnegative number"),
+    ("max_size_mb: -0.5", "max_size_mb must be a finite nonnegative number"),
+    ("max_size_mb: nan", "max_size_mb must be a finite nonnegative number"),
+    ("max_size_mb: true", "max_size_mb must be a finite nonnegative number"),
+    ("max_age_days: abc", "max_age_days must be a finite number at least min_age_days"),
+    ("max_age_days: " + "9" * 400, "max_age_days must be a finite number at least min_age_days"),
+)
+
+
+class TestLimitsMustBeNumbers(unittest.TestCase):
+    """A retention limit that is not a usable number gives one [retention] line and exit 2."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(tmp.name)
+        self.store = TraceStore(str(Path(tmp.name) / "traces"))
+        self.kept = {_add_session(self.store, age_days=age).session_id for age in (3, 2, 1)}
+
+    def run_retention(self, command, **flags):
+        out, err = io.StringIO(), io.StringIO()
+        args = _clean_args(self.store, retention_command=command, retention_days=None, **flags)
+        with mock.patch("sys.stderr", err):
+            rc = cmd_retention(args, out=out)
+        return rc, out.getvalue(), err.getvalue()
+
+    def assert_refused(self, result, message):
+        self.assertEqual(result, (2, "", f"[retention] {message}\n"))
+        self.assertEqual(_left(self.store), self.kept)
+
+    def test_config_file(self):
+        for line, message in _BAD_LIMITS:
+            Path("policy.yaml").write_text(f"retention:\n  {line}\n", encoding="utf-8")
+            for dry_run in (True, False):
+                with self.subTest(line=line[:40], dry_run=dry_run):
+                    self.assert_refused(self.run_retention("clean", config="policy.yaml", dry_run=dry_run), message)
+
+    def test_project_policy(self):
+        for line, message in _BAD_LIMITS:
+            Path(".agent-strace.yaml").write_text(f"retention:\n  {line}\n", encoding="utf-8")
+            for command, flags in (("clean", {"dry_run": True}), ("clean", {}), ("status", {})):
+                with self.subTest(line=line[:40], command=command, flags=flags):
+                    self.assert_refused(self.run_retention(command, **flags), message)
+
+    def test_status_checks_the_limits_with_no_sessions(self):
+        self.store, self.kept = TraceStore(str(Path.cwd() / "empty")), set()
+        Path(".agent-strace.yaml").write_text("retention:\n  max_sessions: abc\n", encoding="utf-8")
+        self.assert_refused(self.run_retention("status"), "max_sessions must be a nonnegative integer")
+
+    def test_negative_flags(self):
+        for flags, message in (
+            ({"max_sessions": -1}, "max_sessions must be a nonnegative integer"),
+            ({"max_size_mb": -1.0}, "max_size_mb must be a finite nonnegative number"),
+            ({"max_size_mb": float("inf")}, "max_size_mb must be a finite nonnegative number"),
+        ):
+            with self.subTest(flags=flags):
+                self.assert_refused(self.run_retention("clean", **flags), message)
+
+    def test_usable_limits_still_apply(self):
+        Path("policy.yaml").write_text("retention:\n  max_sessions: 0\n  max_size_mb: 0.5\n", encoding="utf-8")
+        rc, out, err = self.run_retention("clean", config="policy.yaml", dry_run=True)
+        self.assertEqual((rc, err), (0, ""))
+        self.assertTrue(out.startswith("Would delete: 3 session(s)"), out)
+        self.assertEqual(_left(self.store), self.kept)
+
+    def test_a_named_config_replaces_a_bad_project_limit(self):
+        # Only the project floor applies with --config, so its other limits
+        # are not checked.
+        Path(".agent-strace.yaml").write_text("retention:\n  max_sessions: abc\n", encoding="utf-8")
+        Path("keep.yaml").write_text("retention:\n  max_sessions: 3\n", encoding="utf-8")
+        rc, out, err = self.run_retention("clean", config="keep.yaml")
+        self.assertEqual((rc, err), (0, ""))
+        self.assertIn("Nothing to delete", out)
+
+    def test_floor_readers_still_load_the_policy(self):
+        # health and audit-readiness read only min_age_days, so a bad limit
+        # does not stop them.
+        for line in ("max_sessions: abc", "max_size_mb: -1", "max_age_days: " + "9" * 400):
+            with self.subTest(line=line[:40]):
+                Path(".agent-strace.yaml").write_text(
+                    f"retention:\n  min_age_days: 7\n  {line}\n", encoding="utf-8",
+                )
+                self.assertEqual(RetentionConfig.load().min_age_days, 7)
+
+
 class TestOpenSessionsAreKept(unittest.TestCase):
     def test_clean_keeps_running_session_usable(self):
         with tempfile.TemporaryDirectory() as tmpdir:

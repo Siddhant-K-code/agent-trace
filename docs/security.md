@@ -683,6 +683,13 @@ agent-strace policy SESSION_ID [SESSION_ID ...] --output .agent-scope.json
 policy on recorded sessions before you enforce it, use `policy backtest`,
 `policy diff` and `policy coverage`; see [`policy`](commands.md#policy).
 
+A repository you clone can ship `.agent-scope.json` as a link. `policy` writes
+through a link only when its target is inside the project: the git work tree,
+or the current directory outside git. A link that points outside the project
+is refused with exit 1, so no file of yours outside it is replaced, and its
+content is never copied into a backup in the repository. The same holds for
+`--output`. See [Policy file links](commands.md#policy-file-links).
+
 ---
 
 ## Role-based access control
