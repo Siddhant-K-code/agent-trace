@@ -74,6 +74,8 @@ from .models import (
     TraceEvent,
     usable_count,
     usable_number,
+    usable_object,
+    usable_text,
     usable_time,
 )
 from .pairing import hook_call_timestamp, link_response, match_hook_tool_call
@@ -913,8 +915,8 @@ def _resolve_session_id(input_data: dict, provider: str = "claude") -> str | Non
     AGENT_TRACE_CLAUDE_SESSION_ID is not set (i.e. in all hook processes
     other than the SessionStart process that wrote it).
 
-    Falls back to _read_active_session() for hooks that don't carry a
-    session_id (e.g. SessionEnd).
+    A payload without a session_id falls back to the active session, see
+    :func:`_active_session_for`.
     """
     raw = input_data.get("session_id", "")
     if raw:
@@ -926,10 +928,61 @@ def _resolve_session_id(input_data: dict, provider: str = "claude") -> str | Non
         return _local_session_id(raw, provider)
     if provider in ("opencode", "amp"):
         # These plugins send session_id with every hook, and several of their
-        # sessions can run at once, so a payload without one (for
-        # example, unreadable JSON) must not land in whichever session is active.
+        # sessions can run at once, so a payload without one must not land in
+        # whichever session is active.
         return None
-    return _read_active_session(provider)
+    return _active_session_for(input_data, provider)
+
+
+def _hook_working_dir(input_data: dict) -> str:
+    """Return the directory a hook records for, as ``collect_attribution`` picks it."""
+    cwd = _payload_cwd(input_data)
+    if cwd is not None:
+        return cwd
+    try:
+        return os.getcwd()
+    except OSError:
+        return ""
+
+
+def _same_directory(recorded: str, current: str) -> bool:
+    if not recorded or not current:
+        return False
+    if recorded == current:
+        return True
+    try:
+        return os.path.samefile(recorded, current)
+    except (OSError, ValueError):
+        return False
+
+
+def _active_session_for(input_data: dict, provider: str) -> str | None:
+    """Return the active session for a payload that names none, or None.
+
+    Every hook payload in the capture-matrix recordings of Claude Code, Codex
+    and Copilot CLI names its session, so this serves a hook run by hand or
+    from code, such as a SessionEnd without an ID. The active-session marker
+    holds only a
+    session ID, and without a provider session ID every provider reads the
+    same canonical ``.active-session``, so the marker can name another
+    agent's session, or this agent's session in another directory. The
+    session is used only when its ``meta.json`` names this provider's agent
+    as ``agent_name`` and this hook's directory as the recorded
+    ``working_dir``. Otherwise nothing is recorded.
+    """
+    session_id = _read_active_session(provider)
+    if not session_id:
+        return None
+    try:
+        meta = _get_store().load_meta(session_id)
+    except (OSError, ValueError):
+        return None
+    if usable_text(meta.agent_name) != _PROVIDER_AGENT.get(provider, "agent-cli"):
+        return None
+    recorded = usable_text(usable_object(meta.attribution).get("working_dir"))
+    if not _same_directory(recorded, _hook_working_dir(input_data)):
+        return None
+    return session_id
 
 
 def _write_active_session(session_id: str, provider: str = "claude") -> None:
@@ -1089,30 +1142,31 @@ def _cut_deep_values(node: dict | list, depth: int = 1, limit: int = _MAX_PAYLOA
                     node[slot] = NESTED_TOO_DEEPLY
 
 
-def _read_stdin() -> dict:
+def _read_stdin() -> dict | None:
     """Read the hook payload, a JSON object, from stdin.
 
-    Input that is empty, that stdin cannot decode or that is not JSON reads
-    as an empty payload, and so does JSON that json.loads cannot parse (too
-    deep, or an integer with more digits than int() reads) or that is not an
+    Returns None when stdin holds no JSON object: a closed stdin or one
+    that cannot be read, input that is empty, that stdin cannot decode or
+    that is not JSON, JSON that json.loads cannot parse (too deep, or an
+    integer with more digits than int() reads), and JSON that is not an
     object. Each object or array nested more than _MAX_PAYLOAD_DEPTH levels
     becomes NESTED_TOO_DEEPLY, and _write_event cuts an event that still
     nests too deeply to store, so the event records the rest of the payload.
     """
     if sys.stdin is None:
         # Python sets it to None when the hook runs with stdin closed.
-        return {}
+        return None
     try:
         data = sys.stdin.read()
         if not data.strip():
-            return {}
+            return None
         payload = json.loads(data)
     except (ValueError, RecursionError, OSError):
-        return {}
+        return None
     if not isinstance(payload, dict):
         # _normalise_payload copies the payload with dict(), which raises
         # for most other values and turns a list of pairs into an object.
-        return {}
+        return None
     _cut_deep_values(payload)
     return payload
 
@@ -2481,6 +2535,12 @@ def _hook_event_is_duplicate(provider: str, event: str, input_data: dict, user_s
     return False
 
 
+# Printed on stderr when stdin holds no JSON object, which is not recorded.
+# It starts as every hook error does: plugins such as the Amp example look for
+# "hook error" to tell that an event was not recorded.
+UNUSABLE_PAYLOAD_NOTICE = "agent-strace hook error: payload not recorded: it is not a JSON object"
+
+
 def hook_main(args: list[str]) -> None:
     """Entry point for `agent-strace hook <event>` CLI command."""
     provider = "claude"
@@ -2566,7 +2626,8 @@ def hook_main(args: list[str]) -> None:
         "PostModelRequest": "post-model-request",
     }
     event = aliases.get(rest[0], rest[0])
-    input_data = _normalise_payload(_read_stdin(), provider, event)
+    payload = _read_stdin()
+    input_data = {} if payload is None else _normalise_payload(payload, provider, event)
     # Discard a preview before the duplicate backstop can claim the real
     # call's tool_use_id or create state for a user-scope hook.
     if event == "pre-tool" and _codex_review_only(provider, input_data):
@@ -2592,6 +2653,14 @@ def hook_main(args: list[str]) -> None:
         sys.stderr.write(f"Unknown hook event: {event}\n")
         sys.stderr.write(f"Valid events: {', '.join(handlers.keys())}\n")
         sys.exit(1)
+
+    if payload is None:
+        # It names no session, and the active-session marker can belong to
+        # another agent or run, so nothing is written anywhere. Exit 0 as for
+        # any event the hook cannot record: Copilot CLI denies the tool call
+        # when preToolUse exits non-zero.
+        sys.stderr.write(f"{UNUSABLE_PAYLOAD_NOTICE}\n")
+        return
 
     user_scope = scope == USER_SCOPE
     store_dir = _payload_store_dir(input_data)
