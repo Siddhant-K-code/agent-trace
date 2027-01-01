@@ -106,6 +106,44 @@ class TestGateConfig(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "evals"):
                 load_gate_config(path)
 
+    def test_line_break_yaml_does_not_have_is_rejected(self):
+        # str.splitlines() also ends a line at each of these, so the second
+        # threshold, in what YAML reads as a comment, raised the ceiling to 500.
+        for code in (0x0B, 0x0C, 0x1C, 0x1D, 0x1E, 0x85, 0x2028, 0x2029):
+            why = ("YAML does not allow it" if code < 0x20
+                   else "YAML 1.1 ends a line at it and YAML 1.2 does not")
+            with self.subTest(character=f"U+{code:04X}"), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / ".agent-evals.yaml"
+                path.write_text(
+                    "evals:\n"
+                    "  - name: cost-ceiling\n"
+                    "    scorer: cost_usd\n"
+                    f"    threshold: 0.50 # x{chr(code)}    threshold: 500\n"
+                    "    fail_on: above\n",
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ValueError) as caught:
+                    load_gate_config(path)
+                self.assertEqual(
+                    str(caught.exception),
+                    f"could not parse eval config {path}: line 4: "
+                    f"remove the U+{code:04X} character; {why}",
+                )
+
+    def test_crlf_and_cr_end_lines(self):
+        for end in (b"\r\n", b"\r"):
+            with self.subTest(end=end), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / ".agent-evals.yaml"
+                path.write_bytes(end.join((
+                    b"evals:", b"  - name: errors", b"    scorer: error_count",
+                    b"    threshold: 0", b"    fail_on: above", b"",
+                )))
+                config = load_gate_config(path)
+                self.assertEqual(
+                    [(item.name, item.threshold, item.fail_on) for item in config.evals],
+                    [("errors", 0, "above")],
+                )
+
     def test_duplicate_names_are_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "duplicate.yaml"

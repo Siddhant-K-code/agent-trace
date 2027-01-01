@@ -757,6 +757,30 @@ class TestEvalConfig(unittest.TestCase):
         finally:
             os.unlink(path)
 
+    def test_line_break_yaml_does_not_have_gives_the_defaults(self):
+        # str.splitlines() ended the comment's line at the form feed, so
+        # pass: 0.1 applied. This loader falls back to the defaults for a
+        # file it cannot read; the gate loader refuses it.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ".agent-evals.yaml"
+            path.write_bytes(
+                b"scorers:\n  - type: duration_under\n    max_seconds: 60\n"
+                b"thresholds:\n  pass: 0.9 # x\x0c  pass: 0.1\n"
+            )
+            self.assertEqual(load_config(path), EvalConfig.default())
+
+    def test_crlf_and_cr_end_lines(self):
+        for end in (b"\r\n", b"\r"):
+            with self.subTest(end=end), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / ".agent-evals.yaml"
+                path.write_bytes(end.join((
+                    b"scorers:", b"  - type: duration_under", b"    max_seconds: 60",
+                    b"thresholds:", b"  pass: 0.9", b"",
+                )))
+                config = load_config(path)
+                self.assertEqual([s.type for s in config.scorers], ["duration_under"])
+                self.assertAlmostEqual(config.pass_threshold, 0.9)
+
 
 # ---------------------------------------------------------------------------
 # Dataset CRUD
