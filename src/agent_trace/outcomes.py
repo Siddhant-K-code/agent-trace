@@ -343,15 +343,22 @@ def _parse_hunks(diff: str) -> list[_Hunk]:
 
 
 class _History:
-    """The commits of one repository's default branch since a time."""
+    """The commits of one repository's default branch since a time.
 
-    def __init__(self, cwd: str, since: float, token: str) -> None:
+    *chain* is the branch's own commits with their parent on it, newest first,
+    for a caller that has read them.
+    """
+
+    def __init__(
+        self, cwd: str, since: float, token: str, chain: Sequence[tuple[str, str]] | None = None,
+    ) -> None:
         self.cwd = cwd
         self.token = token
         github = _github_repo(cwd)
         self.github = "/".join(github) if github else ""
         self.remotes = _remote_identities(cwd)
-        ref, self.branch = _default_branch(cwd)
+        ref, self.branch = (chain[0][0], "") if chain else _default_branch(cwd)
+        self._given = chain
         # When the oldest commit of a shallow clone was made, if it is read.
         self.cut: float | None = None
         self.steps = self._read(ref, since)
@@ -416,6 +423,11 @@ class _History:
         with a wrong clock does not cut it.
         """
         name = self.branch.removeprefix("origin/")
+        if self._given is not None:
+            times = self._log("", tip)
+            end = max((at for at, (own, _) in enumerate(self._given, 1) if times[own][1] >= since), default=0)
+            # No base: one of these commits can be older than the last one's parent.
+            return list(self._given[:end]), ""
         commits = self._log("%s", tip)
         chain: list[tuple[str, str]] = []
         end = 0

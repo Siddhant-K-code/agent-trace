@@ -724,6 +724,8 @@ def _export_window_problem(args: argparse.Namespace) -> str | None:
             return None
 
     fmt = getattr(args, "format", "json")
+    if fmt == "changes":
+        return None  # _export_changes_problem checks them
     if getattr(args, "anonymize", False) or fmt != "eu-ai-act":
         flag = "--all" if every else "--since" if since is not None else "--until"
         if getattr(args, "anonymize", False):
@@ -1071,6 +1073,77 @@ def _anonymized_session(
     return events, SessionMeta.from_json(json.dumps(meta))
 
 
+def _export_changes_problem(args: argparse.Namespace) -> str | None:
+    """Return why export would ignore or cannot use the flags of --format changes, or None."""
+    given = [
+        flag for flag, name in (
+            ("--change-records", "change_records"), ("--sample", "sample"), ("--seed", "seed"), ("--csv", "csv"),
+        )
+        if getattr(args, name, None) is not None and getattr(args, name) is not False
+    ]
+    if getattr(args, "format", "") != "changes":
+        return f"{given[0]} is used only with --format changes" if given else None
+    if getattr(args, "anonymize", False):
+        return "--anonymize is not used with --format changes; it writes anonymized JSON only"
+    if getattr(args, "dry_run", False):
+        return "--dry-run is not used with --format changes; it needs --anonymize"
+    if getattr(args, "session_id", None):
+        return "a session ID is not used with --format changes, which lists the changes of a period"
+    if getattr(args, "all", False):
+        return "--all is not used with --format changes, which lists every change from --since to --until"
+    if getattr(args, "since", None) is None:
+        return "--format changes needs --since, such as --since 2026-10-01 --until 2026-12-31"
+    from .changes_export import PERIOD_FORM, period_bound
+
+    for flag, value in (("--since", args.since), ("--until", getattr(args, "until", None))):
+        if value is not None and period_bound(value) is None:
+            return f"invalid {flag} value: with --format changes, {PERIOD_FORM}"
+    if "--sample" in given and args.sample < 1:
+        return "invalid --sample value: use a number of pull requests from 1"
+    if "--seed" in given:
+        if "--sample" not in given:
+            return "--seed needs --sample N"
+        if not 0 < len(args.seed) <= 100 or not args.seed.isprintable():
+            return "invalid --seed value: use 1 to 100 printable characters"
+    return None
+
+
+def _export_changes(args: argparse.Namespace) -> int:
+    """Write the changes merged in a period, to --output or stdout."""
+    from .changes_export import ChangesExportError, export_changes, period_bound
+
+    until = period_bound(args.until, end_of_day=True) if args.until is not None else None
+    try:
+        export, text = export_changes(
+            TraceStore(args.trace_dir), period_bound(args.since) or 0.0, until,
+            change_records=args.change_records or "", sample=args.sample or 0, seed=args.seed or "",
+            as_csv=args.csv,
+        )
+    except ChangesExportError as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 1
+    output_path = args.output
+    data = text.encode("utf-8")
+    if output_path:
+        try:
+            with open(output_path, "wb") as f:
+                f.write(data)
+        except OSError as exc:
+            sys.stderr.write(f"Error: cannot write {output_path}: {exc.strerror or exc}\n")
+            return 1
+    else:
+        # As bytes, so the SHA-256 in the header also holds where text gets other line ends.
+        buffer = getattr(sys.stdout, "buffer", None)
+        if buffer is not None:
+            sys.stdout.flush()
+            buffer.write(data)
+            buffer.flush()
+        else:
+            sys.stdout.write(text)
+    sys.stderr.write(export.summary(output_path or "stdout"))
+    return 0
+
+
 def _export_ocsf(
     args: argparse.Namespace, store: TraceStore, session_id: str, events: list[TraceEvent],
     *, anonymize: bool,
@@ -1152,7 +1225,7 @@ def _export_atif(
 
 
 def cmd_export(args: argparse.Namespace) -> int:
-    """Export a session to JSON, CSV, OTLP, OCSF, ATIF, a gh-aw aw_session file, an AutoFA row or a task."""
+    """Export a session to JSON, CSV, OTLP, OCSF, ATIF, a gh-aw aw_session file, an AutoFA row, a task or the changes of a period."""
     # Check --endpoint, --header, --protocol, --agent-id and the window
     # flags before routing and before anything is read or written, so a bad
     # value costs one line and exit status 1.
@@ -1189,7 +1262,7 @@ def cmd_export(args: argparse.Namespace) -> int:
     if getattr(args, "label", None) is not None and getattr(args, "label_from", None) is not None:
         sys.stderr.write("--label and --label-from cannot be used together\n")
         return 1
-    problem = _export_task_flags_not_used(args)
+    problem = _export_task_flags_not_used(args) or _export_changes_problem(args)
     if problem:
         sys.stderr.write(f"{problem}\n")
         return 1
@@ -1216,6 +1289,8 @@ def cmd_export(args: argparse.Namespace) -> int:
 
     if getattr(args, "format", "") == "eu-ai-act":
         return cmd_export_eu_ai_act(args)
+    if getattr(args, "format", "") == "changes":
+        return _export_changes(args)
     store = TraceStore(args.trace_dir)
 
     session_id = args.session_id
@@ -3338,7 +3413,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_export = sub.add_parser("export", help="export a session")
     p_export.add_argument("session_id", nargs="?", help="session ID or prefix")
     p_export.add_argument("--format", choices=["json", "csv", "ndjson", "otlp", "otlp-genai", "temporal", "eu-ai-act",
-                                               "ocsf", "aw-session", "autofa", "atif", "task"],
+                                               "ocsf", "aw-session", "autofa", "atif", "task", "changes"],
                           default="json",
                           help="output format (temporal preserves an upstream activity parent span; ocsf "
                                "writes commands, file changes and tool calls as OCSF 1.10.0 JSON lines "
@@ -3346,7 +3421,9 @@ def build_parser() -> argparse.ArgumentParser:
                                "writes a gh-aw Unified Agent Session file for gh aw graders run; autofa, "
                                "experimental, writes one row of NVIDIA AutoFA's trajectory JSONL; atif "
                                "writes an ATIF v2.0 trajectories document, .atif.jsonl; task writes a "
-                               "task to run again, with its base commit, reference patch and tests)")
+                               "task to run again, with its base commit, reference patch and tests; "
+                               "changes lists every change merged to the default branch from --since to "
+                               "--until with its evidence)")
     p_export.add_argument("--label", choices=["pass", "fail"], default=None,
                           help="with --format autofa: the session's outcome, written as is_correct and "
                                "reward (pass is true and 1.0, fail is false and 0.0); without it AutoFA "
@@ -3367,6 +3444,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--include-prompt", dest="include_prompt", action="store_true",
                           help="with --format task: add the first prompt as the problem statement; without "
                                "it the field is empty, because a prompt can hold private text")
+    p_export.add_argument("--change-records", dest="change_records", default=None, metavar="DIR",
+                          help="with --format changes: read the change records that review --change-record "
+                               "wrote, from the .json files in DIR and below it")
+    p_export.add_argument("--sample", type=int, default=None, metavar="N",
+                          help="with --format changes: mark N pull requests drawn at random and spread over "
+                               "the period; the same pull requests and seed give the same sample")
+    p_export.add_argument("--seed", default=None, metavar="S",
+                          help="with --sample: the seed of the draw (default: a random one, written to the header)")
+    p_export.add_argument("--csv", action="store_true",
+                          help="with --format changes: write CSV instead of JSON lines")
     p_export.add_argument("--endpoint",
                           help="OTLP/HTTP collector base URL for --format otlp, otlp-genai or temporal; "
                                "spans are POSTed to its /v1/traces path (e.g. http://localhost:4318)")
@@ -3395,9 +3482,13 @@ def build_parser() -> argparse.ArgumentParser:
                                "sessions of the last N days, as N or Nd (e.g. 7d); with --format "
                                "eu-ai-act --all: also 12h, a date such as 2026-01-01, a time such "
                                "as 2026-01-01T12:00:00Z, or Unix seconds; a date, or a time with "
-                               "no offset, is UTC")
+                               "no offset, is UTC; with --format changes: the start of the period, a "
+                               "date, a time, or a duration back from now as N, Nd or Nh, where N is "
+                               "days (required)")
     p_export.add_argument("--until", metavar="DATE",
-                          help="with --format eu-ai-act --all: export the sessions that started by "
+                          help="with --format changes, the end of the period, in the same forms as "
+                               "--since (default: now); with "
+                               "--format eu-ai-act --all: export the sessions that started by "
                                "this time: a duration back from now such as 1d, a date such as "
                                "2026-03-31, a time such as 2026-03-31T12:00:00Z, or Unix seconds; "
                                "a date, or a time with no offset, is UTC, and a date covers that "
@@ -3423,8 +3514,8 @@ def build_parser() -> argparse.ArgumentParser:
                           help="use local JSON rules to number repeated identifiers within one "
                                "export (requires --anonymize with --format json)")
     p_export.add_argument("--output", "-o", default="", metavar="FILE",
-                          help="write the export to FILE (json, csv, ndjson, eu-ai-act, ocsf, aw-session, autofa, atif "
-                               "and task default to stdout; "
+                          help="write the export to FILE (json, csv, ndjson, eu-ai-act, ocsf, aw-session, autofa, atif, "
+                               "task and changes default to stdout; "
                                "otlp, otlp-genai and temporal without --endpoint, and --anonymize, "
                                "default to a file named from the session ID)")
     p_export.add_argument("--dry-run", action="store_true",
