@@ -19,12 +19,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, Callable, TextIO
 
-from .event_data import require_object_event_data, skipped_event_warning
+from .event_data import NonObjectEventDataError, require_object_event_data, skipped_event_warning
 from .inert import inert
 from .models import EventType, SessionMeta, TraceEvent, usable_time
-from .store import TraceStore, is_not_utf8
+from .store import RefusedSessionError, TraceStore, is_not_utf8, unreadable_lines_reason
 
 
 DEFAULT_PATTERN_FILE = Path.home() / ".agent-strace" / "mcp-patterns.txt"
@@ -81,8 +81,17 @@ class McpScanFinding:
 
 @dataclass
 class McpScanReport:
+    """What a scan found.
+
+    ``session_ids`` lists the sessions whose events were scanned.
+    ``unreadable`` holds (session ID, reason) for each session the scan could
+    not read in full: one it could not read at all, which is not in
+    ``session_ids``, or one with lines or events it left out.
+    """
+
     session_ids: list[str]
     findings: list[McpScanFinding] = field(default_factory=list)
+    unreadable: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def high(self) -> int:
@@ -154,22 +163,62 @@ def extract_tool_descriptions(events: list[TraceEvent], session_id: str = "") ->
     return descriptions
 
 
-def load_injection_patterns(path: Path = DEFAULT_PATTERN_FILE) -> list[tuple[str, re.Pattern[str]]]:
-    """Load built-in and user-supplied regex patterns."""
-    patterns = list(DEFAULT_INJECTION_PATTERNS)
-    if path.exists():
-        for i, raw in enumerate(path.read_text().splitlines(), start=1):
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            patterns.append((f"user-pattern-{i}", line))
+class PatternFileError(ValueError):
+    """A --patterns file mcp-scan cannot use. The message names it and the problem."""
 
-    compiled: list[tuple[str, re.Pattern[str]]] = []
-    for name, pattern in patterns:
-        try:
-            compiled.append((name, re.compile(pattern, re.IGNORECASE | re.DOTALL)))
-        except re.error:
+
+_PATTERN_FLAGS = re.IGNORECASE | re.DOTALL
+
+
+def load_injection_patterns(
+    path: Path = DEFAULT_PATTERN_FILE,
+    *,
+    required: bool = False,
+    warn: Callable[[str], object] | None = None,
+) -> list[tuple[str, re.Pattern[str]]]:
+    """Return the built-in patterns and the user patterns in *path*.
+
+    The file is UTF-8, with or without a byte order mark. Each line that is
+    not blank or a ``#`` comment is one case-insensitive regex.
+
+    With *required*, as for ``--patterns FILE``, a file that is missing,
+    cannot be read or is not UTF-8, or a line that is not a valid regex,
+    raises PatternFileError. Otherwise a missing file adds no pattern, and a
+    file that cannot be read or a line that is not a valid regex is left
+    out: *warn*, when given, is called with a line that says so.
+    """
+    compiled = [
+        (name, re.compile(pattern, _PATTERN_FLAGS))
+        for name, pattern in DEFAULT_INJECTION_PATTERNS
+    ]
+
+    def problem(text: str) -> None:
+        if required:
+            raise PatternFileError(f"invalid --patterns file {inert(str(path))}: {text}")
+        if warn is not None:
+            warn(f"[mcp-scan] Warning: {inert(str(path))}: {text}; left out\n")
+
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        if required:
+            problem("it does not exist")
+        return compiled
+    except OSError as exc:
+        problem(f"cannot read it: {exc.strerror or exc}")
+        return compiled
+    except UnicodeDecodeError:
+        problem("it is not UTF-8 text")
+        return compiled
+
+    for i, raw in enumerate(text.splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
             continue
+        try:
+            compiled.append((f"user-pattern-{i}", re.compile(line, _PATTERN_FLAGS)))
+        except (re.error, OverflowError, RecursionError) as exc:
+            problem(f"line {i} is not a valid regular expression ({exc})")
     return compiled
 
 
@@ -219,16 +268,32 @@ def _previous_sessions(store: TraceStore, current_session_id: str) -> list:
     return [meta for _, meta in sorted(earlier, key=lambda item: item[0])]
 
 
+def _object_events(events: list[TraceEvent]) -> tuple[list[int], list[TraceEvent]]:
+    """Return the 1-based position and the event of each event whose data is an object."""
+    indexes = [i for i, event in enumerate(events, start=1) if isinstance(event.data, Mapping)]
+    return indexes, [events[i - 1] for i in indexes]
+
+
 def _previous_descriptions(
     store: TraceStore,
     current_session_id: str,
+    *,
+    skip_non_object: bool = False,
 ) -> dict[str, ToolDescription]:
+    """Return the latest earlier description of each tool name.
+
+    With *skip_non_object*, an earlier event whose data is not an object is
+    left out. Without it, such a session_start raises, so a caller that
+    reads only checked sessions never compares with part of one.
+    """
     previous: dict[str, ToolDescription] = {}
     for meta in _previous_sessions(store, current_session_id):
         try:
             events = store.load_events(meta.session_id)
         except Exception:
             continue
+        if skip_non_object:
+            events = _object_events(events)[1]
         for desc in extract_tool_descriptions(events, meta.session_id):
             previous[_normalise_tool_name(desc.tool_name)] = desc
     return previous
@@ -238,8 +303,10 @@ def scan_description_drift(
     store: TraceStore,
     session_id: str,
     descriptions: list[ToolDescription],
+    *,
+    skip_non_object: bool = False,
 ) -> list[McpScanFinding]:
-    previous = _previous_descriptions(store, session_id)
+    previous = _previous_descriptions(store, session_id, skip_non_object=skip_non_object)
     findings: list[McpScanFinding] = []
     for desc in descriptions:
         key = _normalise_tool_name(desc.tool_name)
@@ -495,6 +562,40 @@ def require_scannable_session(store: TraceStore, session_id: str) -> None:
         )
 
 
+def _scan_events(
+    store: TraceStore,
+    session_id: str,
+    events: list[TraceEvent],
+    patterns: list[tuple[str, re.Pattern[str]]] | None,
+    project_root: str,
+    *,
+    skip_non_object: bool = False,
+) -> list[McpScanFinding]:
+    """Scan *events*, the session's events in order.
+
+    With *skip_non_object*, an event whose data is not an object is left
+    out, here and in the earlier sessions, and the others keep their
+    position in *events* as their event number. Without it, such an event
+    raises: callers check the session first with require_scannable_session.
+    """
+    indexes: list[int] | None = None
+    if skip_non_object:
+        indexes, events = _object_events(events)
+    descriptions = extract_tool_descriptions(events, session_id)
+    if indexes is not None:
+        for desc in descriptions:
+            desc.event_index = indexes[desc.event_index - 1]
+    findings: list[McpScanFinding] = []
+    findings.extend(scan_description_patterns(descriptions, patterns=patterns))
+    findings.extend(scan_description_drift(
+        store, session_id, descriptions, skip_non_object=skip_non_object,
+    ))
+    findings.extend(scan_behavioural_anomalies(
+        events, session_id, project_root=project_root, indexes=indexes,
+    ))
+    return findings
+
+
 def scan_session(
     store: TraceStore,
     session_id: str,
@@ -502,12 +603,19 @@ def scan_session(
     project_root: str = "",
 ) -> McpScanReport:
     events = store.load_events(session_id)
-    descriptions = extract_tool_descriptions(events, session_id)
-    findings: list[McpScanFinding] = []
-    findings.extend(scan_description_patterns(descriptions, patterns=patterns))
-    findings.extend(scan_description_drift(store, session_id, descriptions))
-    findings.extend(scan_behavioural_anomalies(events, session_id, project_root=project_root))
-    return McpScanReport(session_ids=[session_id], findings=findings)
+    return McpScanReport(
+        session_ids=[session_id],
+        findings=_scan_events(store, session_id, events, patterns, project_root),
+    )
+
+
+def _non_object_reason(events: list[TraceEvent]) -> str:
+    """Return the phrase that names the events with non-object data, or ''."""
+    try:
+        require_object_event_data(events)
+    except NonObjectEventDataError as exc:
+        return str(exc).removeprefix("session ")
+    return ""
 
 
 def scan_store(
@@ -516,22 +624,51 @@ def scan_store(
     patterns: list[tuple[str, re.Pattern[str]]] | None = None,
     project_root: str = "",
 ) -> McpScanReport:
+    """Scan every session that started in the window.
+
+    Every event that can be read is scanned. A line of events.ndjson that is
+    not an event and an event whose data is not an object are left out, and
+    the report's ``unreadable`` names the session and them. A session whose
+    events cannot be read at all is listed there and not counted as scanned.
+    """
     cutoff = None if since_seconds is None else time.time() - since_seconds
-    findings: list[McpScanFinding] = []
-    scanned: list[str] = []
+    report = McpScanReport(session_ids=[])
     for meta in reversed(store.list_sessions()):
         if cutoff is not None:
             # A start that is not a usable time is in no window.
             started = usable_time(meta.started_at)
             if started is None or started < cutoff:
                 continue
-        scanned.append(meta.session_id)
+        session_id = meta.session_id
+        lines: list[tuple[int, str]] = []
         try:
-            report = scan_session(store, meta.session_id, patterns=patterns, project_root=project_root)
-        except Exception:
+            events = store.load_events(session_id, unreadable_lines=lines)
+        except RefusedSessionError as exc:
+            report.unreadable.append((session_id, exc.reason))
             continue
-        findings.extend(report.findings)
-    return McpScanReport(session_ids=scanned, findings=findings)
+        except OSError as exc:
+            report.unreadable.append((session_id, f"cannot read events.ndjson: {exc.strerror or exc}"))
+            continue
+        except ValueError as exc:
+            report.unreadable.append((session_id, str(exc)))
+            continue
+        try:
+            findings = _scan_events(
+                store, session_id, events, patterns, project_root, skip_non_object=True,
+            )
+        except Exception as exc:
+            # Name the session instead of dropping it from the scan.
+            report.unreadable.append((session_id, f"could not be scanned ({type(exc).__name__})"))
+            continue
+        report.session_ids.append(session_id)
+        report.findings.extend(findings)
+        reasons = [unreadable_lines_reason(lines)] if lines else []
+        non_object = _non_object_reason(events)
+        if non_object:
+            reasons.append(non_object)
+        if reasons:
+            report.unreadable.append((session_id, "; ".join(reasons)))
+    return report
 
 
 def finding_to_dict(finding: McpScanFinding) -> dict[str, Any]:
@@ -553,17 +690,15 @@ def format_report(report: McpScanReport) -> str:
     """Return a human-readable scan report.
 
     Each tool name, message and detail goes through inert(), so an escape
-    code or a line break from the trace shows as text.
+    code or a line break from the trace shows as text. When a session was
+    not read in full, the report names it and never says that nothing was
+    detected.
     """
     lines = [
         "MCP tool scan",
         f"Sessions scanned: {len(report.session_ids)}",
         f"Findings: {len(report.findings)} high={report.high} medium={report.medium} low={report.low}",
     ]
-    if not report.findings:
-        lines.append("No MCP poisoning indicators detected.")
-        return "\n".join(lines)
-
     for finding in report.findings:
         location = f"event {finding.event_index}" if finding.event_index else "session"
         tool = f" {inert(finding.tool_name)}" if finding.tool_name else ""
@@ -575,6 +710,15 @@ def format_report(report: McpScanReport) -> str:
             if key.endswith("hash") and isinstance(value, str):
                 value = value[:12]
             lines.append(f"  {inert(key)}: {inert(value)}")
+    if report.unreadable:
+        count = len(report.unreadable)
+        lines.append(f"Not read in full: {count} session{'' if count == 1 else 's'}")
+        for session_id, reason in report.unreadable:
+            lines.append(f"  {inert(session_id)}: {inert(reason)}")
+        if not report.findings:
+            lines.append("No MCP poisoning indicators in the events that were read.")
+    elif not report.findings:
+        lines.append("No MCP poisoning indicators detected.")
     return "\n".join(lines)
 
 
@@ -705,8 +849,16 @@ def cmd_mcp_scan(args: argparse.Namespace) -> int:
             sys.stderr.write(f"invalid --since value: {SINCE_FORM}\n")
             return 1
 
+    # A --patterns file is checked before the store is opened too.
+    try:
+        if args.patterns is not None:
+            patterns = load_injection_patterns(Path(args.patterns).expanduser(), required=True)
+        else:
+            patterns = load_injection_patterns(DEFAULT_PATTERN_FILE, warn=sys.stderr.write)
+    except PatternFileError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
     store = TraceStore(args.trace_dir)
-    patterns = load_injection_patterns(Path(args.patterns).expanduser()) if args.patterns else load_injection_patterns()
     project_root = getattr(args, "project_root", "") or "."
 
     if getattr(args, "watch", False):
@@ -749,14 +901,21 @@ def cmd_mcp_scan(args: argparse.Namespace) -> int:
                 "high": report.high,
                 "medium": report.medium,
                 "low": report.low,
+                "unreadable": len(report.unreadable),
             },
             "findings": [finding_to_dict(f) for f in report.findings],
+            "unreadable": [
+                {"session_id": session_id, "reason": reason}
+                for session_id, reason in report.unreadable
+            ],
         }
         sys.stdout.write(json.dumps(payload, indent=2) + "\n")
     else:
         sys.stdout.write(format_report(report) + "\n")
 
-    return 1 if report.high else 0
+    # A scan that left something out exits 1, as --session does for a
+    # session it cannot read, so it never passes as clean.
+    return 1 if report.high or report.unreadable else 0
 
 
 def _finding_key(finding: McpScanFinding) -> str:

@@ -35,6 +35,7 @@ from agent_trace.store import (
     _SeqRuns,
     ensure_trace_dir_gitignore,
     stored_seq,
+    unreadable_lines_reason,
 )
 
 try:
@@ -1819,6 +1820,25 @@ class TestRefusedSessions(unittest.TestCase):
         self.assert_refused(
             SessionMismatchError, session_id, "event session ID does not match its directory"
         )
+
+    def test_unreadable_lines_list_collects_the_lines_and_keeps_the_events(self):
+        good = event_line()
+        session_id = write_session_lines(self.store, [good, "{", "[1]", good])
+        lines: list[tuple[int, str]] = []
+        events = self.store.load_events(session_id, unreadable_lines=lines)
+        self.assertEqual(len(events), 2)
+        self.assertEqual(lines, [(2, "is not valid JSON"), (3, "is an array, not an object")])
+        self.assertEqual(
+            unreadable_lines_reason(lines),
+            "line 2 of events.ndjson is not valid JSON; 1 more line is unreadable",
+        )
+        # A mismatch still raises, and a store without unreadable lines adds none.
+        mismatched = write_session_lines(self.store, ["{", event_line(session_id=OTHER_SESSION)])
+        with self.assertRaises(SessionMismatchError):
+            self.store.load_events(mismatched, unreadable_lines=[])
+        clean: list[tuple[int, str]] = []
+        self.store.load_events(write_session_lines(self.store, [good]), unreadable_lines=clean)
+        self.assertEqual(clean, [])
 
     def test_a_line_that_is_not_utf8_is_unreadable(self):
         good = event_line()

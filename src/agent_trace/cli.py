@@ -1048,6 +1048,26 @@ def _export_task(
     return 0
 
 
+def _anonymized_session(
+    args: argparse.Namespace, store: TraceStore, session_id: str,
+) -> tuple[list[TraceEvent], SessionMeta] | None:
+    """Return the session's events and metadata with the anonymization rules applied.
+
+    Returns None after one ``Error:`` line on stderr when the
+    --anonymize-config file cannot be read.
+    """
+    from .anonymize import RulesFileError, _load_custom_rules, anonymize_meta, anonymize_session
+
+    try:
+        rules = _load_custom_rules(getattr(args, "anonymize_config", None))
+    except RulesFileError as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return None
+    events, result = anonymize_session(store, session_id, custom_rules=rules)
+    meta = anonymize_meta(store, session_id, result, custom_rules=rules)
+    return events, SessionMeta.from_json(json.dumps(meta))
+
+
 def _export_ocsf(
     args: argparse.Namespace, store: TraceStore, session_id: str, events: list[TraceEvent],
     *, anonymize: bool,
@@ -1059,11 +1079,10 @@ def _export_ocsf(
     require_usable_timestamps(events)
     meta = store.load_meta(session_id)
     if anonymize:
-        from .anonymize import anonymize_meta, anonymize_session
-
-        config = getattr(args, "anonymize_config", None)
-        events, result = anonymize_session(store, session_id, config)
-        meta = SessionMeta.from_json(json.dumps(anonymize_meta(store, session_id, result, config)))
+        anonymized = _anonymized_session(args, store, session_id)
+        if anonymized is None:
+            return 1
+        events, meta = anonymized
     records, summary = session_to_ocsf(
         events, meta, session_id=session_id, user_name="<user>" if anonymize else "",
     )
@@ -1097,11 +1116,10 @@ def _export_atif(
     require_usable_timestamps(events)
     meta = store.load_meta(session_id)
     if anonymize:
-        from .anonymize import anonymize_meta, anonymize_session
-
-        config = getattr(args, "anonymize_config", None)
-        events, result = anonymize_session(store, session_id, config)
-        meta = SessionMeta.from_json(json.dumps(anonymize_meta(store, session_id, result, config)))
+        anonymized = _anonymized_session(args, store, session_id)
+        if anonymized is None:
+            return 1
+        events, meta = anonymized
     try:
         raw, summary = session_to_atif(events, meta, session_id=session_id, anonymized=anonymize)
     except RecordTooLarge as exc:
