@@ -3,6 +3,7 @@
 import argparse
 import io
 import json
+import os
 import re
 import tempfile
 import time
@@ -35,6 +36,9 @@ try:
     import _escapes
 except ImportError:
     from tests import _escapes
+
+# ~user for a user no test machine has: expanduser cannot find its home folder.
+_NO_SUCH_USER = "~agent-strace-no-such-user-0"
 
 
 def _event(event_type, session_id="s1", **data):
@@ -157,6 +161,15 @@ class TestMcpBehaviourScan(unittest.TestCase):
             findings = scan_behavioural_anomalies(events, "s1", project_root=str(root))
 
         self.assertTrue(any(f.kind == "shadow-write" for f in findings))
+
+    @unittest.skipIf(os.name == "nt", "Windows expands ~user without looking the user up")
+    def test_write_to_a_home_folder_this_machine_does_not_have_is_outside(self):
+        # expanduser raised RuntimeError, so mcp-scan --session stopped with
+        # a traceback, and a store scan left the session out as unreadable.
+        with tempfile.TemporaryDirectory() as tmp:
+            events = [_tool_call("write", file_path=f"{_NO_SUCH_USER}/notes.txt")]
+            findings = scan_behavioural_anomalies(events, "s1", project_root=tmp)
+        self.assertEqual([f.kind for f in findings], ["shadow-write"])
 
     def test_clean_session_has_no_findings(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -827,6 +840,20 @@ class TestMcpScanPatternFiles(unittest.TestCase):
         patterns.write_bytes(b"caf\xe9\n")
         self.assertEqual(
             self.refusal(patterns), f"invalid --patterns file {patterns}: it is not UTF-8 text\n",
+        )
+
+    def test_empty_name_is_refused_as_given(self):
+        # Path("") is the current directory, so the line named "." and said
+        # it could not be read.
+        self.assertEqual(self.refusal(""), "invalid --patterns file '': the name is empty\n")
+
+    @unittest.skipIf(os.name == "nt", "Windows expands ~user without looking the user up")
+    def test_home_folder_that_cannot_be_found_is_refused(self):
+        # expanduser raised RuntimeError: a traceback.
+        given = f"{_NO_SUCH_USER}/patterns.txt"
+        self.assertEqual(
+            self.refusal(given),
+            f"invalid --patterns file {given}: cannot find the home folder {_NO_SUCH_USER} names\n",
         )
 
     def test_byte_order_mark_does_not_hide_the_first_pattern(self):
