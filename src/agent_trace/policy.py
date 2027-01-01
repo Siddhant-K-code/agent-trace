@@ -149,8 +149,14 @@ def _command_base(cmd: str) -> str:
 def _collapse_commands(cmds: list[str]) -> list[str]:
     """Collapse commands to their base executable (first token).
 
+    A group invoked only as the bare command stays as ``<base>``. A group
+    invoked only with arguments becomes ``<base> *``. When both occurred,
+    both patterns are emitted: ``<base> *`` does not match the bare
+    command, and a name that :func:`_literal` later escapes would not
+    prefix-match an invocation with arguments.
+
     e.g. ``pytest tests/foo.py -x`` → ``pytest *``
-    Deduplicates by base command and emits ``<cmd> *`` patterns.
+    ``git`` and ``git status`` → ``git`` and ``git *``
     """
     if not cmds:
         return []
@@ -161,9 +167,12 @@ def _collapse_commands(cmds: list[str]) -> list[str]:
 
     patterns: list[str] = []
     for base, variants in bases.items():
-        if len(variants) == 1 and variants[0] == base:
+        base = base.strip()
+        has_bare = any(v.strip() == base for v in variants)
+        has_args = any(v.strip() != base for v in variants)
+        if has_bare:
             patterns.append(base)
-        else:
+        if has_args:
             patterns.append(f"{base} *")
 
     return sorted(patterns)

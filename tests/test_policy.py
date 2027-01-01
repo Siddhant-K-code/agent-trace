@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from agent_trace.audit import Policy, _url_allowed, audit_session
+from agent_trace.audit import Policy, _cmd_matches, _url_allowed, audit_session
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.policy import (
     PolicySuggestion,
@@ -26,6 +26,7 @@ from agent_trace.policy import (
     render_policy_json,
     suggest_policy,
 )
+from agent_trace.policy_backtest import backtest_policy
 from agent_trace.store import TraceStore
 
 try:
@@ -182,6 +183,87 @@ class TestCollapseCommands(unittest.TestCase):
         result = _collapse_commands(cmds)
         self.assertTrue(any("git" in r for r in result))
         self.assertTrue(any("npm" in r for r in result))
+
+    def test_bare_command_and_invocation_with_arguments_are_both_kept(self):
+        # "git *" does not match the bare command "git".
+        self.assertEqual(_collapse_commands(["git", "git status"]), ["git", "git *"])
+
+    def test_duplicate_bare_commands_and_surrounding_whitespace(self):
+        self.assertEqual(_collapse_commands(["git", "git"]), ["git"])
+        self.assertEqual(_collapse_commands(["  git  "]), ["git"])
+        self.assertEqual(_collapse_commands(["  git  ", "git status"]), ["git", "git *"])
+
+    def test_args_only_sessions_emit_only_the_wildcard(self):
+        self.assertEqual(
+            _collapse_commands(["pytest tests/foo.py", "pytest tests/bar.py"]),
+            ["pytest *"],
+        )
+
+
+class TestGeneratedPolicyKeepsBareAndArgumentInvocations(unittest.TestCase):
+    """A policy generated from a session must allow every command that session
+    recorded, including a bare command observed beside invocations with
+    arguments (issue #1095)."""
+
+    def _session(self, commands):
+        return _make_store_with_session([
+            TraceEvent(event_type=EventType.TOOL_CALL, data={
+                "tool_name": "bash",
+                "arguments": {"command": command},
+            })
+            for command in commands
+        ])
+
+    def _write_policy(self, policy):
+        path = os.path.join(tempfile.mkdtemp(), "policy.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(policy, f)
+        return path
+
+    def _denied_commands(self, policy, commands):
+        store, sid = self._session(commands)
+        return [entry.action for entry in audit_session(
+            store, sid, policy_path=self._write_policy(policy),
+        ).denied]
+
+    def test_mixed_git_session_audits_and_backtests_clean(self):
+        store, sid = self._session(["git", "git status"])
+        policy = render_policy_json(suggest_policy(store, [sid]))
+        self.assertEqual(policy["commands"]["allow"], ["git", "git *"])
+        path = self._write_policy(policy)
+        self.assertEqual(audit_session(store, sid, policy_path=path).denied, [])
+        self.assertEqual(backtest_policy(store, path, days=None).blocked_calls, [])
+
+    def test_glob_metacharacters_allow_the_recorded_commands_only(self):
+        store, sid = self._session(["bin/run[1]", "bin/run[1] --flag"])
+        policy = render_policy_json(suggest_policy(store, [sid]))
+        self.assertEqual(
+            policy["commands"]["allow"],
+            ["bin/run[[]1]", "bin/run[[]1] *"],
+        )
+        path = self._write_policy(policy)
+        self.assertEqual(audit_session(store, sid, policy_path=path).denied, [])
+        self.assertEqual(
+            self._denied_commands(policy, ["bin/run1", "bin/run1 --flag"]),
+            ["Ran: bin/run1", "Ran: bin/run1 --flag"],
+        )
+
+    def test_args_only_session_does_not_allow_the_bare_command(self):
+        store, sid = self._session(["pytest tests/foo.py", "pytest tests/bar.py"])
+        policy = render_policy_json(suggest_policy(store, [sid]))
+        self.assertEqual(policy["commands"]["allow"], ["pytest *"])
+        self.assertEqual(self._denied_commands(policy, ["pytest"]), ["Ran: pytest"])
+        self.assertFalse(_cmd_matches("pytest", policy["commands"]["allow"]))
+
+    def test_mixed_session_still_rejects_prefix_collisions(self):
+        store, sid = self._session(["git", "git status"])
+        policy = render_policy_json(suggest_policy(store, [sid]))
+        self.assertEqual(
+            self._denied_commands(policy, ["gitk", "git-lfs"]),
+            ["Ran: gitk", "Ran: git-lfs"],
+        )
+        self.assertFalse(_cmd_matches("gitk", policy["commands"]["allow"]))
+        self.assertFalse(_cmd_matches("git-lfs", policy["commands"]["allow"]))
 
 
 class TestObserveSession(unittest.TestCase):
