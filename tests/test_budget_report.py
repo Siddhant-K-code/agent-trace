@@ -139,11 +139,56 @@ class TestParseDate(unittest.TestCase):
     def test_non_finite_negative_and_empty_durations_raise(self):
         for bad in (
             "", "   ", "d", "xd", "infd", "nand", "-5d",
-            "1e2d", "\u0661d", "1" + "0" * 400 + "d", "2026-13-01",
+            "1e2d", "3M", "7\u017f", "\u0661d", "1" + "0" * 400 + "d", "2026-13-01",
         ):
             with self.subTest(bad=bad[:16]):
                 with self.assertRaises(ValueError):
                     _parse_date(bad)
+
+    def test_naive_iso_and_fmt_date_are_utc_away_from_utc(self):
+        from datetime import datetime, timezone
+        from agent_trace.budget_report import _fmt_date as budget_fmt_date
+        from agent_trace.cognitive_debt import _fmt_date as debt_fmt_date
+        from agent_trace.team_report import _fmt_date as team_fmt_date
+
+        try:
+            from test_models import use_time_zone
+        except ImportError:
+            from tests.test_models import use_time_zone
+
+        use_time_zone(self, "<-12>12")
+        ts = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc).timestamp()
+        self.assertEqual(_parse_date("2026-12-01"), ts)
+        self.assertEqual(budget_fmt_date(ts), "2026-12-01")
+        self.assertEqual(team_fmt_date(ts), "2026-12-01")
+        self.assertEqual(debt_fmt_date(ts), "2026-12-01")
+
+    def test_cli_reports_invalid_window_without_traceback(self):
+        import argparse
+        import io
+        from contextlib import redirect_stderr
+        from agent_trace.budget_report import cmd_budget_report
+        from agent_trace.team_report import cmd_team_report
+
+        with tempfile.TemporaryDirectory() as tmp:
+            b_args = argparse.Namespace(
+                trace_dir=tmp, since="infd", until=None, format="text", team=None,
+            )
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = cmd_budget_report(b_args)
+            self.assertEqual(rc, 1)
+            self.assertIn("Error:", err.getvalue())
+
+            t_args = argparse.Namespace(
+                trace_dir=tmp, since="-5d", until=None, by="author",
+                export="text", outlier_threshold=2.0,
+            )
+            err2 = io.StringIO()
+            with redirect_stderr(err2):
+                rc2 = cmd_team_report(t_args)
+            self.assertEqual(rc2, 1)
+            self.assertIn("Error:", err2.getvalue())
 
 
 # ---------------------------------------------------------------------------

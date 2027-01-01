@@ -223,7 +223,7 @@ def build_report(
 
 def _fmt_date(ts: float) -> str:
     import datetime
-    return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+    return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%d")
 
 
 def _fmt_delta(current: float, prior: float, higher_is_worse: bool = True) -> str:
@@ -406,7 +406,7 @@ def _parse_date(s: str) -> float:
 
     s = s.strip()
     multipliers = {"d": 86400, "h": 3600, "m": 60, "s": 1}
-    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([dhms])", s, re.IGNORECASE)
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([dDhHms])", s)
     if match is not None:
         offset = float(match.group(1)) * multipliers[match.group(2).lower()]
         if math.isfinite(offset):
@@ -436,8 +436,12 @@ def cmd_budget_report(args: argparse.Namespace) -> int:
     until_str = getattr(args, "until", None)
 
     now = _time.time()
-    window_end = _parse_date(until_str) if until_str else now
-    window_start = _parse_date(since_str) if since_str else (window_end - 7 * 86400)
+    try:
+        window_end = _parse_date(until_str) if until_str else now
+        window_start = _parse_date(since_str) if since_str else (window_end - 7 * 86400)
+    except ValueError as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 1
 
     report = build_report(store, window_start, window_end)
 
