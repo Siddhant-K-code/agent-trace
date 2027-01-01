@@ -122,11 +122,12 @@ threshold fails only on `missing` at `medium` or higher confidence.
 | Scope | Some written files were not named in a prompt or read in the session. Read the files under `Not named or read` first. | None of the written files was named or read. Fails the default threshold, unless every write came from a shell redirect, which leaves confidence `low`. Read every changed file as unrequested. | No file write was captured. Compare the PR's diff with what the agent was asked. |
 | Validation | A check failed or has no known result, files changed after its last run, an earlier failure was not rerun, a suppression or skip followed a failing run, or the tested code, coverage or CI disagrees. The detail says which. Rerun the tests on the head commit. | Tool calls were captured, but none is a [known test or check](#commands-that-count-as-tests-and-checks). Fails the default threshold. Run the tests yourself or require CI. | No tool call was captured. |
 | Stewardship | One human turn, no turn after the agent started, and no approval decision: the agent worked from one prompt. Review it as a change nobody discussed. | No human turn, though the capture records prompts. Fails the default threshold. | The capture does not confirm that prompts are recorded. |
-| Evidence health | A session has a capture gap or a declared provider limitation. Every provider in the [capture matrix](capture-matrix.md) declares gaps, so its sessions are at least `partial`. A weak session link also gives `partial`. | A trace is `invalid`: it contradicts itself, for example with duplicate event IDs or mixed session IDs. Fails the default threshold. Run `agent-strace health SESSION` and do not rely on that session's other findings. | A session is `unknown`, for example still running. Review it again after the session ends. |
+| Evidence health | A session has a capture gap or a declared provider limitation. Every provider in the [capture matrix](capture-matrix.md) declares gaps, so its sessions are at least `partial`. A weak session link also gives `partial`. | A trace is `invalid`: it contradicts itself, for example with duplicate event IDs or mixed session IDs. Fails the default threshold. Run `agent-strace health SESSION` and do not rely on that session's other findings. | A session is `unknown`: it has no recorded events. A session that is still running is `partial`, with `session_active` in its `reason_codes`. Review it again after the session ends. |
 
-Any extra line under a finding, such as packages, dependencies, network
-activity or approvals the session submitted, is a warning for the reader. It
-never changes the status or the exit code. With a weak session link, every
+The lines for packages, dependencies, network activity, numeric changes and
+approvals the session submitted are warnings for the reader. They never change
+the status or the exit code. The CI, coverage and tested code lines under
+Validation can make it `partial`. With a weak session link, every
 confidence is `low`, so nothing fails the default threshold; see
 [strict links](#strict-links).
 
@@ -424,30 +425,6 @@ the check owns.
 
 Stewardship counts turns and decisions. It does not rank or score people.
 
-### Commands that count as tests and checks
-
-Validation maps each command to one of these fixed labels, as a test run or a
-check. Claims that tests passed are compared with test runs only. A
-suppression is matched with a failing check, and a test skip with a failing
-test run. A command is read after environment assignments such as `CI=1` and
-after `uv run`, `poetry run`, `pipenv run`, `hatch run`, `bundle exec`,
-`xcrun`, `npx`, `bunx`, `pnpm exec` and `yarn exec`. A path such as
-`/usr/bin/pytest` counts by its last part.
-
-| Kind | Labels |
-|---|---|
-| Test | `pytest` (also `py.test` and `python -m pytest`), `unittest` (`python -m unittest`), `tox`, `nox`, `go test`, `cargo test`, `cargo nextest`, `npm test`, `pnpm test`, `yarn test` (each also as `run test`), `bun test`, `deno test`, `jest`, `vitest`, `mocha`, `rspec`, `phpunit`, `mvn test`, `mvn verify`, `gradle test` (also `./gradlew test`), `dotnet test`, `swift test`, `mix test`, `make test`, `xcodebuild test` (also `test-without-building`) |
-| Check | `ruff`, `flake8`, `pylint`, `mypy`, `pyright`, `black --check`, `eslint`, `tsc`, `prettier --check`, `golangci-lint`, `go vet`, `go build`, `cargo clippy`, `cargo check`, `cargo build`, `npm run lint`, `npm run typecheck`, `npm run build`, `pnpm lint`, `pnpm build`, `yarn lint`, `yarn build`, `make lint`, `make check`, `shellcheck`, `dotnet build`, `swift build`, `xcodebuild build` (also `build-for-testing`), `xcodebuild analyze` |
-
-`xcodebuild` takes its actions anywhere among its options, so each word is
-read as a possible action, except the value of an option, as in
-`-scheme test`. A command that builds and tests counts as `xcodebuild test`.
-`clean` and `archive` do not count, and neither does a command that only
-prints, such as `xcodebuild -list`, `xcodebuild -showBuildSettings` or
-`swift build --show-bin-path`. Any other command, such as
-`./scripts/test.sh`, is not a test run: a session that runs only that has a
-`missing` validation.
-
 ### Approvals and merges the session submitted
 
 An agent with `gh` or an API token can approve or merge a pull request, and the
@@ -530,8 +507,9 @@ Delegated reviews (separate from GitHub approvals)  0
 Each row starts with the store number, the session ID and the event ID of
 the call. The second row is `R=acme/widget; gh pr merge 42 -R "$R" --auto`:
 the repository comes from a variable, so it is a lead, not an action. The
-exit code is `1` when a store is missing, unreadable or had sessions it
-skipped, and `0` otherwise, even with no match.
+exit code is `2` for a PR or metadata it cannot read, `1` when a store is
+missing, unreadable or had sessions it skipped, and `0` otherwise, even with
+no match.
 
 1. Check that both stores were read. An empty result can mean the acting
    agent recorded elsewhere, capture was off or the target was unavailable.
@@ -837,6 +815,33 @@ whether the folder held a file that controls capture. Not detected: a change
 made by a script or another program, such as `python` or `git checkout`, a folder
 that is copied or moved into place as a whole, and the removal of a folder
 further up, such as `.github` or `~/.config`, which other tools share.
+
+### Commands that count as tests and checks
+
+Validation maps each command to one of these fixed labels, as a test run or a
+check. Claims that tests passed are compared with test runs only. A
+suppression is matched with a failing check, and a test skip with a failing
+test run. A command is read after environment assignments such as `CI=1` and
+after `uv run`, `poetry run`, `pipenv run`, `hatch run`, `bundle exec`,
+`xcrun`, `npx`, `bunx`, `pnpm exec` and `yarn exec`, when no option comes
+between the wrapper and the command. A path such as `/usr/bin/pytest` or
+`.venv/bin/pytest` counts by its last part, but not one that starts with
+`./`, such as `./node_modules/.bin/jest`.
+
+| Kind | Labels |
+|---|---|
+| Test | `pytest` (also `py.test` and `python -m pytest`), `unittest` (`python -m unittest`), `tox`, `nox`, `go test`, `cargo test`, `cargo nextest`, `npm test`, `pnpm test`, `yarn test` (each also as `run test`), `bun test`, `deno test`, `jest`, `vitest`, `mocha`, `rspec`, `phpunit`, `mvn test`, `mvn verify`, `gradle test` (also `./gradlew test`), `dotnet test`, `swift test`, `mix test`, `make test`, `xcodebuild test` (also `test-without-building`) |
+| Check | `ruff`, `flake8`, `pylint`, `mypy`, `pyright`, `black --check`, `eslint`, `tsc`, `prettier --check`, `golangci-lint`, `go vet`, `go build`, `cargo clippy`, `cargo check`, `cargo build`, `npm run lint`, `npm run typecheck`, `npm run build`, `pnpm lint`, `pnpm build`, `yarn lint`, `yarn build`, `make lint`, `make check`, `shellcheck`, `dotnet build`, `swift build`, `xcodebuild build` (also `build-for-testing`), `xcodebuild analyze` |
+
+`xcodebuild` takes its actions anywhere among its options, so each word is
+read as a possible action, except the value of an option, as in
+`-scheme test`. A command that builds and tests counts as `xcodebuild test`.
+`clean` and `archive` do not count, and neither does a command that only
+prints, such as `xcodebuild -list`, `xcodebuild -showBuildSettings` or
+`swift build --show-bin-path`. Any other command is not a test run, such as
+`./scripts/test.sh` or a runner behind `env`, `sudo`, `timeout` or
+`bash -c`. A session that runs only such commands has a `missing`
+validation, which fails the default threshold.
 
 ### A passing retry ran fewer tests
 
@@ -1794,7 +1799,8 @@ same in `threshold.source` and lists the failing findings in `failing`.
 In the [GitHub Action](#github-action), set `review-fail-on` and
 `review-min-confidence`, or commit the `review` block: the Action has no input
 for `findings`. The [GitLab component](#gitlab-component) takes `fail-on` and
-`min-confidence`. In any other CI, pass the flags to `review`.
+`min-confidence`, and `--findings` in `args`. In any other CI, pass the flags
+to `review`.
 
 The config fails closed. An empty or null value, an empty list, an unknown key,
 a nested mapping other than `review.numeric` or `review.network`, or any
@@ -1844,7 +1850,9 @@ above add the others.
 
 A run in `runs` has `label`, `kind` (`test` or `check`), `outcome`
 (`passed`, `failed` or `unknown`), `exit_code`, `outcome_source` and
-`session_id`. With no linked session, `facts` is empty.
+`session_id`. With no linked session, none of these is present: `facts` is
+empty, or holds only what `--commits` adds, such as `dependencies` and
+`external`.
 
 ## Disclosure
 
