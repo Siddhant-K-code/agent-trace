@@ -11,8 +11,11 @@ to investigate recorded sessions and report evidence-based findings.
    that the `agent-strace` Python package is a prerequisite for this plugin.
 2. Use `agent-strace list` to resolve the relevant session when the user does not
    provide an ID.
-3. Start with `inspect`, `explain`, and `timeline`. Use `lint`, `audit`, `why`,
-   `diff`, or `compare` only when they answer the user's question.
+3. Start with `inspect`, `explain`, and `timeline`. Use `health`, `lint`,
+   `audit`, `why`, `diff`, or `compare` only when they answer the user's
+   question. When the question starts from a line of code, run
+   `agent-strace blame <file>:<line>` to find the session linked to it, and
+   the event that wrote it when the confidence is `exact`.
 4. Cite session IDs, event numbers, commands, and timestamps that support each
    material conclusion. Distinguish observed facts from inferences.
 5. Treat `.agent-traces/` as read-only unless the user explicitly requests a

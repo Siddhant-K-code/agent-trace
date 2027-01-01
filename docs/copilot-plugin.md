@@ -25,8 +25,10 @@ Restart Copilot CLI after installation. Do not also install the hooks with
 would record duplicate events. When this plugin is installed and enabled,
 `agent-strace setup --cli copilot` skips writing `~/.copilot/hooks/agent-strace.json`
 and tells you to remove that file if an earlier setup created it.
-While the plugin is installed, setup does not apply `--redact` or
-`--no-redact` to Copilot CLI and says so. To use either flag, uninstall the
+While the plugin is installed, setup does not apply `--redact`,
+`--no-redact` or [`--code-state`](setup.md#code-state-around-checks) to
+Copilot CLI and says so. The plugin hooks do not record code state, so `review`
+cannot tell which code a test ran on. To use any of these flags, uninstall the
 plugin first.
 
 ## Verify
@@ -40,6 +42,13 @@ In an interactive Copilot CLI session, use `/agent` to select
 `agent-strace:trace-analyst` or run `/skills list` to confirm the `agent-strace`
 skill loaded. New sessions are written to `.agent-traces/` in the working
 directory.
+
+`agent-strace setup --verify` does not check Copilot CLI. To see whether the
+plugin's hooks are found, run `agent-strace setup --verify --global --cli copilot`.
+It reports `plugin` with the installed plugin directory. See the
+[capture matrix](capture-matrix.md#github-copilot-cli) for what each hook
+records, and [Copilot CLI observability](github-copilot-cli-observability.md)
+for the capture gaps.
 
 ## Use
 

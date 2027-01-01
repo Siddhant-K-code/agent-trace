@@ -486,6 +486,20 @@ class TestSinceStart(SessionCase):
         self.assertNotIn("since_start", end)
         self.assertNotIn("dotfile.txt", json.dumps(end))
 
+    @unittest.skipUnless(os.name == "posix", "needs symlinks")
+    def test_a_state_file_that_names_a_link_into_another_repository_is_not_used(self):
+        other = self.tmp / "other"
+        shutil.copytree(self.repo, other)
+        (other / "plain").mkdir()
+        (other / "private.txt").write_text("x\n", encoding="utf-8")
+        (self.repo / "link").symlink_to(other / "plain")
+        self.start()
+        self.change_state_file(directory=str(self.repo / "link"), files={})
+        self.end()
+        end = self.states()[-1]
+        self.assertNotIn("since_start", end)
+        self.assertNotIn("private.txt", json.dumps(end))
+
     def test_a_state_file_with_other_content_is_not_compared(self):
         self.start()
         self.write("price.py", "PRICE = 2\n")
@@ -560,6 +574,17 @@ class TestRuns(SessionCase):
         os.environ["AGENT_TRACE_DIR"] = str(self.traces)
         self.start()
         self.write("price.py", "PRICE = 2\n")
+        self.end()
+        self.assertEqual(self.since_start(), [{"path": "price.py", "added": 1, "removed": 1}])
+
+    @unittest.skipUnless(os.name == "posix", "needs symlinks")
+    def test_an_end_through_a_link_with_the_traces_elsewhere_is_compared(self):
+        self.traces = self.tmp / "traces"
+        os.environ["AGENT_TRACE_DIR"] = str(self.traces)
+        (self.tmp / "link").symlink_to(self.repo)
+        self.start()
+        self.write("price.py", "PRICE = 2\n")
+        self.cwd = self.tmp / "link"
         self.end()
         self.assertEqual(self.since_start(), [{"path": "price.py", "added": 1, "removed": 1}])
 

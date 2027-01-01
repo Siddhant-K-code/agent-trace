@@ -8,7 +8,11 @@ Do not use both at the same time because duplicate hooks can duplicate events.
 
 Copilot CLI does not expose assistant response text in the recorded stop hook.
 It also does not expose model or token usage in the observed hook payloads.
-agent-trace cannot reconstruct those fields or hidden reasoning.
+The hooks cannot record those fields or hidden reasoning.
+[`agent-strace import --enrich`](commands.md#enriching-a-copilot-hook-session)
+adds the model and token usage, and with `--with-text` the response text, from
+Copilot's own `events.jsonl` to a session the hooks captured. Hidden reasoning
+stays out of reach.
 
 The [capture matrix](capture-matrix.md#github-copilot-cli) names the Copilot CLI
 release last exercised and lists the current provider gaps. Other releases can

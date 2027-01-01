@@ -576,6 +576,28 @@ class TestReadCI(_PREnv):
         )
         self.assertEqual((again, err2), (first, ""))
 
+    def test_offline_sends_no_request_writes_no_cache_and_says_so(self):
+        cache = Path(self.tmp.name) / "ci-offline.json"
+        err = io.StringIO()
+        with _env(**self.pr_env, **{CACHE_ENV: str(cache)}), redirect_stderr(err):
+            result = read_ci(cwd=self.tmp.name, opener=_no_network, prog="pr-comment", offline=True)
+        self.assertEqual((result.state, result.sha, result.repo), ("unreadable", SHA, REPO))
+        self.assertEqual(result.sentence(), "CI could not be read: a dry run sends no request.")
+        self.assertEqual(err.getvalue(), "pr-comment: CI checks not read in a dry run\n")
+        self.assertFalse(cache.exists())
+        # A result cached for this commit needs no request, so it is used.
+        first, _ = self.read(FakeGitHub([_run("unit")]), **{CACHE_ENV: str(cache)})
+        err = io.StringIO()
+        with _env(**self.pr_env, **{CACHE_ENV: str(cache)}), redirect_stderr(err):
+            again = read_ci(cwd=self.tmp.name, opener=_no_network, offline=True)
+        self.assertEqual((again, err.getvalue()), (first, ""))
+        # What stops a read before any request stops it the same way.
+        err = io.StringIO()
+        with _env(**{**self.pr_env, "GITHUB_TOKEN": ""}), redirect_stderr(err):
+            result = read_ci(cwd=self.tmp.name, opener=_no_network, offline=True)
+        self.assertEqual(result.reason, "set GITHUB_TOKEN or GH_TOKEN")
+        self.assertEqual(err.getvalue(), "review: --ci-checks cannot read CI: set GITHUB_TOKEN or GH_TOKEN\n")
+
 
 @unittest.skipUnless(shutil.which("git"), "git is required")
 class TestHeadSha(unittest.TestCase):

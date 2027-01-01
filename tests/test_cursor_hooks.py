@@ -507,6 +507,99 @@ class TestCursorSetup(unittest.TestCase):
         self.assertIn("This sets up both, so the app would record each session twice", err.getvalue())
         self.assertNotIn("For grok sessions", err.getvalue())
 
+    CUSTOM = {
+        "version": 1,
+        "hooks": {
+            "stop": [{"type": "command", "command": "./notify.sh"}],
+            "beforeReadFile": [{"type": "command", "command": "./guard.sh"}],
+        },
+        "team": "kept",
+    }
+
+    def _hooks_file(self):
+        path = Path(self.tmpdir) / "hooks.json"
+        resolved = Path(os.path.realpath(path))
+        return path, path.with_name("hooks.json.agent-strace.bak"), resolved
+
+    def _setup_redacted(self, cli):
+        args = argparse.Namespace(redact=True, no_redact=False, global_config=False, cli=cli)
+        err = io.StringIO()
+        with patch.object(sys, "stdout", io.StringIO()), patch.object(sys, "stderr", err):
+            status = cmd_setup(args)
+        return status, err.getvalue()
+
+    def test_setup_merges_into_an_existing_hooks_file_and_backs_it_up(self):
+        path, backup, resolved = self._hooks_file()
+        original = (json.dumps(self.CUSTOM, indent=4) + "\n").encode()
+        for cli in ("cursor", "all"):
+            with self.subTest(cli=cli):
+                path.write_bytes(original)
+                backup.unlink(missing_ok=True)
+                status, err = self._setup(cli)
+                self.assertIn(status, (None, 0), err)
+                self.assertEqual(backup.read_bytes(), original)
+                self.assertIn(
+                    "Backed up the existing Cursor (Grok Build) hooks file: "
+                    f"{resolved.with_name(backup.name)}\n",
+                    err,
+                )
+                self.assertIn(f"Wrote Cursor (Grok Build) hooks config: {resolved}\n", err)
+                merged = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(merged["team"], "kept")
+                self.assertEqual(merged["version"], 1)
+                self.assertEqual(merged["hooks"]["beforeReadFile"], self.CUSTOM["hooks"]["beforeReadFile"])
+                self.assertEqual(merged["hooks"]["stop"][0], self.CUSTOM["hooks"]["stop"][0])
+                for event, entries in self._hooks("cursor")["hooks"].items():
+                    for entry in entries:
+                        self.assertEqual(merged["hooks"][event].count(entry), 1, event)
+
+    def test_setup_keeps_the_first_backup_and_replaces_its_own_hooks(self):
+        path, backup, resolved = self._hooks_file()
+        original = json.dumps(self.CUSTOM).encode()
+        path.write_bytes(original)
+        self._setup("cursor")
+        self.assertEqual(backup.read_bytes(), original)
+
+        status, err = self._setup("cursor")
+        self.assertIn(status, (None, 0), err)
+        self.assertIn(f"Cursor (Grok Build) hooks are up to date: {resolved}\n", err)
+        self.assertNotIn("Backed up", err)
+
+        status, err = self._setup_redacted("cursor")
+        self.assertIn(status, (None, 0), err)
+        self.assertIn(
+            "Preserved existing Cursor (Grok Build) backup (not overwritten): "
+            f"{resolved.with_name(backup.name)}\n",
+            err,
+        )
+        self.assertIn("Replaced 8 agent-strace hooks already in", err)
+        self.assertEqual(backup.read_bytes(), original)
+        merged = json.loads(path.read_text(encoding="utf-8"))
+        commands = [entry["command"] for entries in merged["hooks"].values() for entry in entries]
+        self.assertEqual(len([c for c in commands if "agent-strace hook " in c]), 8)
+        self.assertTrue(
+            all(c.startswith("AGENT_TRACE_REDACT=1 ") for c in commands if "agent-strace hook " in c),
+            commands,
+        )
+        self.assertIn("./notify.sh", commands)
+        self.assertIn("./guard.sh", commands)
+
+    def test_setup_refuses_a_hooks_file_it_cannot_merge(self):
+        path, backup, _ = self._hooks_file()
+        for cli in ("cursor", "all"):
+            for raw in (b"{not json", b"[]", b'{"hooks": []}', b'{"hooks": {"stop": {}}}'):
+                with self.subTest(cli=cli, raw=raw):
+                    path.write_bytes(raw)
+                    status, err = self._setup(cli)
+                    self.assertEqual(status, 1)
+                    self.assertIn("Setup failed:", err)
+                    self.assertIn("Nothing was written.", err)
+                    self.assertEqual(path.read_bytes(), raw)
+                    self.assertFalse(backup.exists())
+                    self.assertFalse((Path(self.codex_dir) / "hooks.json").exists())
+                    self.assertFalse((Path(self.gemini_dir) / ".gemini").exists())
+                    self.assertFalse((Path(self.copilot_home) / "hooks").exists())
+
     def test_setup_prints_only_its_own_provider_notes(self):
         products = {
             "claude": "Claude Code",

@@ -6,10 +6,14 @@ import argparse
 import io
 import json
 import os
+import shutil
+import subprocess
 import tempfile
+import threading
 import unittest
 import urllib.error
 from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
@@ -767,6 +771,52 @@ _QUEUE_SHA = "a" * 40
 _QUEUE = f"gh-readonly-queue/main/pr-42-{_QUEUE_SHA}"
 
 
+def _git_env() -> dict[str, str]:
+    """An environment for git in a test repository, without the user's config."""
+    return {
+        "PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", ""),
+        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
+    }
+
+
+class _FakeGitHub:
+    """A GitHub API on 127.0.0.1 that records the path of every request.
+
+    It answers the pull request a merge queue job reads and the CI endpoints
+    that --ci-checks reads, so a run that sends them gets a usable answer.
+    """
+
+    def __init__(self, test: unittest.TestCase):
+        requests = self.requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802 - the http.server name
+                requests.append(self.path.split("?", 1)[0])
+                if self.path.startswith("/repos/owner/repo/pulls/"):
+                    body = {"head": {"ref": "feature/trace"}}
+                elif "/check-runs" in self.path:
+                    body = {"total_count": 0, "check_runs": []}
+                else:
+                    body = {"state": "success", "total_count": 0, "statuses": []}
+                raw = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *_args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        test.addCleanup(server.server_close)
+        test.addCleanup(server.shutdown)
+        self.url = f"http://127.0.0.1:{server.server_address[1]}"
+
+
 class TestMergeQueue(unittest.TestCase):
     """A GitHub merge queue job reviews the pull request it is merging."""
 
@@ -836,6 +886,26 @@ class TestMergeQueue(unittest.TestCase):
                 "HEAD", prog="review", opener=_Opener({"head": {"ref": "feature"}})), "feature")
         with self.env(GITHUB_EVENT_NAME="push"):
             self.assertEqual(resolve_merge_queue_branch("feature", prog="review"), "feature")
+
+    def test_offline_reads_no_pull_request_and_says_so(self):
+        opener = _Opener()
+        stderr = io.StringIO()
+        with self.env(), patch("sys.stderr", stderr):
+            self.assertIsNone(merge_queue_head_ref("HEAD", opener=opener, offline=True))
+            self.assertEqual(resolve_merge_queue_branch("HEAD", prog="pr-comment", opener=opener,
+                                                        offline=True), f"refs/heads/{_QUEUE}")
+        self.assertEqual(opener.requests, [])
+        self.assertEqual(stderr.getvalue(), (
+            "pr-comment: the head branch of pull request #42 in the merge queue is not read in a "
+            "dry run. Sessions are linked by the files it changes, not by branch.\n"))
+        # Outside a merge queue job nothing would be read, so nothing is said.
+        stderr = io.StringIO()
+        with self.env(GITHUB_ACTIONS=""), patch("sys.stderr", stderr):
+            self.assertEqual(resolve_merge_queue_branch(_QUEUE, prog="pr-comment", offline=True), _QUEUE)
+        self.assertEqual(stderr.getvalue(), "")
+        # What fails before any request fails the same way offline.
+        with self.env(GITHUB_REPOSITORY="not a repo"), self.assertRaises(PRCommentError):
+            merge_queue_head_ref("HEAD", opener=opener, offline=True)
 
     def test_unsendable_token_is_not_shown(self):
         # http.client refused the header with a ValueError that repeated the
@@ -1275,6 +1345,44 @@ class TestCommand(unittest.TestCase):
         self.assertEqual(args.platform, "gitlab")
         self.assertEqual(args.repo, "group/project")
         self.assertEqual(args.pr, 17)
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_dry_run_in_a_merge_queue_with_ci_checks_sends_no_request(self):
+        fake = _FakeGitHub(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            env = _git_env()
+            for argv in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "one"]):
+                subprocess.run(["git", *argv], cwd=repo, env=env, check=True, capture_output=True)
+            job = {
+                **env, "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "merge_group",
+                "GITHUB_REF": f"refs/heads/{_QUEUE}", "GITHUB_REPOSITORY": "owner/repo",
+                "GITHUB_TOKEN": "secret", "GITHUB_API_URL": fake.url, "NO_PROXY": "127.0.0.1",
+            }
+            args = build_parser().parse_args([
+                "--trace-dir", self.temp.name, "pr-comment", "dry-run",
+                "--dry-run", "--review", "--ci-checks",
+            ])
+            stdout, stderr = io.StringIO(), io.StringIO()
+            cwd = os.getcwd()
+            os.chdir(repo)
+            try:
+                with patch.dict(os.environ, job, clear=True), patch("sys.stdout", stdout), \
+                        patch("sys.stderr", stderr):
+                    cmd_pr_comment(args)
+                    self.assertEqual(fake.requests, [])
+                    # The same job without --dry-run reads the pull request from the fake.
+                    self.assertEqual(resolve_merge_queue_branch("HEAD", prog="pr-comment"), "feature/trace")
+            finally:
+                os.chdir(cwd)
+        self.assertEqual(fake.requests, ["/repos/owner/repo/pulls/42"])
+        err = stderr.getvalue()
+        self.assertIn("pr-comment: the head branch of pull request #42 in the merge queue is not read "
+                      "in a dry run. Sessions are linked by the files it changes, not by branch.\n", err)
+        self.assertIn("pr-comment: CI checks not read in a dry run\n", err)
+        self.assertNotIn("cannot read", err)
+        self.assertIn(COMMENT_MARKER, stdout.getvalue())
+        self.assertIn("CI could not be read: a dry run sends no request.", stdout.getvalue())
 
     def test_composite_action_registers_safe_comment_step(self):
         action = (Path(__file__).parents[1] / "action.yml").read_text()

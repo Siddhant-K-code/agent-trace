@@ -55,6 +55,22 @@ agent-strace inspect <session-id>
 `agent-strace setup --cli claude --verify` checks hooks stored in Claude Code
 settings files. It does not inspect plugin hooks, so it can report missing
 manual setup while this plugin is working correctly.
+`agent-strace setup --verify --global --cli claude` reads `enabledPlugins` in
+the user settings and reports `plugin agent-strace@agent-trace` for Claude Code
+when the plugin is enabled there.
+
+## Review the pull request
+
+The hooks record the session's git branch. From the pull request's branch,
+`review` links the session by that branch, or by the files it wrote:
+
+```bash
+agent-strace review --commits origin/main..HEAD
+```
+
+See [review](review.md) for the findings and the GitHub Action. A Claude Code
+run in GitHub Actions has no plugin; see
+[Claude Code GitHub Action](ci-agents.md#claude-code-github-action).
 
 ## Update
 
@@ -101,6 +117,11 @@ entries from `~/.claude/settings.json`, `$CLAUDE_CONFIG_DIR/settings.json`, and
 project or local settings. The alternative is to uninstall the plugin and keep
 the manual hooks.
 
+`agent-strace setup --global` writes nothing for Claude Code while the plugin
+is enabled in the user settings, and says how to turn it off if you want
+[global hooks](setup.md#global-setup) instead. Global hooks carry
+`--scope user`, so they would not merge with the plugin's commands.
+
 ## Privacy boundary
 
 The hooks receive the prompts, tool inputs, tool outputs, and session metadata
@@ -137,12 +158,17 @@ See [Security and privacy](security.md) and
   The remote environment must receive the plugin and have the CLI on `PATH`.
 - Capture is limited to hook-visible data. It does not expose provider-side
   model internals.
-- The packaged hooks cover `UserPromptSubmit`, tool success and failure,
-  `Stop`, `SessionStart`, and `SessionEnd`. They do not register separate
+- The packaged hooks cover `UserPromptSubmit`, `PreToolUse`, tool success and
+  failure, `Stop`, `SessionStart`, and `SessionEnd`. They do not register separate
   `SubagentStart` or `SubagentStop` handlers. Tool hooks still run inside
   subagents when Claude Code supplies those events.
 - Managed settings can block plugin hooks with `allowManagedHooksOnly` or
   disable hooks through policy.
+- The packaged hooks do not pass `--code-state`, so `review` cannot tell which
+  code a test ran on. For that, uninstall the plugin and use manual hooks with
+  [`--code-state`](setup.md#code-state-around-checks).
+- See the [capture matrix](capture-matrix.md#claude-code) for what each hook
+  records.
 
 ## Release and publication
 

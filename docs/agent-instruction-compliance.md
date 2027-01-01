@@ -53,6 +53,10 @@ for the case schema and report shape.
 ## Interpretation limits
 
 - A file hash proves only which bytes were snapshotted.
+- Hooked Claude Code, Codex and Copilot CLI sessions also record each
+  instruction file's digest at session start, in
+  [`config_inventory`](commands.md#recorded-setup). It lists what was present,
+  not what loaded.
 - Unless a read or load event was recorded, agent-trace does not know whether
   the provider loaded or read the file.
 - Natural-language instructions are not converted into a complete executable

@@ -8,7 +8,7 @@ Run every case with:
 agent-strace validate --corpus
 ```
 
-The manifest records the exact expected status and labels for each case. Validation fails if any result changes without a matching manifest update.
+The manifest records the exact expected status and labels for each case. Validation fails if any result changes without a matching manifest update. It prints `Agent Evidence Corpus: matched (14 cases)` and one `ok:` line per case with its status, such as `ok: tampered (invalid)`, and exits 0. A case whose result differs is marked `mismatch`, and the command exits 1.
 
 ## Cases
 
@@ -19,7 +19,7 @@ The manifest records the exact expected status and labels for each case. Validat
 | `resumed-open` | Successful results after a resume, but no final end; an earlier end cannot make it complete |
 | `incomplete-missing-outcome` | Finalized tool call with no terminal result |
 | `terminal-absent` | Parseable trace with no final session boundary |
-| `fixture-review-001` | Representative redacted failure, retry, recovery, human correction, and deliberate orphan gap |
+| `representative-recovered-redacted` (directory `fixture-review-001`) | Representative redacted failure, retry, recovery, human correction, and deliberate orphan gap |
 | `tampered` | Valid JSON with a broken stored hash link |
 | `summary-contradiction` | Metadata count contradicts observed events |
 | `usage-missing` | Usage summary is absent and therefore unknown |

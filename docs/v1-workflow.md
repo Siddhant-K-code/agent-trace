@@ -23,6 +23,7 @@ from optional or experimental surfaces.
    agent-strace setup --cli gemini
    agent-strace setup --cli cursor
    agent-strace setup --cli copilot
+   agent-strace setup --cli opencode
    ```
    Configure only the adapter you actually use. Secret redaction is enabled by
    default. See [setup](setup.md) for adapter-specific limits.
@@ -33,7 +34,9 @@ from optional or experimental surfaces.
    existing hooks instead of replacing unrelated settings. See the
    [Claude Code hook example](setup.md#option-1-cli-hooks-recommended).
    For Codex, back up an existing `~/.codex/hooks.json` before running
-   setup because the command overwrites that file.
+   setup because the command overwrites that file. `--cli cursor` merges into
+   an existing `.cursor/hooks.json` instead, keeping its other hooks, and
+   backs it up once as `.cursor/hooks.json.agent-strace.bak`.
 
 3. **Check the installed capture adapter.**
    Before recording, verify the provider config and agent-trace executable:
@@ -73,9 +76,12 @@ from optional or experimental surfaces.
    ```
    The status is `healthy`, `partial`, `unknown` or `invalid`. Observed
    reasons come from the recorded events. Provider limitations come from the
-   capture matrix packaged with agent-strace, which has entries for Claude Code,
-   Codex and GitHub Copilot CLI. Other sessions get a note that no provider
-   limitations were assessed. The command exits 0 for `healthy` and `partial`
+   [capture matrix](capture-matrix.md) packaged with agent-strace, which has
+   entries for Claude Code, Codex, GitHub Copilot CLI, Copilot cloud agent and
+   OpenCode, and for sessions read from Entire checkpoints, Claude Code Action
+   runs and Amp thread exports. Other sessions, such as those from Gemini CLI,
+   Cursor and the Amp plugin, get a note that no provider limitations were
+   assessed. The command exits 0 for `healthy` and `partial`
    and 1 otherwise; `--format json` gives the same result for scripts. A
    clean-looking replay is still not proof of complete capture. See
    [`health`](commands.md#health).
@@ -86,7 +92,8 @@ from optional or experimental surfaces.
    agent-strace replay <session-id>
    ```
    `timeline`, `explain`, `why`, and `diff` are useful secondary views.
-   The dedicated review projection/UI is tracked in #242.
+   The dashboard and the VS Code extension show the same session as an
+   [evidence review](session-review-projection.md), with its gaps.
 
 8. **Review disclosure before sharing or exporting.**
    Treat trace data as sensitive. Preview what an HTML share would disclose, as
@@ -143,7 +150,8 @@ unless a separate compatibility policy says otherwise:
   `freeze`, `lint`, `eval`, `cognitive-debt`, `context-score`, `skills`,
   `skills eval`, `standup`, `freshness`, `oncall`, `curve`, `inflation`,
   `optimize`;
-- hosted / orchestration surfaces: `server`, `auth`, `workspace`,
+- hosted / orchestration surfaces: `server`, `auth` (deprecated; use
+  `login`), `workspace`,
   `retention`, `auto`, `a2a-tree`, `pr-comment`, and `score`.
 
 Commands not named above should be treated as **not part of the v1 core

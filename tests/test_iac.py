@@ -280,6 +280,42 @@ class TestParseYaml(unittest.TestCase):
         self.assertEqual(_parse_yaml(yaml)["rbac"],
                          [{"user": "alice", "role": "admin"}, {"user": "bob"}])
 
+    def test_line_break_yaml_does_not_have_is_refused(self):
+        # str.splitlines() also ends a line at each of these, so the role in
+        # the comment was applied: bob became admin, and YAML reads viewer.
+        cases = {
+            "in a comment": (3, "rbac:\n  - user: bob\n    role: viewer # x{c}    role: admin\n"),
+            "in a value": (2, "rbac:\n  - user: bob{c}    role: admin\n"),
+            "before a key": (3, "rbac:\n  - user: bob\n{c}    role: admin\n"),
+            "after the section key": (1, "rbac:{c}  - user: bob\n    role: admin\n"),
+            "in another block": (2, "review:\n  fail_on: missing # {c}rbac:\n"
+                                    "rbac:\n  - user: bob\n    role: viewer\n"),
+            "in a later line": (4, "rbac:\n  - user: bob\n    role: viewer\n# {c}\n"),
+            "with no final line end": (3, "rbac:\n  - user: bob\n"
+                                          "    role: viewer # x{c}    role: admin"),
+        }
+        for code in (0x0B, 0x0C, 0x1C, 0x1D, 0x1E, 0x85, 0x2028, 0x2029):
+            why = ("YAML does not allow it" if code < 0x20
+                   else "YAML 1.1 ends a line at it and YAML 1.2 does not")
+            for name, (number, yaml) in cases.items():
+                with self.subTest(name, character=f"U+{code:04X}"):
+                    with self.assertRaises(ConfigError) as caught:
+                        _parse_yaml(yaml.format(c=chr(code)))
+                    self.assertEqual(
+                        str(caught.exception),
+                        f"line {number}: remove the U+{code:04X} character; {why}",
+                    )
+
+    def test_crlf_cr_and_lf_each_end_a_line(self):
+        for end in ("\r\n", "\r", "\n"):
+            with self.subTest(end=repr(end)):
+                yaml = end.join(("rbac:", "  - user: bob", "    role: viewer # x", "", ""))
+                self.assertEqual(_parse_yaml(yaml), {"rbac": [{"user": "bob", "role": "viewer"}]})
+
+    def test_tab_in_a_comment_is_not_a_line_break(self):
+        yaml = "rbac:\n  - user: bob\n    role: viewer # x\t    role: admin\n"
+        self.assertEqual(_parse_yaml(yaml), {"rbac": [{"user": "bob", "role": "viewer"}]})
+
     def test_lines_in_other_blocks_are_skipped(self):
         yaml = ("review:\n  paths:\n    - src\n   odd\n\t- tab: 1\n"
                 "capture:\n- rbac:\n  - user: bob\n    role: admin\n"
@@ -327,6 +363,21 @@ class TestLoadConfig(unittest.TestCase):
         f = Path(self._tmp) / ".agent-strace.yaml"
         f.write_bytes(b"\xef\xbb\xbfrbac:\r\n  - user: jos\xc3\xa9\r\n    role: admin\r\n")
         self.assertEqual(load_config(f), {"rbac": [{"user": "jos\u00e9", "role": "admin"}]})
+
+    def test_crlf_and_cr_files_read_as_before(self):
+        f = Path(self._tmp) / ".agent-strace.yaml"
+        for end in (b"\r\n", b"\r"):
+            for bom in (b"", b"\xef\xbb\xbf"):
+                with self.subTest(end=end, bom=bom):
+                    f.write_bytes(bom + end.join((b"rbac:", b"  - user: bob # x",
+                                                  b"    role: viewer", b"")))
+                    self.assertEqual(load_config(f), {"rbac": [{"user": "bob", "role": "viewer"}]})
+
+    def test_form_feed_in_a_file_is_refused(self):
+        f = Path(self._tmp) / ".agent-strace.yaml"
+        f.write_bytes(b"rbac:\r\n  - user: bob\r\n    role: viewer # x\x0c    role: admin\r\n")
+        with self.assertRaisesRegex(ConfigError, "^line 3: remove the U\\+000C character; "):
+            load_config(f)
 
     def test_config_that_is_not_utf8_is_refused(self):
         f = Path(self._tmp) / ".agent-strace.yaml"
@@ -530,6 +581,33 @@ class TestCLIApply(unittest.TestCase):
                         rc, out = _run(cmd, args)
                     self.assertEqual((rc, out), (1, ""))
                     self.assertIn(f"Invalid config {cfg_file}: line {number}: ", err.getvalue())
+                    self.assertEqual(list(store.iterdir()), [])
+
+    def test_line_break_yaml_does_not_have_applies_nothing_and_exits_1(self):
+        # Before, apply split the comment at the form feed, made bob an admin
+        # and exited 0, while YAML reads role: viewer and a comment.
+        cfg_file = Path(self._tmp) / "config.yaml"
+        store = Path(self._tmp) / "store"
+        store.mkdir()
+        args = {"config": str(cfg_file), "server": "", "auth_key": "",
+                "dry_run": False, "dir": str(store)}
+        for code in (0x0C, 0x0B, 0x1C, 0x85, 0x2028):
+            cfg_file.write_text(
+                "workspaces:\n  - name: prod\n"
+                f"rbac:\n  - user: bob\n    role: viewer # x{chr(code)}    role: admin\n",
+                encoding="utf-8",
+            )
+            for cmd in (cmd_apply, cmd_config_diff):
+                with self.subTest(cmd.__name__, character=f"U+{code:04X}"):
+                    with mock.patch("sys.stderr", new_callable=StringIO) as err:
+                        rc, out = _run(cmd, args)
+                    self.assertEqual((rc, out), (1, ""))
+                    self.assertRegex(
+                        err.getvalue(),
+                        f"^Invalid config {re.escape(str(cfg_file))}: "
+                        f"line 5: remove the U\\+{code:04X} character; YAML [^\n]*\n$",
+                    )
+                    self.assertNotIn("admin", err.getvalue())
                     self.assertEqual(list(store.iterdir()), [])
 
     def test_apply_dry_run(self):

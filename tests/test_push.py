@@ -2407,7 +2407,23 @@ class TestMetadataTier(PushCase):
         self.assertIs(json.loads(line)["data"]["read"]["summary"], True)
 
     def test_the_notice_and_the_docs_name_every_field_sent_as_recorded(self):
-        as_recorded = hooks._METADATA_KEYS - {hooks.CAPTURE_MODE_KEY, "hook_config", "config_inventory"}
+        # What the metadata tier sends as recorded, read from the tier itself:
+        # a key added to hooks is in this set, so the notice must name it.
+        samples = {"opencode_shell_ref": "0123456789abcdef01234567"}
+        self.assertEqual(set(samples), set(hooks._METADATA_SHAPED_KEYS))
+        as_recorded = set()
+        for name in sorted(hooks._METADATA_KEYS | set(hooks._METADATA_SHAPED_KEYS)):
+            value = samples.get(name, "end_turn")
+            line = push.metadata_tier_event(
+                {"event_type": "tool_call", "timestamp": NOW, "data": {name: value}},
+                1, "sess-0001", "", push.Counter())
+            if json.loads(line)["data"].get(name) == value:
+                as_recorded.add(name)
+        # Each of these goes by its own rule: capture is the marker, and each
+        # hook_config file keeps only its values that are not text.
+        self.assertEqual((hooks._METADATA_KEYS | set(hooks._METADATA_SHAPED_KEYS)) - as_recorded,
+                         {hooks.CAPTURE_MODE_KEY, "hook_config"})
+        self.assertIn("opencode_shell_ref", as_recorded)
         section = COMMANDS_DOC.read_text(encoding="utf-8").split("### `push`", 1)[1].split("\n### ", 1)[0]
         notice = " ".join(login.CONSENT_NOTICE.split())
         # The list itself, not the words anywhere: "agent provider" is not provider.
@@ -2615,9 +2631,78 @@ class TestDryRun(PushCase):
         self.content_like()
         with no_network():
             code, out, _err = self.run_push("--dry-run")
-        self.assertEqual(code, 0)
-        self.assertIn("Endpoint: none\n", out)
-        self.assertIn("A push would stop: not logged in", out)
+            # The plan is printed before login, with exit 0; the push exits 1.
+            self.assertEqual(code, 0)
+            self.assertIn("Endpoint: none\n", out)
+            self.assertIn("A push would stop: not logged in", out)
+            self.assertIn("Not sent: 1 session in projects login has not listed", out)
+            self.assertEqual(self.run_push()[0], 1)
+
+    def assert_stops_as_a_push(self, message):
+        """The dry run and the push stop with the same line and exit code, and send and write nothing."""
+        before = self.local_files()
+        with no_network():
+            push_code, push_out, push_err = self.run_push()
+            code, out, err = self.run_push("--dry-run")
+        self.assertEqual((code, out, err), (push_code, push_out, push_err))
+        self.assertEqual((code, err), (1, f"Error: {message}.\n"))
+        self.assertEqual(self.local_files(), before)
+        self.assertFalse(self.ledger_file.exists())
+
+    def test_stops_as_a_push_with_agent_strace_push_0(self):
+        self.content_like()
+        self.save_login("http://127.0.0.1:9")
+        with mock.patch.dict(os.environ, {"AGENT_STRACE_PUSH": "0"}):
+            self.assert_stops_as_a_push("uploads disabled by AGENT_STRACE_PUSH")
+            # Without a login, the push stops on that first; the dry run names the switch.
+            self.push_json.unlink()
+            with no_network():
+                self.assertEqual(self.run_push(), (1, "", "Error: not logged in: this machine has no saved "
+                                                          "key. Run agent-strace login --endpoint URL first.\n"))
+                self.assertEqual(self.run_push("--dry-run"),
+                                 (1, "", "Error: uploads disabled by AGENT_STRACE_PUSH.\n"))
+
+    def test_stops_as_a_push_with_push_enabled_false(self):
+        self.content_like()
+        self.save_login("http://127.0.0.1:9")
+        for name, text in ((".agent-strace.yaml", "push:\n  enabled: false\n"),
+                           (".agent-strace.json", '{"push": {"enabled": false}}')):
+            with self.subTest(name=name):
+                config = self.work / name
+                config.write_text(text, encoding="utf-8")
+                self.addCleanup(config.unlink, missing_ok=True)
+                self.assert_stops_as_a_push("uploads are disabled by project configuration")
+                config.unlink()
+
+    def test_says_a_push_would_exit_1_for_a_session_it_would_not_send(self):
+        self.content_like()
+        self.make_session("sess-0002", 2)
+        self.save_login("http://127.0.0.1:9")
+        self.events_path("sess-0002").write_text("{not json\n", encoding="utf-8")
+        with no_network():
+            code, out, err = self.run_push("--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Would send 1 session", out)
+        self.assertIn("  sess-0002  not sent: ", out)
+        self.assertIn("\nA push would leave out 1 session and exit 1.\n", out)
+        # With a key it does not send, the push stops first, so it would leave nothing out.
+        self.save_login("http://127.0.0.1:9", key="dev")
+        with no_network():
+            code, out, err = self.run_push("--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertIn("A push would stop: the key in ", out)
+        self.assertIn("  sess-0002  not sent: ", out)
+        self.assertNotIn("A push would leave out", out)
+
+    def test_a_missing_store_gets_the_line_a_push_prints(self):
+        self.save_login("http://127.0.0.1:9")
+        self.traces = self.root / "no-store"
+        with no_network():
+            push_code, push_out, _ = self.run_push()
+            code, out, err = self.run_push("--dry-run")
+        self.assertEqual((push_code, code), (0, 0), err)
+        self.assertIn(push_out, out)
+        self.assertTrue(push_out.startswith(f"No sessions in {self.traces}; nothing to push."), push_out)
 
     def test_counts_only_lines_after_the_ledger(self):
         self.make_session("sess-0001", 10)
@@ -3095,10 +3180,29 @@ class TestProjects(PushCase):
         code, out, err = self.run_push()
         self.assertEqual(code, 0, err)
         self.assertIn("sess-on-0001  uploaded", out)
-        self.assertIn("Not sent: 1 session in projects turned off at login; 1 session in projects "
-                      "login has not listed (run agent-strace login to choose).", out)
+        self.assertIn("Not sent: 1 session in projects turned off (run agent-strace push on in a project "
+                      "to turn it on); 1 session in projects login has not listed (run agent-strace "
+                      "login to choose).", out)
         self.assertIsNone(stored_meta_or_none(port, "sess-off-001"))
         self.assertIsNone(stored_meta_or_none(port, "sess-new-001"))
+
+    def test_the_line_for_projects_turned_off_fits_push_off(self):
+        # Turned off after login, with push off: the line names no cause.
+        off = str(self.root / "src" / "client-work")
+        self.make_session("sess-off-001", 2, project=off)
+        self.save_login("http://127.0.0.1:9", projects={self.project: {"upload": True}, off: {"upload": True}})
+        Path(off).mkdir(parents=True)
+        os.chdir(off)
+        code, out, err = self.run_push("off")
+        self.assertEqual(code, 0, err)
+        self.assertIs(json.loads(self.push_json.read_text())["projects"][off]["upload"], False)
+        os.chdir(self.work)
+        with no_network():
+            code, out, err = self.run_push("--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Not sent: 1 session in projects turned off (run agent-strace push on in a project "
+                      "to turn it on).\n", out)
+        self.assertNotIn("at login", out)
 
     def test_a_session_without_a_working_directory_belongs_to_the_stores_directory(self):
         meta = SessionMeta(session_id="sess-0001", started_at=NOW, tenant_id="")

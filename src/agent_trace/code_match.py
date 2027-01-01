@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -99,13 +100,20 @@ def _diff(left: str, right: str, cwd: str) -> dict[str, tuple[Any, Any]] | None:
 
 
 def _commit(sha: str, target: _Target) -> str:
-    """Return *sha* when the clone has that commit, fetching it in a CI job, else ""."""
+    """Return *sha* when the clone has that commit, fetching it in a CI job, else "".
+
+    An offline target, as in a dry run, fetches nothing and records *sha* in
+    ``not_fetched``.
+    """
     found = resolve_commit(sha, cwd=target.cwd)
     # Only in CI: this fetch marks the clone as shallow.
     if (
         found or os.environ.get("CI", "").lower() not in ("true", "1")
         or sha in target.fetched or len(target.fetched) >= _MAX_FETCHES
     ):
+        return found
+    if target.offline:
+        target.not_fetched.add(sha)
         return found
     target.fetched.add(sha)
     _run_git(
@@ -159,6 +167,9 @@ class _Target:
     # A merge queue's squashed commit, which can hold files nobody has tested.
     combined: bool = False
     fetched: set[str] = field(default_factory=set)
+    # A dry run fetches nothing: the commits it would have fetched.
+    offline: bool = False
+    not_fetched: set[str] = field(default_factory=set)
 
     def is_trace(self, path: str) -> bool:
         return any(path == name or path.startswith(name + "/") for name in self.trace_dirs)
@@ -308,29 +319,48 @@ def with_code_state(
     trace_dir: str | Path = _DEFAULT_TRACE_DIR,
     published: bool = False,
     cwd: str | Path = ".",
+    offline: bool = False,
+    prog: str = "review",
 ) -> ReviewReport:
     """Return *report* with the tested code compared in its validation finding.
 
     The code under review is the pull request's head commit, or ``HEAD`` for
     a note that is about to be *published* there. The report comes back
-    unchanged when no check has a recorded code state.
+    unchanged when no check has a recorded code state. With *offline*, as in
+    a dry run, no commit is fetched, and a line on stderr says so when one
+    would have been.
     """
     finding = next(item for item in report.findings if item.name == "validation")
     cwd = str(cwd)
+    made: list[_Target] = []
+
+    def target(published: bool) -> _Target | None:
+        found = _target(rev_range, trace_dir, published, cwd, offline=offline)
+        if found is not None:
+            made.append(found)
+        return found
+
     note = report.note.note if report.note is not None and report.note.state == "used" else None
     if note is not None:
         if note["code_state"] is None:
             return report
-        compared = _from_note(finding, note, lambda: _target(rev_range, trace_dir, False, cwd))
+        compared = _from_note(finding, note, lambda: target(False))
     else:
         runs = _last_runs(report, finding)
         if not any(CODE_STATE_KEY in call.data for _, call, _ in runs):
             return report
-        compared = _from_runs(finding, runs, _target(rev_range, trace_dir, published, cwd))
+        compared = _from_runs(finding, runs, target(published))
+    if any(item.not_fetched for item in made):
+        sys.stderr.write(
+            f"{prog}: commits not in this clone are not fetched in a dry run, "
+            "so a check based on one is compared as unknown\n"
+        )
     return replace(report, findings=tuple(compared if item is finding else item for item in report.findings))
 
 
-def _target(rev_range: str, trace_dir: str | Path, published: bool, cwd: str) -> _Target | None:
+def _target(
+    rev_range: str, trace_dir: str | Path, published: bool, cwd: str, *, offline: bool = False,
+) -> _Target | None:
     try:
         commit = resolve_commit("HEAD" if published else head_sha(rev_range, cwd), cwd=cwd)
     except _CIReadError:
@@ -358,7 +388,7 @@ def _target(rev_range: str, trace_dir: str | Path, published: bool, cwd: str) ->
     files, paths = _pr_files(rev_range, commit, cwd)
     return _Target(
         cwd, commit, tree.strip(), files, paths,
-        tuple(sorted(trace_dirs)), combined,
+        tuple(sorted(trace_dirs)), combined, offline=offline,
     )
 
 

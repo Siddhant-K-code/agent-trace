@@ -15,7 +15,10 @@ Usage:
     agent-strace identity verify [session-id]
 
 The identity key is stored at ~/.agent-trace/identity.json (user-scoped).
-Override with AGENT_TRACE_IDENTITY_FILE env var.
+Override with AGENT_TRACE_IDENTITY_FILE env var. On POSIX the file has mode
+0600 and the default folder mode 0700. A file that cannot be read as an
+identity is refused and left as it is: a new key would stop every earlier
+signature from verifying.
 
 Zero runtime dependencies — stdlib hmac / hashlib / uuid only.
 """
@@ -26,18 +29,27 @@ import argparse
 import hashlib
 import hmac
 import json
+import math
 import os
+import stat
 import sys
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from .fileutil import private_directory, write_atomic
+from .inert import inert
 from .store import TraceStore
 
 
 DEFAULT_IDENTITY_DIR = Path.home() / ".agent-trace"
 _IDENTITY_FILE_ENV = "AGENT_TRACE_IDENTITY_FILE"
+_KEY_FILE_MODE = 0o600
+
+
+class IdentityFileError(Exception):
+    """The identity file cannot be read or written. It is left as it is."""
 
 
 # ---------------------------------------------------------------------------
@@ -68,13 +80,39 @@ class AgentIdentity:
 
     @classmethod
     def from_json(cls, text: str) -> "AgentIdentity":
-        d = json.loads(text)
-        key = d.pop("key_hex", d.pop("_key_hex", uuid.uuid4().hex * 2))
-        obj = cls(
-            identity_id=d.get("identity_id", uuid.uuid4().hex),
-            agent_name=d.get("agent_name", ""),
-            created_at=d.get("created_at", time.time()),
-        )
+        """Parse an identity file.
+
+        Raises ValueError, whose text says what is wrong, when the file is
+        not a usable identity. A missing key or ID is an error: a random one
+        would sign with a key that no later run has.
+        """
+        try:
+            d = json.loads(text)
+        except (ValueError, RecursionError):
+            raise ValueError("is not valid JSON") from None
+        if not isinstance(d, dict):
+            raise ValueError("is not a JSON object")
+        key = d.get("key_hex", d.get("_key_hex"))
+        if not isinstance(key, str) or not key:
+            raise ValueError("has no key_hex")
+        try:
+            bytes.fromhex(key)
+        except ValueError:
+            raise ValueError("has a key_hex that is not hex") from None
+        identity_id = d.get("identity_id")
+        if not isinstance(identity_id, str) or not identity_id:
+            raise ValueError("has no identity_id")
+        agent_name = d.get("agent_name", "")
+        if not isinstance(agent_name, str):
+            raise ValueError("has an agent_name that is not a string")
+        created_at = d.get("created_at", time.time())
+        if (
+            isinstance(created_at, bool)
+            or not isinstance(created_at, (int, float))
+            or not math.isfinite(created_at)
+        ):
+            raise ValueError("has a created_at that is not a number")
+        obj = cls(identity_id=identity_id, agent_name=agent_name, created_at=created_at)
         obj._key_hex = key
         return obj
 
@@ -94,32 +132,94 @@ def _identity_path() -> Path:
     return DEFAULT_IDENTITY_DIR / "identity.json"
 
 
+def _keep_private(path: Path) -> None:
+    """Set an identity file that group or others can use to mode 0600 (POSIX)."""
+    if os.name != "posix":
+        return
+    try:
+        if stat.S_IMODE(os.stat(path).st_mode) & 0o077:
+            os.chmod(path, _KEY_FILE_MODE)
+    except OSError as exc:
+        sys.stderr.write(
+            f"Warning: could not set {inert(path)} to mode 0600, so other users may "
+            f"read its signing key: {inert(exc.strerror or exc)}\n"
+        )
+
+
+def _read_identity(path: Path) -> AgentIdentity | None:
+    """Return the identity in *path*, or None when there is no file.
+
+    Raises IdentityFileError when the file cannot be read as an identity.
+    """
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise IdentityFileError(
+            f"cannot read the identity file {inert(path)}: {inert(exc.strerror or exc)}. "
+            "It was left unchanged; fix or move it, then run again"
+        ) from None
+    try:
+        identity = AgentIdentity.from_json(raw.decode("utf-8"))
+    except UnicodeDecodeError:
+        problem = "is not UTF-8 text"
+    except ValueError as exc:
+        problem = str(exc)
+    else:
+        _keep_private(path)
+        return identity
+    raise IdentityFileError(
+        f"the identity file {inert(path)} {problem}. It was left unchanged, since a new "
+        "key would stop earlier signatures from verifying; fix or move it, then run again"
+    )
+
+
+def _write_identity(path: Path, identity: AgentIdentity) -> None:
+    """Replace *path* with *identity* atomically, with mode 0600 on POSIX.
+
+    A symlink is kept and its target replaced. The default folder is made
+    private; any other folder, such as one that AGENT_TRACE_IDENTITY_FILE
+    names or the folder a symlinked key file points into, is only created.
+    """
+    target = Path(os.path.realpath(path))
+    try:
+        if target.parent == Path(os.path.realpath(DEFAULT_IDENTITY_DIR)):
+            private_directory(target.parent)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        write_atomic(target, identity.to_json(), mode=_KEY_FILE_MODE)
+    except (OSError, ValueError) as exc:
+        detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else exc
+        raise IdentityFileError(
+            f"cannot write the identity file {inert(path)}: {inert(detail)}"
+        ) from None
+
+
 def load_or_create_identity(agent_name: str = "") -> AgentIdentity:
-    """Load the machine identity, creating one if it doesn't exist."""
+    """Load the machine identity, creating one if there is none.
+
+    An identity with no name takes *agent_name* and is saved with it.
+    Raises IdentityFileError, with the file unchanged, when the file exists
+    but cannot be read as an identity.
+    """
     path = _identity_path()
-    if path.exists():
-        try:
-            identity = AgentIdentity.from_json(path.read_text())
-            if agent_name and not identity.agent_name:
-                identity.agent_name = agent_name
-            return identity
-        except Exception:
-            pass
-    identity = AgentIdentity(agent_name=agent_name)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(identity.to_json(), newline="\n")
+    identity = _read_identity(path)
+    if identity is None:
+        identity = AgentIdentity(agent_name=agent_name)
+        _write_identity(path, identity)
+    elif agent_name and not identity.agent_name:
+        identity.agent_name = agent_name
+        _write_identity(path, identity)
     return identity
 
 
 def load_identity() -> AgentIdentity | None:
-    """Load existing identity; return None if not found."""
-    path = _identity_path()
-    if not path.exists():
-        return None
-    try:
-        return AgentIdentity.from_json(path.read_text())
-    except Exception:
-        return None
+    """Load the identity; return None if there is no file.
+
+    Raises IdentityFileError when the file cannot be read as an identity.
+    """
+    return _read_identity(_identity_path())
 
 
 # ---------------------------------------------------------------------------
@@ -227,16 +327,26 @@ def verify_session(store: TraceStore, session_id: str,
 # ---------------------------------------------------------------------------
 
 def cmd_identity(args: argparse.Namespace) -> int:
+    try:
+        return _identity_command(args)
+    except IdentityFileError as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 1
+
+
+def _identity_command(args: argparse.Namespace) -> int:
     store = TraceStore(args.trace_dir)
     sub = getattr(args, "identity_cmd", None)
 
     if sub == "show":
         identity = load_identity()
-        if not identity:
-            sys.stdout.write("No identity found. Run: agent-strace identity show\n")
-            sys.stdout.write(f"Identity will be created at: {_identity_path()}\n")
+        if identity is None:
             identity = load_or_create_identity()
-        ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(identity.created_at))
+            sys.stdout.write(f"No identity found, so created one at {inert(_identity_path())}\n")
+        try:
+            ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(identity.created_at))
+        except (OverflowError, OSError, ValueError):
+            ts = str(identity.created_at)
         sys.stdout.write("\nAgent identity\n\n")
         sys.stdout.write(f"  ID:         {identity.identity_id}\n")
         sys.stdout.write(f"  Name:       {identity.agent_name or '(unnamed)'}\n")

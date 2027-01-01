@@ -20,14 +20,20 @@ The [update check](security.md#update-check), which asks PyPI once a day
 whether a newer agent-strace is out, is separate and is not telemetry: it
 sends no event and no identifier. `agent-strace telemetry disable` leaves it
 on; turn it off with `agent-strace update --disable-check`,
-`AGENT_STRACE_NO_UPDATE_CHECK=1` or `DO_NOT_TRACK=1`.
+`AGENT_STRACE_NO_UPDATE_CHECK=1` or `DO_NOT_TRACK=1`. To turn off
+telemetry, the update check, uploads and OTLP together, see
+[Turn off every network request](#turn-off-every-network-request).
 
 ## When sending starts
 
 The CLI shows its notice once per installation, in the first of these places
 that reaches a person. From then on, both CLI commands and hooks send events.
-The exception is `agent-strace import --grade-firewall`, which skips the notice
-and sends no telemetry, even when telemetry is enabled for other commands.
+These local modes skip the notice and send no telemetry, even when telemetry
+is enabled for other commands: `import --grade-firewall`,
+`export --relative-tags`, `push --evidence-only`, `push --explain`,
+`inspect --event` and the PR lookup `review --pr`. `agent-strace hook` sends no command event, only
+`agent_strace_session_completed` at session end. Of the `telemetry` commands,
+only `telemetry enable` sends an event.
 
 | Where | When the notice appears |
 |---|---|
@@ -35,7 +41,7 @@ and sends no telemetry, even when telemetry is enabled for other commands.
 | Claude Code hooks (plugin or `setup --cli claude`) | As a hook message at the start of an interactive `claude` terminal session. Session events are sent from that session's end onward. Other entry points, such as `claude -p` and the Agent SDK, never show it. |
 | Gemini CLI hooks | As a hook message at session start: in the terminal UI, or on stderr for `gemini -p`. Session events are sent from that session's end onward. |
 | Codex hooks | As a `warning:` line at the start of an interactive session. `codex exec` never shows it. On Codex versions that run the `SessionEnd` hook, session events are sent from that session's end onward. Codex 0.143.0 ignores `SessionEnd`. Installs made before setup registered `SessionEnd` send none until you [install and trust the new hook](setup.md#upgrading-codex-hooks). The notice still enables later `agent-strace` commands. |
-| Cursor and GitHub Copilot CLI hooks | Never: their session-start hooks have no output the user sees. These installs send nothing until one of the places above shows the notice, `agent-strace telemetry enable` is run, or `AGENT_STRACE_TELEMETRY=1` is set. |
+| Cursor, GitHub Copilot CLI, OpenCode and Amp hooks | Never: Cursor and Copilot CLI session-start hooks have no output the user sees, and agent-strace writes no notice for the OpenCode and Amp plugins. These installs send nothing until one of the places above shows the notice, `agent-strace telemetry enable` is run, or `AGENT_STRACE_TELEMETRY=1` is set. |
 
 The hook message reads:
 
@@ -89,6 +95,33 @@ or `AGENT_STRACE_TELEMETRY=1`.
 The extension stores a separate random ID in VS Code global state and deletes
 it, along with its in-memory analytics session, when disabled. CLI and extension preferences are separate; environment-level
 opt-outs apply to both when inherited by the editor extension host.
+
+## Turn off every network request
+
+The CLI contacts a host in these cases. Only product telemetry and the update
+check are on by default:
+
+| What | Sends | Default | Turn it off |
+|---|---|---|---|
+| Product telemetry | The events below to `https://us.i.posthog.com` | On, once the notice was shown | `agent-strace telemetry disable`, `AGENT_STRACE_TELEMETRY=0` or `DO_NOT_TRACK=1` |
+| [Update check](security.md#update-check) | A `GET` to `https://pypi.org`, at most once a day | On, for interactive commands | `agent-strace update --disable-check`, `AGENT_STRACE_NO_UPDATE_CHECK=1` or `DO_NOT_TRACK=1` |
+| [Automatic uploads](setup.md#upload-sessions-across-repositories) | New hook sessions' metadata to your collector | Off until you opt in at `login` or with `push on --all` | `agent-strace push off --all`, or `AGENT_STRACE_PUSH=0` |
+| [Hook streaming](server.md#local-or-remote-collector) | Each hook event to your collector | Off unless `AGENT_STRACE_ENDPOINT` is set | Unset `AGENT_STRACE_ENDPOINT` |
+| [OTLP export](production.md#per-backend-setup) and [streaming](production.md#live-otlp-streaming) | Spans to your backend | Off | Leave out `export --endpoint` and `watch --stream-to` |
+
+Commands that name a remote service, such as `push`, `pr-comment` or
+`watch --webhook`, contact it only when you run them. The editor extension
+has its own telemetry switch; see [User controls](#user-controls). For every
+collector switch, `logout` included, see
+[Stop sending to a collector](server.md#stop-sending-to-a-collector).
+
+`DO_NOT_TRACK=1` turns off both telemetry and the update check. To turn off
+everything above for one shell:
+
+```bash
+export DO_NOT_TRACK=1 AGENT_STRACE_PUSH=0
+unset AGENT_STRACE_ENDPOINT
+```
 
 ## Throwaway environments
 
@@ -159,6 +192,43 @@ agent-strace version, Python major/minor version, OS family, a `ci` boolean,
 and an `ephemeral` boolean. `ephemeral` is `true` only when a test run or
 temporary home directory opted in with `AGENT_STRACE_TELEMETRY=1`; see
 [Throwaway environments](#throwaway-environments).
+
+Each event is one `POST` to `https://us.i.posthog.com/i/v0/e/` with the
+headers `Content-Type: application/json` and
+`User-Agent: agent-strace/<version>`. This is the body `agent-strace list`
+sent from 0.163.0, captured on a local server through
+`AGENT_STRACE_TELEMETRY_HOST`, with the token cut and the IDs replaced by
+examples:
+
+```json
+{
+  "api_key": "phc_...",
+  "event": "agent_strace_cli_command_completed",
+  "distinct_id": "0123456789abcdef0123456789abcdef",
+  "properties": {
+    "command": "list",
+    "success": true,
+    "exit_code": 0,
+    "duration_ms": 0,
+    "$session_id": "01a2d000-0000-7000-8000-000000000001",
+    "$process_person_profile": false,
+    "$geoip_disable": true,
+    "$lib": "agent-strace",
+    "$lib_version": "0.163.0",
+    "telemetry_schema_version": 1,
+    "agent_strace_version": "0.163.0",
+    "python_version": "3.14",
+    "os": "darwin",
+    "ci": false,
+    "ephemeral": false
+  },
+  "timestamp": "2027-01-01T06:50:00+00:00",
+  "uuid": "00000000-0000-4000-8000-000000000001"
+}
+```
+
+`api_key` is the public project token from `telemetry.py`, `distinct_id` the
+installation ID and `uuid` a random ID for the event.
 
 The `agent_strace_session_completed` duration covers the latest run of the
 agent session: from the last resume, or from the start if it was never
@@ -263,9 +333,10 @@ No database or deployed service is required. Use a managed PostHog project:
 `AGENT_STRACE_TELEMETRY_TOKEN`, `AGENT_STRACE_TELEMETRY_HOST`, and
 `AGENT_STRACE_TELEMETRY_CONFIG` are intended for development, downstream
 distributions, and tests. Network delivery uses a 0.5-second timeout and is
-best-effort; failures never change CLI behavior or exit status. The extension
-also uses a 0.5-second timeout, keeps no on-disk queue, and never changes editor
-behavior when delivery fails.
+best-effort; failures never change CLI behavior or exit status.
+`AGENT_STRACE_TELEMETRY_TIMEOUT` sets the timeout in seconds, from 0.05 to 2.
+The extension also uses a 0.5-second timeout, keeps no on-disk queue, and
+never changes editor behavior when delivery fails.
 
 ## Real installs
 

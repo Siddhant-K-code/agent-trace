@@ -129,6 +129,14 @@ class TestProtections(unittest.TestCase):
         self.run_cli("clean", "--config", "other.yml", "--max-sessions", "0")
         self.assertEqual(self.store.list_sessions(), [self.new])
 
+    def test_floor_after_a_byte_order_mark_still_protects(self):
+        # Notepad writes the mark. It hid the retention block, so the floor
+        # was 0 and clean also removed the 2 day old session.
+        self.policy.write_bytes(b"\xef\xbb\xbfretention:\r\n  min_age_days: 7\r\n")
+        Path("other.yml").write_text("retention:\n  min_age_days: 1\n")
+        self.run_cli("clean", "--config", "other.yml", "--max-sessions", "0")
+        self.assertEqual(self.store.list_sessions(), [self.new])
+
     def test_invalid_policy_never_falls_back_to_unprotected_clean(self):
         for floor in ("yes", "-1", "2.5", "NaN", "null", "31"):
             with self.subTest(floor=floor):
