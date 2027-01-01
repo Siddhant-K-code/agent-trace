@@ -191,11 +191,13 @@ class TestParseYaml(unittest.TestCase):
                     _parse_yaml(f"workspaces:\n  - name: prod\n{line}\n"
                                 "  - user: alice\n    role: admin\n")
 
-    def _assert_refused(self, message: str, cases: dict[str, tuple[int, str]]) -> None:
+    def _assert_refused(self, message: str, cases: dict[str, tuple[int, str]],
+                        section: str = "rbac") -> None:
         for name, (number, block) in cases.items():
             with self.subTest(name):
-                with self.assertRaisesRegex(ConfigError, f"^line {number}: {message} in rbac$"):
-                    _parse_yaml("rbac:\n" + block)
+                with self.assertRaisesRegex(ConfigError,
+                                            f"^line {number}: {message} in {section}$"):
+                    _parse_yaml(f"{section}:\n" + block)
 
     def test_value_without_its_closing_quote_is_refused(self):
         self._assert_refused("expected the closing quote at the end of the value", {
@@ -208,6 +210,9 @@ class TestParseYaml(unittest.TestCase):
             "escaped quote at the end": (2, '  - user: "alice\\"\n    role: admin\n'),
             "text after the quote": (2, '  - user: "alice" bob\n    role: admin\n'),
         })
+        self._assert_refused("expected the closing quote at the end of the value", {
+            "double quote": (3, '  - name: ci\n    team: "backend\n'),
+        }, section="identities")
 
     def test_anchor_or_alias_value_is_refused(self):
         self._assert_refused("anchors, aliases, tags and '<<' are not supported", {
@@ -215,13 +220,20 @@ class TestParseYaml(unittest.TestCase):
             "anchor": (3, "  - user: alice\n    role: &r admin\n"),
             "merged alias": (3, "  - user: alice\n    <<: *defaults\n"),
             "merged map": (3, "  - user: alice\n    <<: {role: admin}\n"),
+            "space before the colon": (3, "  - user: alice\n    << : {role: admin}\n"),
         })
+        self._assert_refused("anchors, aliases, tags and '<<' are not supported", {
+            "anchor": (2, "  - name: &w prod\n"),
+        }, section="workspaces")
 
     def test_tag_value_is_refused(self):
         self._assert_refused("anchors, aliases, tags and '<<' are not supported", {
             "core tag": (2, "  - user: !!str alice\n    role: admin\n"),
             "local tag": (3, "  - user: alice\n    role: !role admin\n"),
         })
+        self._assert_refused("anchors, aliases, tags and '<<' are not supported", {
+            "core tag": (3, "  - team: backend\n    monthly: !!float 500\n"),
+        }, section="team_budgets")
 
     def test_quotes_and_indicators_in_a_valid_value_are_kept(self):
         for value, expected in (
@@ -234,6 +246,35 @@ class TestParseYaml(unittest.TestCase):
             with self.subTest(value):
                 self.assertEqual(_parse_yaml(f"rbac:\n  - user: {value}\n    role: admin\n"),
                                  {"rbac": [{"user": expected, "role": "admin"}]})
+
+    def test_top_level_value_without_its_closing_quote_is_refused(self):
+        rbac = "rbac:\n  - user: bob\n    role: admin\n"
+        for name, (number, yaml) in {
+            "closed in a later block": (1, f'note: "see\n{rbac}retention: "\n'),
+            "never closed": (1, f'version: "1\n{rbac}'),
+            "single quote": (1, f"note: 'see\n{rbac}retention: '\n"),
+            "after a section": (4, f'{rbac}note: "see\n'),
+            "closed on the next line": (1, f'note: "see\n  docs"\n{rbac}'),
+            "text after the quote": (1, f'note: "see" docs\n{rbac}'),
+            "escaped quote at the end": (1, f'note: "see\\"\n{rbac}end: x"\n'),
+        }.items():
+            with self.subTest(name):
+                with self.assertRaisesRegex(
+                    ConfigError,
+                    f"^line {number}: expected the closing quote at the end of the value$",
+                ):
+                    _parse_yaml(yaml)
+
+    def test_valid_top_level_values_are_kept(self):
+        for value, expected in (
+            ('"1"', "1"), ("'see #2'  # note", "see #2"), ('""', ""), ("o'brien", "o'brien"),
+            ("&defaults", "&defaults"), ("'it''s'", "it''s"),
+        ):
+            with self.subTest(value):
+                self.assertEqual(
+                    _parse_yaml(f"note: {value}\nrbac:\n  - user: bob\n    role: viewer\n"),
+                    {"note": expected, "rbac": [{"user": "bob", "role": "viewer"}]},
+                )
 
     def test_bare_dash_starts_a_new_item(self):
         yaml = "rbac:\n  - user: alice\n    role: admin\n  -\n    user: bob\n"
@@ -503,6 +544,25 @@ class TestCLIApply(unittest.TestCase):
         self.assertIn("+2 added", out)
         self.assertIn("prod", list_workspaces(self._tmp))
         self.assertEqual(RBACStore(self._tmp).get_role("alice@example.com"), "admin")
+
+    def test_unclosed_top_level_quote_applies_nothing_and_exits_1(self):
+        # YAML reads the first config as one note string without an rbac key,
+        # and refuses the second, but apply made bob an admin and exited 0.
+        cfg_file = Path(self._tmp) / "config.yaml"
+        store = Path(self._tmp) / "store"
+        store.mkdir()
+        args = {"config": str(cfg_file), "server": "", "auth_key": "",
+                "dry_run": False, "dir": str(store)}
+        rbac = "rbac:\n  - user: bob\n    role: admin\n"
+        for text in (f'note: "see\n{rbac}retention: "\n', f'version: "1\n{rbac}'):
+            cfg_file.write_text(text)
+            for cmd in (cmd_apply, cmd_config_diff):
+                with self.subTest(cmd.__name__, text=text):
+                    with mock.patch("sys.stderr", new_callable=StringIO) as err:
+                        rc, out = _run(cmd, args)
+                    self.assertEqual((rc, out), (1, ""))
+                    self.assertIn(f"Invalid config {cfg_file}: line 1: ", err.getvalue())
+                    self.assertEqual(list(store.iterdir()), [])
 
     def test_refused_line_applies_nothing_and_exits_1(self):
         cfg_file = Path(self._tmp) / "config.yaml"
