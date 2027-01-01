@@ -120,11 +120,13 @@ class LineBreakError(ValueError):
 def config_lines(text: str) -> list[str]:
     """Split *text* into lines where YAML ends one: at CRLF, CR or LF only.
 
-    Unlike str.splitlines(), the other characters that it ends a line at stay
-    in the line as text, and a file that ends with a line end gives a last
-    empty line.
+    A byte order mark at the start of *text*, which editors such as Notepad
+    write, is dropped, as YAML readers drop it, so the first key reads as
+    itself. One anywhere else stays as text. Unlike str.splitlines(), the
+    other characters that it ends a line at stay in the line as text, and a
+    file that ends with a line end gives a last empty line.
     """
-    return _LINE_END.split(text)
+    return _LINE_END.split(text.removeprefix("\ufeff"))
 
 
 def strict_config_lines(text: str) -> list[str]:

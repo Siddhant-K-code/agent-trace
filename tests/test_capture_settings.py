@@ -198,6 +198,20 @@ class TestConfigLines(unittest.TestCase):
                     strict_config_lines(f"a: 1\nb: 2 # x{chr(code)}")
                 self.assertEqual(caught.exception.number, 2)
 
+    def test_a_byte_order_mark_is_dropped_only_at_the_start(self):
+        # Before, a mark kept the first key from reading as itself, so a
+        # reader skipped a first-line review: or retention: block.
+        bom = chr(0xFEFF)
+        self.assertEqual(config_lines(f"{bom}review:\r\n  fail_on: none\n"),
+                         ["review:", "  fail_on: none", ""])
+        self.assertEqual(config_lines(bom), [""])
+        self.assertEqual(config_lines(f"{bom}{bom}a\n{bom}b"), [f"{bom}a", f"{bom}b"])
+        self.assertEqual(strict_config_lines(f"{bom}a: 1\rb: 2"), ["a: 1", "b: 2"])
+        # A refusal still counts lines from the first.
+        with self.assertRaises(LineBreakError) as caught:
+            strict_config_lines(f"{bom}a: 1 # x{chr(0x2028)}b: 2\n")
+        self.assertEqual(caught.exception.number, 1)
+
     def test_other_characters_are_not_refused(self):
         # A tab, a byte order mark, other controls and a no-break space are
         # not line ends to str.splitlines(); other checks handle them.

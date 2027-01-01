@@ -129,6 +129,13 @@ class TestParseSimpleYaml(unittest.TestCase):
                         f"line 2: remove the U+{code:04X} character; {why}",
                     )
 
+    def test_byte_order_mark_before_the_first_key(self):
+        # The mark made the first key read as U+FEFF then retention, so
+        # from_dict found no retention block and the floor was 0.
+        text = chr(0xFEFF) + "retention:\r\n  min_age_days: 7\r\n"
+        self.assertEqual(_parse_simple_yaml(text), {"retention": {"min_age_days": 7}})
+        self.assertEqual(RetentionConfig.from_dict(_parse_simple_yaml(text)).min_age_days, 7)
+
     def test_crlf_cr_and_lf_each_end_a_line(self):
         for end in ("\r\n", "\r", "\n"):
             with self.subTest(end=repr(end)):

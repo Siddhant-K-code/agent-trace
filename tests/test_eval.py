@@ -769,6 +769,15 @@ class TestEvalConfig(unittest.TestCase):
             )
             self.assertEqual(load_config(path), EvalConfig.default())
 
+    def test_byte_order_mark_before_the_first_key(self):
+        # The mark made the first key read as U+FEFF then thresholds, so the
+        # block was skipped and the default pass threshold of 0.85 applied.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ".agent-evals.yaml"
+            path.write_bytes(b"\xef\xbb\xbfthresholds:\r\n  pass: 0.95\r\n  warn: 0.9\r\n")
+            config = load_config(path)
+            self.assertEqual((config.pass_threshold, config.warn_threshold), (0.95, 0.9))
+
     def test_crlf_and_cr_end_lines(self):
         for end in (b"\r\n", b"\r"):
             with self.subTest(end=end), tempfile.TemporaryDirectory() as tmp:

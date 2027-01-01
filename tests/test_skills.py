@@ -934,6 +934,42 @@ class TestInvocationFrontmatter(SkillsTestBase):
                 self.assertTrue(definition.model_invocable)
                 self.assertTrue(definition.user_invocable)
 
+    def _catalog_with(self, folder, text):
+        skill_dir = self.skills_root / folder
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_bytes(text.encode("utf-8"))
+        return discover_skills(self.repo, user_dirs=()).skills
+
+    def test_line_break_in_frontmatter_stays_in_its_line(self):
+        # str.splitlines() ended the line at each of these, so the report
+        # listed the skill as user-only and named it other.
+        for code in (0x0B, 0x0C, 0x1C, 0x1D, 0x1E, 0x85, 0x2028, 0x2029):
+            with self.subTest(character=f"U+{code:04X}"):
+                folder = f"folder-{code:x}"
+                skills = self._catalog_with(folder, (
+                    f"---\ndescription: Ask questions{chr(code)}disable-model-invocation: true\n"
+                    f"tagline: short{chr(code)}name: other\nname: {folder}-skill\n---\nBody\n"
+                ))
+                self.assertNotIn("other", set(skills))
+                definition = skills[f"{folder}-skill"]
+                self.assertTrue(definition.model_invocable)
+                self.assertEqual(definition.description, "Ask questions disable-model-invocation: true")
+
+    def test_byte_order_mark_before_the_frontmatter(self):
+        # The mark kept the first line from reading as ---, so the name, the
+        # description and disable-model-invocation were all skipped.
+        for end in ("\n", "\r\n"):
+            with self.subTest(end=repr(end)):
+                folder = f"folder-{len(end)}"
+                skills = self._catalog_with(folder, chr(0xFEFF) + end.join((
+                    "---", f"name: {folder}-skill", "description: Ask questions",
+                    "disable-model-invocation: true", "---", "Body", "",
+                )))
+                self.assertNotIn(folder, set(skills))
+                definition = skills[f"{folder}-skill"]
+                self.assertFalse(definition.model_invocable)
+                self.assertEqual(definition.description, "Ask questions")
+
     def test_defaults_and_summary_fields(self):
         catalog = discover_skills(self.repo, user_dirs=())
         summary = catalog.skills["deploy-check"].summary()

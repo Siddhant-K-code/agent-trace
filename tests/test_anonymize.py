@@ -671,6 +671,15 @@ class TestParseCustomRules(unittest.TestCase):
                     [("acme-[0-9]+", "<REDACTED>"), ("secret-[a-z]+", "<SECRET>")],
                 )
 
+    def test_byte_order_mark_before_rules_keeps_them(self):
+        # The mark made "rules:" read as another top-level key, so every
+        # custom rule was dropped.
+        yaml = chr(0xFEFF) + "rules:\r\n  - pattern: 'acme-[0-9]+'\r\n    replacement: '<ACME>'\r\n"
+        self.assertEqual(
+            [(r.pattern.pattern, r.replacement) for r in _parse_custom_rules(yaml)],
+            [("acme-[0-9]+", "<ACME>")],
+        )
+
     def test_crlf_cr_and_lf_each_end_a_line(self):
         for end in ("\r\n", "\r", "\n"):
             with self.subTest(end=repr(end)):

@@ -30,6 +30,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable, TextIO
 
+from .capture_settings import config_lines
 from .cost import parse_since
 from .event_data import (
     EDIT_TOOLS as _EDIT_TOOLS,
@@ -365,8 +366,15 @@ def _display_path(path: str) -> str:
 
 
 def _frontmatter_name(text: str) -> str:
-    lines = text.splitlines()
-    if not lines or lines[0].strip() != "---":
+    """Return the ``name`` in the frontmatter of SKILL.md *text*, or ``""``.
+
+    Lines end only at CRLF, CR or LF, as in YAML, and a byte order mark
+    before the first ``---`` is dropped. Another character str.splitlines()
+    ends a line at, such as U+2028 in a description, stays in its line as
+    text, so it cannot start a key.
+    """
+    lines = config_lines(text)
+    if lines[0].strip() != "---":
         return ""
     for line in lines[1:]:
         if line.strip() == "---":
@@ -385,8 +393,8 @@ def _split_frontmatter(text: str) -> tuple[list[str], list[str]]:
 
     Frontmatter without a closing ``---`` runs to the end, leaving no body.
     """
-    lines = text.splitlines()
-    if not lines or lines[0].strip() != "---":
+    lines = config_lines(text)
+    if lines[0].strip() != "---":
         return [], lines
     for index in range(1, len(lines)):
         if lines[index].strip() == "---":
