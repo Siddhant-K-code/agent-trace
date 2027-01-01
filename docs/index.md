@@ -114,6 +114,11 @@ Provider guides:
   boundaries.
 - [Product telemetry](telemetry.md): what the CLI and editor extension send,
   when sending starts, and how to turn it off.
+- To stop every request the CLI makes on its own, set `DO_NOT_TRACK=1`: it
+  turns off [product telemetry](telemetry.md#user-controls) and the
+  [new version check](commands.md#new-version-notice). Hooks upload traces
+  only after you [turn on uploads](setup.md#upload-sessions-across-repositories)
+  or set `AGENT_STRACE_ENDPOINT`.
 
 ## Labs
 
