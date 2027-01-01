@@ -102,7 +102,8 @@ class _HistoryError(Exception):
 
 
 def _git_bytes(cwd: str, *args: str, stdin: bytes | None = None) -> bytes:
-    result = _run_git(["--no-replace-objects", *args], cwd=cwd, stdin=stdin)
+    # Without the setting, git runs the program that the clone's config names.
+    result = _run_git(["-c", "core.fsmonitor=false", "--no-replace-objects", *args], cwd=cwd, stdin=stdin)
     if result is None or result.returncode != 0:
         raise _HistoryError
     return result.stdout

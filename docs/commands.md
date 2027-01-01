@@ -3027,12 +3027,14 @@ its comments follow a redirect only to the same scheme, host and port.
 
 ### `export`
 ```
-agent-strace export <session-id> [--format json|csv|ndjson|otlp|otlp-genai|temporal|eu-ai-act|ocsf|aw-session|autofa|atif]
+agent-strace export <session-id> [--format json|csv|ndjson|otlp|otlp-genai|temporal|eu-ai-act|ocsf|aw-session|autofa|atif|task]
                     [--endpoint URL] [--header 'NAME: VALUE'] [--service-name NAME]
                     [--protocol http/json|http/protobuf] [--agent-id ID]
                     [--include-subagents] [--anonymize] [--anonymize-config FILE | --relative-tags FILE]
                     [--dry-run] [--label pass|fail]
                     [--label-from review] [--output FILE]
+agent-strace export <session-id> --format task --commits RANGE [--include-prompt]
+                    [--split] [--output FILE]
 agent-strace export --format eu-ai-act --all [--since DURATION_OR_DATE]
                     [--until DURATION_OR_DATE] [--output FILE]
 agent-strace export [<session-id> | --since Nd] [--scores] [--metrics]
@@ -3144,6 +3146,55 @@ refused. Check a document with the official validator,
 ```
 agent-strace export <session-id> --format atif --output session.atif.jsonl
 ```
+
+`--format task` writes the session as a task that someone can run again, for
+example against another model or instruction file. It is one JSON line in the
+layout of public task sets such as [SWE-smith](https://arxiv.org/abs/2504.21798),
+to `--output` or to stdout. Run it in a clone that has the session's start
+commit and the range:
+
+```
+agent-strace export <session-id> --format task --commits origin/main..HEAD --include-prompt >> tasks.jsonl
+```
+
+**The line holds the reference patch and the test patch.** Do not put it
+anywhere the agent that is replayed can read it. `--split` with `--output
+task.jsonl` writes two files instead: `task.jsonl` is safe to show the agent, and
+`task.grading.jsonl` is for the grader only. Both have the `instance_id`. Each
+run replaces both files, so give every session its own `--output` and join the
+files afterwards.
+
+| Field | With `--split` | Contents |
+|---|---|---|
+| `schema_version` | both | `agent-strace-task/0`. The fields may still change |
+| `instance_id` | both | the session ID |
+| `repo` | task | `owner/name` from the recorded remote |
+| `base_commit` | task | the full ID of the commit the session started on |
+| `created_at` | task | when the session started |
+| `problem_statement` | task | the first prompt, with `--include-prompt`. Without it the field is empty and `problem_statement_reason` says why, because a prompt can hold private text |
+| `environment` | task | `runners` (labels such as `pytest`, never the command), `agent`, `agent_version`, `models` and `instructions`: the `kind`, `scope`, `path` and `digest` of each instruction file in the [recorded setup](#recorded-setup) |
+| `patch`, `test_patch` | grading | git's diff of `--commits`, with the test files apart from the rest |
+| `FAIL_TO_PASS` | grading | the tests that failed before the session's first edit and passed in its last run |
+| `PASS_TO_PASS` | grading | the tests that passed in both |
+| `outcome` | grading | what became of the session's lines in the 14 days after merge, as [`cognitive-debt`](cognitive-debt.md) finds it from the local clone: `state` is `reverted`, `fixed`, `rewritten` or `untouched`. `null` when that is not known |
+
+- `--commits` is required, because a diff rebuilt from recorded edits misses
+  what a shell command changed. The diff starts where the range's branch left
+  the other side, as in a pull request. That must be the commit the session
+  started on, so that `base_commit` with both patches is the end of the range.
+  Any other range is refused, and the error names the one that works, if any.
+- The tests come from the session's own runs of pytest, `go test`, jest or
+  vitest, and need output that names each test, such as `pytest -v` or
+  `pytest -rA`. They are not run again, so an edit after the last run, or in
+  the range but not in the session, is not covered.
+- A session is refused, with the reason, when it has no named results from
+  before its first edit (`no_baseline`), when no test went from failing to
+  passing, or when the start commit is not in the clone.
+- Uncommitted changes that were there when the session started are not in
+  `base_commit`.
+- The patch is the content of the repository. It is not redacted. Changed files
+  that can hold secrets, such as `.env`, are listed on stderr, so check them
+  before you share the task.
 
 `--format otlp-genai` writes OTLP/HTTP JSON that follows the OpenTelemetry
 GenAI semantic conventions, with additive OpenInference attributes: an

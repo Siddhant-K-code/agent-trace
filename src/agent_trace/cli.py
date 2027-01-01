@@ -988,6 +988,66 @@ def _export_autofa(
     return 0
 
 
+def _export_task_flags_not_used(args: argparse.Namespace) -> str | None:
+    """Return why export would ignore or cannot use the flags of --format task, or None."""
+    given = [
+        flag for flag, name in (("--commits", "commits"), ("--split", "split"), ("--include-prompt", "include_prompt"))
+        if getattr(args, name, None)
+    ]
+    if getattr(args, "format", "") != "task":
+        return f"{given[0]} is used only with --format task" if given else None
+    if "--commits" not in given:
+        return (
+            "--format task needs --commits RANGE, such as origin/main..HEAD: the reference patch is "
+            "git's diff of that range, since recorded edits miss what a shell command changed"
+        )
+    if "--split" in given and not getattr(args, "output", ""):
+        return "--split needs --output FILE: the grading file is written next to it"
+    return None
+
+
+def _export_task(
+    args: argparse.Namespace, store: TraceStore, session_id: str, events: list[TraceEvent],
+) -> int:
+    """Write the session as one task row, to --output or stdout, or as two files with --split."""
+    from .task_export import TaskExportError, grading_path_for, session_to_task, split_row, task_line
+
+    require_object_event_data(events, session_id=session_id)
+    try:
+        row, summary = session_to_task(
+            store, session_id, events, store.load_meta(session_id), args.commits,
+            include_prompt=args.include_prompt,
+        )
+    except TaskExportError as exc:
+        sys.stderr.write(f"Error: {session_id} cannot be exported as a task: {exc}\n")
+        return 1
+    output_path = args.output
+    if not output_path:
+        sys.stdout.write(task_line(row))
+        sys.stderr.write("Task written to stdout. It holds the reference patch\n" + summary)
+        return 0
+    outputs = {output_path: row}
+    if args.split:
+        # The grader's file first, so a task file is never there without it.
+        task, grading = split_row(row)
+        outputs = {grading_path_for(output_path): grading, output_path: task}
+    for path, part in outputs.items():
+        try:
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(task_line(part))
+        except OSError as exc:
+            sys.stderr.write(f"Error: cannot write {path}: {exc.strerror or exc}\n")
+            return 1
+    if args.split:
+        sys.stderr.write(
+            f"Task written to {output_path}, and its reference patch and tests to {grading_path_for(output_path)}\n"
+        )
+    else:
+        sys.stderr.write(f"Task written to {output_path}. It holds the reference patch\n")
+    sys.stderr.write(summary)
+    return 0
+
+
 def _export_ocsf(
     args: argparse.Namespace, store: TraceStore, session_id: str, events: list[TraceEvent],
     *, anonymize: bool,
@@ -1071,7 +1131,7 @@ def _export_atif(
 
 
 def cmd_export(args: argparse.Namespace) -> int:
-    """Export a session to JSON, CSV, OTLP, OCSF, ATIF, a gh-aw aw_session file or an AutoFA row."""
+    """Export a session to JSON, CSV, OTLP, OCSF, ATIF, a gh-aw aw_session file, an AutoFA row or a task."""
     # Check --endpoint, --header, --protocol, --agent-id and the window
     # flags before routing and before anything is read or written, so a bad
     # value costs one line and exit status 1.
@@ -1108,6 +1168,10 @@ def cmd_export(args: argparse.Namespace) -> int:
     if getattr(args, "label", None) is not None and getattr(args, "label_from", None) is not None:
         sys.stderr.write("--label and --label-from cannot be used together\n")
         return 1
+    problem = _export_task_flags_not_used(args)
+    if problem:
+        sys.stderr.write(f"{problem}\n")
+        return 1
 
     # Route to Langfuse/OTLP export when --scores, --metrics, or --backend is set
     if getattr(args, "scores", False) or getattr(args, "metrics", False) or getattr(args, "backend", None):
@@ -1121,7 +1185,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         and not getattr(args, "dry_run", False)
     )
     if anonymize and not anonymize_here:
-        if getattr(args, "format", "") in ("aw-session", "autofa"):
+        if getattr(args, "format", "") in ("aw-session", "autofa", "task"):
             sys.stderr.write(
                 f"--anonymize is not used with --format {args.format}; "
                 "it writes anonymized JSON only\n"
@@ -1156,6 +1220,8 @@ def cmd_export(args: argparse.Namespace) -> int:
         return _export_aw_session(args, store, session_id, events)
     if args.format == "autofa":
         return _export_autofa(args, store, session_id, events)
+    if args.format == "task":
+        return _export_task(args, store, session_id, events)
     if args.format == "ocsf":
         return _export_ocsf(args, store, session_id, events, anonymize=anonymize_here)
     if args.format == "atif":
@@ -3251,14 +3317,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_export = sub.add_parser("export", help="export a session")
     p_export.add_argument("session_id", nargs="?", help="session ID or prefix")
     p_export.add_argument("--format", choices=["json", "csv", "ndjson", "otlp", "otlp-genai", "temporal", "eu-ai-act",
-                                               "ocsf", "aw-session", "autofa", "atif"],
+                                               "ocsf", "aw-session", "autofa", "atif", "task"],
                           default="json",
                           help="output format (temporal preserves an upstream activity parent span; ocsf "
                                "writes commands, file changes and tool calls as OCSF 1.10.0 JSON lines "
                                "for a SIEM; aw-session "
                                "writes a gh-aw Unified Agent Session file for gh aw graders run; autofa, "
                                "experimental, writes one row of NVIDIA AutoFA's trajectory JSONL; atif "
-                               "writes an ATIF v2.0 trajectories document, .atif.jsonl)")
+                               "writes an ATIF v2.0 trajectories document, .atif.jsonl; task writes a "
+                               "task to run again, with its base commit, reference patch and tests)")
     p_export.add_argument("--label", choices=["pass", "fail"], default=None,
                           help="with --format autofa: the session's outcome, written as is_correct and "
                                "reward (pass is true and 1.0, fail is false and 0.0); without it AutoFA "
@@ -3270,6 +3337,15 @@ def build_parser() -> argparse.ArgumentParser:
                                "recorded); a pass means the session's evidence held up, not that the code "
                                "is right; checks go to a side file keyed by problem_id because AutoFA "
                                "drops unknown row fields; cannot be combined with --label")
+    p_export.add_argument("--commits", default="", metavar="RANGE",
+                          help="with --format task: the revision range whose diff is the reference patch, "
+                               "such as origin/main..HEAD, read in the current directory's clone (required)")
+    p_export.add_argument("--split", action="store_true",
+                          help="with --format task: write what the agent may see to --output, and the "
+                               "reference patch and tests to a .grading.jsonl file next to it")
+    p_export.add_argument("--include-prompt", dest="include_prompt", action="store_true",
+                          help="with --format task: add the first prompt as the problem statement; without "
+                               "it the field is empty, because a prompt can hold private text")
     p_export.add_argument("--endpoint",
                           help="OTLP/HTTP collector base URL for --format otlp, otlp-genai or temporal; "
                                "spans are POSTed to its /v1/traces path (e.g. http://localhost:4318)")
@@ -3326,8 +3402,8 @@ def build_parser() -> argparse.ArgumentParser:
                           help="use local JSON rules to number repeated identifiers within one "
                                "export (requires --anonymize with --format json)")
     p_export.add_argument("--output", "-o", default="", metavar="FILE",
-                          help="write the export to FILE (json, csv, ndjson, eu-ai-act, ocsf, aw-session, autofa and atif "
-                               "default to stdout; "
+                          help="write the export to FILE (json, csv, ndjson, eu-ai-act, ocsf, aw-session, autofa, atif "
+                               "and task default to stdout; "
                                "otlp, otlp-genai and temporal without --endpoint, and --anonymize, "
                                "default to a file named from the session ID)")
     p_export.add_argument("--dry-run", action="store_true",
