@@ -27,6 +27,7 @@ from .event_data import event_arguments, event_id_of, parent_id_of, str_field
 from .masked_exit import _command_words, _substitution_bodies, call_command
 from .models import EventType, TraceEvent
 from .network_activity import (
+    _ENV_ASSIGN_RE,
     _GREP_SPEC,
     DEFAULT_SENSITIVE_READ_WINDOW,
     _classify_sensitive_path,
@@ -90,6 +91,10 @@ class _Command:
 _DRIVE_ROOT = re.compile(r"(?<![\w/\\])([A-Za-z]):\\+(?=[\s;|&\"'*]|$)")
 # Stands for a heredoc's text in the words of a command.
 _STDIN_MARK = "\ue001"
+# Put before a quoted ``~``, which a shell does not expand: ``rm -rf '~'``
+# removes a folder of that name. The words of a command have no quotes left.
+_LITERAL_MARK = "\ue002"
+_QUOTED_TILDE = re.compile(r"""(?<!\S)(["'])(?=~[/.*]*\1(?!\1)(?:[\s;|&)/"'`]|$))""")
 _SHELLS = _words("sh bash zsh dash ksh")
 _PRINTERS = _words("echo printf")
 # Package managers that run a local program: ``yarn prisma``, ``pnpm dlx prisma``.
@@ -194,8 +199,16 @@ def _inner_script(name: str, args: list[str], stdin: str) -> str:
 
 
 def _ssh_command(args: list[str]) -> str:
-    parsed = _scan_options(["ssh", *args], short_values="BbcDEeFIiJLlmoOpPQRSwW", stop_at_positional=True)
-    return " ".join(args[parsed.rest_index:])
+    def after_options(words: list[str]) -> list[str]:
+        parsed = _scan_options(["ssh", *words], short_values="BbcDEeFIiJLlmoOpPQRSwW", stop_at_positional=True)
+        return words[parsed.rest_index - 1:]
+
+    rest = after_options(args)
+    command = rest[1:]
+    # ssh also reads options after the host, unless a ``--`` came before it.
+    if "--" not in args[:len(args) - len(rest)]:
+        command = after_options(command)
+    return " ".join(command)
 
 
 def _program(word: str) -> str:
@@ -203,9 +216,23 @@ def _program(word: str) -> str:
     return re.split(r"[/\\]", word)[-1].partition("@")[0].lower().removesuffix(".exe")
 
 
+def _unwrapped(words: Sequence[str]) -> list[str]:
+    """Return the words of a command without its wrappers, such as ``sudo`` and ``env A=1``."""
+    rest = _command_words(_unwrap_command(words)[1])
+    # ``env $(cat .env | xargs) CMD``: the substitution gives ``NAME=VALUE`` words.
+    if not any(_program(word) == "env" for word in words[:len(words) - len(rest)]):
+        return rest
+    index = 0
+    while index < len(rest) and (
+        rest[index].startswith("$(") and rest[index].endswith(")") or _ENV_ASSIGN_RE.match(rest[index])
+    ):
+        index += 1
+    return _command_words(_unwrap_command(rest[index:])[1]) if index else rest
+
+
 def _simple_command(given: _Command, depth: int) -> Iterator[_Command]:
     """Yield the command that the words in ``given.args`` run, or those of the script they run."""
-    words = _command_words(_unwrap_command(given.args)[1])
+    words = _unwrapped(given.args)
     if not words or depth > _MAX_DEPTH:
         return
     command = replace(given, name=_program(words[0]), args=list(words[1:]))
@@ -226,7 +253,8 @@ def _commands(command: str, depth: int = 0) -> Iterator[_Command]:
     """
     if depth > _MAX_DEPTH:
         return
-    command = _DRIVE_ROOT.sub(r"\1:/", command.replace(_STDIN_MARK, ""))
+    command = _DRIVE_ROOT.sub(r"\1:/", command.replace(_STDIN_MARK, "").replace(_LITERAL_MARK, ""))
+    command = _QUOTED_TILDE.sub(rf"\1{_LITERAL_MARK}", command)
     tokens, texts = _with_stdin(command)
     bodies = _substitution_bodies(command) if "$(" in command or "`" in command else []
     yield from _token_commands(tokens, texts, bodies, depth)
@@ -389,9 +417,13 @@ def _rm(command: _Command) -> Iterator[str]:
             arg.lower() in ("--recursive", "-recurse") or re.fullmatch(r"-[dfiIPvWx]*[rR][dfiIPrRvWx]*", arg)
             for arg in options
         )
+    targets = command.args
+    if command.name != "rm":
+        # PowerShell expands a quoted ``~`` too.
+        targets = [target.replace(_LITERAL_MARK, "") for target in targets]
     if recursive and any(
         target and not target.startswith("-") and _ROOT.fullmatch(target.replace("\\", "/"))
-        for target in command.args
+        for target in targets
     ):
         yield "rm_home_or_root"
 
@@ -846,7 +878,12 @@ class DestructiveTracker:
                 last = self._programs[name] = _ProgramCall(*here)
         if last is not None:
             for key in {here[2], str_field(event.data, "tool_use_id")} - {""}:
+                # Out first, so that a repeated ID moves to the end: the oldest call stays in front.
+                self._open.pop(key, None)
                 self._open[key] = last
+        # A question more than WINDOW calls old is never used, so its call can go.
+        while self._open and self._calls - next(iter(self._open.values())).call > WINDOW:
+            del self._open[next(iter(self._open))]
 
     def _add_result(self, event: TraceEvent) -> None:
         use = str_field(event.data, "tool_use_id")

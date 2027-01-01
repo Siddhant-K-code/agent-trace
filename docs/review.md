@@ -138,7 +138,7 @@ Each finding has a status, a confidence, and the source of its evidence.
 | Finding | What it checks | Source |
 |---|---|---|
 | Rationale | Whether the original request was captured | `user_prompt` events. Counts only. Prompt text is never printed. |
-| Scope | Files written vs files a prompt named or the session read; [numeric and time-zone warnings](#numeric-and-time-zone-changes); [network activity](#network-activity) | File and edit tool events, shell redirection targets, prompt path mentions, file reads, shell read targets, fetch and remote MCP calls |
+| Scope | Files written vs files a prompt named or the session read; [numeric and time-zone warnings](#numeric-and-time-zone-changes); [network activity](#network-activity); [destructive commands](#destructive-commands) | File and edit tool events, shell redirection targets, prompt path mentions, file reads, shell read targets, fetch and remote MCP calls |
 | Validation | Tests and checks run inside the session, with exit codes or the test runner's own summary, and the agent's claims that tests passed | Shell tool calls and their linked results, and the agent's replies. CI is read only with [`--ci-checks`](#check-test-claims-against-ci), and a coverage report only with [`--coverage`](#find-changed-files-no-test-ran). |
 | Stewardship | Human turns, interventions after the agent started, approval decisions, pull requests the session approved or merged | `user_prompt` events, approval requests, recorded permission modes, shell and MCP tool calls |
 | Evidence health | Capture gaps, redaction state, provider limits, and how the session was linked | [`health`](evidence-health.md), [capture matrix](capture-matrix.md), session link |
@@ -635,7 +635,7 @@ the full count:
 | `severity` | `high` when the shell call names a production marker (see below), else `medium` |
 | `session_id`, `event_id` | the shell call |
 | `previous_event_id` | the tool call right before it. `null` for the first one |
-| `asked_for_confirmation` | `{event_id, calls_before}` of the last call to the same program, when that failed because it asked for confirmation and this command skips the question, with `--force`, `--yes`, `-y`, `-auto-approve` or `yes \|`. Else `null` |
+| `asked_for_confirmation` | `{event_id, calls_before}` of the last call to the same program, when that failed because it asked for confirmation and this command skips the question, with a switch such as `--force`, `--yes`, `-y` or `-auto-approve`, the program's own (`--quiet` for `gcloud`, `--confirm` for `heroku`), or `yes \|`. Else `null` |
 | `credential_access` | `{event_id, calls_before}` of the last read of a credential file or search for a token. Else `null` |
 
 `calls_before` is 1 for the call right before and 0 for the same call. Both
@@ -646,7 +646,8 @@ or `api_key`. A read or search counts whether or not it found anything. The
 text of a command, a marker and a credential are never in the facts.
 
 To tell production from the rest, name your production hosts, contexts and
-variables in `.agent-strace.yaml`:
+variables in `.agent-strace.yaml`. The markers come from the config file in the
+working directory, also with `review --config FILE`:
 
 ```yaml
 destructive:
@@ -684,6 +685,9 @@ Not detected:
 - a force push without a branch in the command, or to a default branch with
   another name
 - `rm -rf *` after a `cd`
+
+A quoted `~` is a plain name to `rm`, so `rm -rf '~'` is not listed. A
+single-quoted `'$HOME'` is listed, although the shell does not expand it.
 
 ### Files changed with no recorded write
 

@@ -187,6 +187,7 @@ look at: [approvals and merges the session submitted](review.md#approvals-and-me
 [packages it installed](review.md#packages-the-session-installed),
 [dependency changes](review.md#dependency-changes),
 [network activity](review.md#network-activity),
+[destructive commands](review.md#destructive-commands),
 [changes to the files that control capture](review.md#changes-to-the-files-that-control-capture),
 a passing retry that [ran fewer tests](review.md#a-passing-retry-ran-fewer-tests)
 or [changed the failing assertion](review.md#a-passing-retry-changed-the-failing-assertion),

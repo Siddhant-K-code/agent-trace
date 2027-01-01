@@ -15,13 +15,14 @@ from agent_trace.audit import audit_session, cmd_audit, format_audit
 from agent_trace.destructive import (
     MAX_MARKERS,
     WINDOW,
+    DestructiveTracker,
     destructive_actions,
     destructive_commands,
     load_production_markers,
 )
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.reviewability import (
-    LinkedSession, Threshold, build_report, format_text, render_markdown,
+    MAX_LISTED, LinkedSession, Threshold, build_report, format_text, render_markdown,
 )
 from agent_trace.shell_split import heredoc_bodies, strip_heredocs
 from agent_trace.store import TraceStore
@@ -132,7 +133,13 @@ class TestRules(unittest.TestCase):
             "rm_home_or_root", "rm -rf ~", "sudo rm -rf /", 'rm -fr "$HOME"/*', "rm -r -f ${HOME}/",
             "rm --recursive /home/me", "rm -rf ./build ~ /tmp/x", "rm -rf C:\\", 'rm -rf "C:\\"',
             "Remove-Item -Recurse -Force C:\\*", "rd /s /q D:\\", "ssh host 'rm -rf ~'",
-            "bash <<EOF\nrm -rf /\nEOF",
+            "bash <<EOF\nrm -rf /\nEOF", "rm -rf '~' ~", "rm -rf '/'", "ssh host rm -rf '~'",
+            "Remove-Item -Recurse '~'", "bash -c 'rm -rf '~''", "rm -rf '$HOME'",
+        )
+        # A quoted ``~`` is a folder of that name.
+        self._check(
+            "", "rm -rf '~'", 'rm -rf "~"', "rm -rf '~/'", "rm -rf '~'/*", "rm -rf ./~", "cd web; rm -rf '~'; ls",
+            "bash -c \"rm -rf '~'\"", "bash -c 'rm -rf \"~\"'", "ssh host \"rm -rf '~'\"",
         )
         self._check(
             "", "rm -rf build", "rm -rf ~/project/build", 'rm -rf "$HOME/.cache/x"', "rm ~/x", "rm -rf /tmp/x",
@@ -177,6 +184,10 @@ class TestRules(unittest.TestCase):
             'bash -euo pipefail -c "terraform destroy"', 'eval "terraform destroy"', "doas terraform destroy",
             "su deploy -c 'terraform destroy'", "aws-vault exec prod -- terraform destroy",
             "docker --context prod exec -it tools terraform destroy", 'cmd /c "terraform destroy"',
+            "ssh prod terraform destroy", "ssh prod -- terraform destroy", "ssh prod -t terraform destroy",
+            "ssh -p 22 prod -i key -- terraform destroy", "ssh -- prod terraform destroy",
+            "env $(cat .env | xargs) terraform destroy", 'env "$(cat .env)" A=1 terraform destroy',
+            "sudo env -i $(cat a) $(cat b) terraform destroy",
             "docker compose -f x.yml exec -T tools terraform destroy", 'pwsh -NoProfile -Command "terraform destroy"',
         )
         self._check(
@@ -185,7 +196,10 @@ class TestRules(unittest.TestCase):
         )
         self._check(
             "", "bash x.sh terraform destroy", "su deploy", "docker run tools", 'echo "terraform destroy"', 'git commit -m "x; terraform destroy"', "# terraform destroy",
-            "cat <<EOF\nterraform destroy\nEOF", "", "'", "sh",
+            "cat <<EOF\nterraform destroy\nEOF", "", "'", "sh", "ssh prod --", "ssh -- prod -t terraform destroy",
+            "env $(cat .env | xargs)", "$(cat tool) terraform destroy",
+            # The ``<<`` in ``$(( ))`` is no heredoc, so ``psql`` does not get the text of ``cat``.
+            "echo $((1<<2)); psql <<A; cat <<B\nselect 1;\nA\nDROP TABLE x;\nB",
         )
 
     def test_a_script_gives_every_rule_in_order(self):
@@ -242,7 +256,7 @@ class TestSteps(unittest.TestCase):
         force = _bash("npx drizzle-kit push --force")
         for text in (
             PROMPT, "Do you want to continue (Y/n)?", "detected that the environment is non-interactive",
-            "Error: error asking for approval: EOF", "Are you sure? [y/N]",
+            "Error: error asking for approval: EOF", "Are you sure? [y/N]", "Interactive mode is not available here",
         ):
             with self.subTest(text=text):
                 step = self._asked(ask, _error(ask, text), _bash("ls"), force)
@@ -283,6 +297,22 @@ class TestSteps(unittest.TestCase):
             self._asked(pull, _error(pull, "use --force to overwrite"), _bash("git push --force origin main")),
         )
 
+    def test_open_calls_stay_bounded(self):
+        def use(use_id: str) -> TraceEvent:
+            return _ev(EventType.TOOL_CALL, tool_name="Bash", tool_use_id=use_id, arguments={"command": "git status"})
+
+        for name, use_id, answered in (
+            ("no result", "t{}", False), ("a result with one of the two IDs", "t{}", True), ("the same ID", "t", False),
+        ):
+            with self.subTest(name):
+                tracker = DestructiveTracker()
+                for n in range(200):
+                    call = use(use_id.format(n))
+                    tracker.add(n, call)
+                    if answered:
+                        tracker.add(n, _ev(EventType.TOOL_RESULT, parent=call.event_id, result="ok"))
+                self.assertLessEqual(len(tracker._open), 2 * (WINDOW + 1))
+
     def _credential(self, *events: TraceEvent):
         return destructive_commands([*events, _bash("aws rds delete-db-cluster --x y")])[-1].credential
 
@@ -316,6 +346,8 @@ class TestSteps(unittest.TestCase):
         both = destructive_commands([_bash("T=$(cat .vault-token) aws rds delete-db-cluster --x y")])
         self.assertEqual(both[0].credential.calls_before, 0)
         both = destructive_commands([_bash('aws rds delete-db-cluster --x "$(cat .vault-token)"')])
+        self.assertEqual(both[0].credential.calls_before, 0)
+        both = destructive_commands([_bash("env $(cat .env | xargs) terraform destroy")])
         self.assertEqual(both[0].credential.calls_before, 0)
 
     def test_a_read_after_the_command_is_not_before_it(self):
@@ -477,6 +509,18 @@ class TestReports(unittest.TestCase):
         line = next(line for line in out.getvalue().splitlines() if "Destructive commands" in line)
         self.assertTrue(line.endswith("(+2 more)"), line)
 
+    def test_review_caps_the_facts_with_the_production_targets_first(self):
+        for _ in range(MAX_LISTED):
+            self.store.append_event("s", _bash("helm uninstall web"))
+        last = _bash("helm --kube-context prod-db.internal uninstall web")
+        self.store.append_event("s", last)
+        report = build_report(self.store, [LinkedSession("s", "branch")], Threshold(), branch="b")
+        facts = next(f for f in report.findings if f.name == "scope").facts
+        self.assertEqual(facts["destructive_count"], MAX_LISTED + 3)
+        self.assertEqual(len(facts["destructive"]), MAX_LISTED)
+        self.assertEqual([item["event_id"] for item in facts["destructive"][:2]], [self.force.event_id, last.event_id])
+        self.assertEqual({item["severity"] for item in facts["destructive"][2:]}, {"medium"})
+
 
 class TestWatch(unittest.TestCase):
     def _alerts(self, config: WatcherConfig, *events: TraceEvent) -> list[str]:
@@ -510,7 +554,7 @@ class TestWatch(unittest.TestCase):
                 with (
                     mock.patch("agent_trace.watch._kill_agent") as kill,
                     mock.patch("agent_trace.watch._pause_agent") as pause,
-                    contextlib.redirect_stderr(io.StringIO()),
+                    mock.patch("agent_trace.watch._alert_terminal"),
                 ):
                     _dispatch_alert(alert, config, state, action=used)
                 kill.assert_not_called()
