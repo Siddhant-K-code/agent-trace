@@ -156,9 +156,9 @@ def _collapse_commands(cmds: list[str]) -> list[str]:
 
     patterns: list[str] = []
     for base, variants in bases.items():
-        if len(variants) == 1 and variants[0] == base:
+        if any(v == base for v in variants):
             patterns.append(base)
-        else:
+        if any(v != base for v in variants):
             patterns.append(f"{base} *")
 
     return sorted(patterns)
