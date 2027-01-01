@@ -325,6 +325,19 @@ class TestThreshold(unittest.TestCase):
                         f".agent-strace.yaml:2: remove the U+{code:04X} character; {why}",
                     )
 
+    def test_byte_order_mark_before_the_review_block(self):
+        # Notepad writes the mark. It made the first key read as U+FEFF then
+        # review, so the block was skipped and the default gate applied.
+        for end in (b"\n", b"\r\n"):
+            with self.subTest(end=end):
+                Path(".agent-strace.yaml").write_bytes(
+                    b"\xef\xbb\xbf" + end.join((b"review:", b"  fail_on: none", b""))
+                )
+                threshold = load_threshold()
+                self.assertEqual(threshold.fail_on, ())
+                self.assertEqual(threshold.source, ".agent-strace.yaml")
+                self.assertFalse(threshold.fails(self._finding("missing", "high")))
+
     def test_crlf_and_cr_end_lines_in_the_review_block(self):
         for end in (b"\r\n", b"\r", b"\n"):
             with self.subTest(end=end):

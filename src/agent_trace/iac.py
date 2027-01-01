@@ -127,9 +127,10 @@ def _parse_yaml(text: str) -> dict:
     # Column of the item's keys, set by its first key.
     key_column: int | None = None
 
-    # Editors such as Notepad write a byte order mark before the first key.
+    # Editors such as Notepad write a byte order mark before the first key;
+    # strict_config_lines drops it.
     try:
-        lines = strict_config_lines(text.removeprefix("\ufeff"))
+        lines = strict_config_lines(text)
     except LineBreakError as exc:
         raise ConfigError(str(exc)) from None
 

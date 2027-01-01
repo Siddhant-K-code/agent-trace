@@ -130,6 +130,21 @@ class TestGateConfig(unittest.TestCase):
                     f"remove the U+{code:04X} character; {why}",
                 )
 
+    def test_byte_order_mark_before_evals(self):
+        # The mark made the key read as U+FEFF then evals, so the gate
+        # refused the file as having no evals list.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ".agent-evals.yaml"
+            path.write_bytes(
+                b"\xef\xbb\xbfevals:\n  - name: errors\n    scorer: error_count\n"
+                b"    threshold: 0\n    fail_on: above\n"
+            )
+            config = load_gate_config(path)
+            self.assertEqual(
+                [(item.name, item.threshold, item.fail_on) for item in config.evals],
+                [("errors", 0, "above")],
+            )
+
     def test_crlf_and_cr_end_lines(self):
         for end in (b"\r\n", b"\r"):
             with self.subTest(end=end), tempfile.TemporaryDirectory() as tmp:
