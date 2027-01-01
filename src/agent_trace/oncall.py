@@ -66,7 +66,7 @@ def _git_author_files(repo: str, author_email: str, since: str) -> set[str]:
         result = subprocess.run(
             ["git", "-C", repo, "log", f"--since={since}",
              f"--author={author_email}", "--name-only", "--format="],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
         )
         return {line.strip() for line in result.stdout.splitlines() if line.strip()}
     except Exception:
@@ -77,7 +77,7 @@ def _git_user_email(repo: str) -> str:
     try:
         result = subprocess.run(
             ["git", "-C", repo, "config", "user.email"],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
         )
         return result.stdout.strip()
     except Exception:
@@ -161,7 +161,7 @@ def _git_lines_changed(repo: str, path: str, since_ts: float) -> int:
         result = subprocess.run(
             ["git", "-C", repo, "log", f"--since={since}",
              "--numstat", "--format=", "--", path],
-            capture_output=True, text=True, timeout=15,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
         )
         total = 0
         for line in result.stdout.splitlines():

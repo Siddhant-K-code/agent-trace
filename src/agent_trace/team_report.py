@@ -98,6 +98,8 @@ def _git(cwd: str, *args: str) -> str:
             ["git", "-C", cwd, *args],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=2,
         )
     except Exception:

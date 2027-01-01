@@ -118,6 +118,21 @@ class TestShadowAIDetection(unittest.TestCase):
         self.assertEqual(report.unknown_endpoints,
                          ["api.cohere.ai", "api.mistral.ai", "openrouter.ai"])
 
+    def test_commit_text_that_the_locale_cannot_decode_is_scanned(self):
+        # git prints file bytes as they are. cp1252 cannot decode the last byte
+        # of a closing curly quote, and a lone 0x81 is not valid UTF-8.
+        from agent_trace.shadow_ai import detect_ai_tools
+        with open(os.path.join(self._tmp, "notes.txt"), "wb") as f:
+            f.write("“quoted”".encode() + b" \x81\njane@example.com\n")
+        git = ["git", "-C", self._tmp, "-c", "user.name=t", "-c", "user.email=t@t",
+               "-c", "commit.gpgsign=false"]
+        subprocess.run(git + ["add", "-A"], check=True, capture_output=True)
+        subprocess.run(git + ["commit", "-q", "--no-verify", "-F", "-"], check=True, capture_output=True,
+                       input="Let Claude fix the “quoted” word\n".encode())
+        report = detect_ai_tools(repo_path=self._tmp, since="1 day ago")
+        self.assertEqual([d.tool_name for d in report.detections], ["Claude Code"])
+        self.assertEqual(len(report.data_risk_indicators), 1)
+
     def test_cli_has_audit_tools_command(self):
         from agent_trace.cli import build_parser
         parser = build_parser()

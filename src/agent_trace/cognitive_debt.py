@@ -329,6 +329,8 @@ def _git(cwd: str, *args: str, timeout: float = 2.0) -> str:
             ["git", "-C", cwd, *args],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
         )
     except Exception:
@@ -890,6 +892,8 @@ def _review_log(cwd: str, path: str, since_ts: float, rev: str | None = "HEAD") 
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=3.0,
         )
     except (OSError, subprocess.SubprocessError) as exc:

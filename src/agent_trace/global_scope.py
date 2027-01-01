@@ -194,6 +194,8 @@ def run_git(cwd: Path, *args: str):
             ["git", "-C", str(cwd), *args],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=_GIT_TIMEOUT,
             stdin=subprocess.DEVNULL,
             env=_git_env(),

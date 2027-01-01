@@ -144,7 +144,7 @@ def _git(repo: Path, *args: str, since: str = "") -> str:
         pass
     try:
         result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=30
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
         )
         return result.stdout
     except Exception:
