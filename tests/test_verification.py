@@ -285,9 +285,18 @@ class VerificationTests(unittest.TestCase):
             (pair(result="[OMITTED]", failure=True), ("omitted", "unknown", "none")),
             (pair(result="", failure=True, content_omitted=True), ("omitted", "unknown", "none")),
             (pair(result="Exit code 1", failure=True, capture="metadata-only"), ("omitted", "unknown", "none")),
-            (pair(result="Exit code 1\nFF... (truncated)", failure=True), ("truncated", "unknown", "none")),
-            (pair(result="Exit code 1", failure=True, truncated=True), ("truncated", "unknown", "none")),
-            (pair(result="Exit code 1", failure=True, output_truncated=True), ("truncated", "unknown", "none")),
+            (pair(result="Exit code 1\nFF... (truncated)", failure=True), ("truncated", "failed", "exit_code")),
+            (pair(result="Exit code 1", failure=True, truncated=True), ("truncated", "failed", "exit_code")),
+            (pair(result="Exit code 1", failure=True, output_truncated=True), ("truncated", "failed", "exit_code")),
+            (pair(result="FF... (truncated)", failure=True), ("truncated", "unknown", "none")),
+            (pair(result="FF... (truncated)", exit_code=1), ("truncated", "failed", "exit_code")),
+            (pair(result="1 failed in 0.01s", stderr="warning... (truncated)", is_error=True),
+             ("truncated", "unknown", "none")),
+            # Only the command itself says so here, and its summary is cut.
+            (pair(result="Exit code 1\nFF... (truncated)"), ("truncated", "unknown", "none")),
+            (pair(result="Exit code 5\n... (truncated)", failure=True), ("truncated", "unknown", "none")),
+            (pair(command="cd src && pytest", result="Exit code 1\nFF... (truncated)", failure=True),
+             ("truncated", "unknown", "none")),
             (pair(result="Exit code 1", failure=True, content_preview="[OMITTED]"), ("omitted", "unknown", "none")),
             (pair(result="Exit code 5\nno tests ran", failure=True), ("recorded", "unknown", "none")),
             (pair(command="cd src && pytest", result="Exit code 1", failure=True), ("recorded", "unknown", "none")),
@@ -548,7 +557,8 @@ class VerificationPushTests(PushCase):
     def test_a_hooked_failure_and_its_retry(self):
         # Claude Code reports a failed command through PostToolUseFailure.
         sid = "hooked-0001"
-        replies = [("post-tool-failure", {"error": "Exit code 1\n1 failed in 0.01s"}),
+        # The first failure is longer than the hook keeps.
+        replies = [("post-tool-failure", {"error": f"Exit code 1\n{'F' * 5000}\n1 failed in 0.01s"}),
                    ("post-tool", {"tool_response": {"stdout": "1 passed in 0.01s", "stderr": ""}})]
         with mock.patch.dict(os.environ, AGENT_TRACE_DIR=str(self.traces)):
             self.hook(["session-start"], {"session_id": sid, "cwd": self.project, "source": "startup"})
