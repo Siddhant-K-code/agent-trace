@@ -183,6 +183,13 @@ class TestCollapseCommands(unittest.TestCase):
         self.assertTrue(any("git" in r for r in result))
         self.assertTrue(any("npm" in r for r in result))
 
+    def test_bare_command_with_variants_keeps_both(self):
+        self.assertEqual(_collapse_commands(["git", "git status"]), ["git", "git *"])
+        self.assertEqual(_collapse_commands(["git status", "git", "git"]), ["git", "git *"])
+        self.assertEqual(_collapse_commands(["git status", "git log"]), ["git *"])
+        self.assertEqual(_collapse_commands(["git  ", "git status"]), ["git", "git *"])
+        self.assertEqual(_collapse_commands(["git\n", "git status"]), ["git", "git *"])
+        self.assertEqual(_collapse_commands(["git  "]), ["git"])
 
 class TestObserveSession(unittest.TestCase):
     def test_reads_files(self):
@@ -575,6 +582,14 @@ class TestGeneratedPolicyMatchesOnlyWhatTheSessionsTouched(unittest.TestCase):
         for event in (_tool("read_file", target_file=".env"), _tool("exec_command", cmd="rm -rf /")):
             with self.subTest(event.data["tool_name"]):
                 self.assertEqual(len(self._denied(policy, [event])), 1)
+
+    def test_bare_command_with_arguments_allows_the_session_itself(self):
+        store, sid, policy = self._policy([
+            _tool("bash", command="git"),
+            _tool("bash", command="git status"),
+        ])
+        self.assertEqual(policy["commands"]["allow"], ["git", "git *"])
+        self.assertEqual(self._denied(policy, None, store, sid), [])
 
     def test_patterns_that_did_not_come_from_a_trace_are_kept(self):
         policy = render_policy_json(_suggestion(
