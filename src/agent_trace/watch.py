@@ -1606,8 +1606,9 @@ class EventStreamer:
     and at stop().
 
     Each POST may take up to _STREAM_POST_TIMEOUT seconds and never follows
-    a redirect. A failed POST, a 3xx, or a status other than 200 or 202
-    gives one line on stderr, and the worker goes on with the next batch,
+    a redirect. Any 2xx answer is success, as for export --endpoint. A
+    failed POST, a 3xx, or any other status gives one line on stderr, and
+    the worker goes on with the next batch,
     even when the URL cannot be used at all. These lines name only the
     URL's scheme://host[:port] (see :func:`_stream_endpoint`) and never
     quote an exception message that can repeat the URL.
@@ -1774,7 +1775,7 @@ class EventStreamer:
         try:
             body = "\n".join(e.to_json() for e in events).encode("utf-8")
             status = self._post(body, "application/x-ndjson", otlp=False)
-            if status not in (200, 202):
+            if not 200 <= status < 300:
                 line = self._post_line("POST", f"returned {status}")
         except Exception as exc:
             line = self._post_line("POST", f"failed: {_stream_error_detail(exc)}")
@@ -1832,7 +1833,7 @@ class EventStreamer:
             try:
                 body = _otlp_body(payload, protocol)
                 status = self._post(body, _OTLP_CONTENT_TYPES[protocol], otlp=True)
-                if status not in (200, 202):
+                if not 200 <= status < 300:
                     line = self._post_line("OTLP POST", f"returned {status}")
             except _OtlpEncodeError as exc:
                 line = self._post_line("OTLP POST", f"failed: {exc}")

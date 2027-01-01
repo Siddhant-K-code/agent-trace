@@ -293,8 +293,9 @@ before. Secrets are removed when a session is recorded, unless it was recorded
 with `--no-redact`; see [Secret redaction](security.md#secret-redaction).
 Export has no option that leaves the content out, so do not send a session
 whose prompts or tool output must not leave the machine. `--anonymize` does
-not help here: it writes anonymized JSON to a file only, and export refuses
-it with `--endpoint`, `--scores`, `--metrics` and `--backend`, for example
+not help here: it writes anonymized JSON, OCSF or ATIF to a file or stdout
+only. Export refuses it with `--format otlp`, `otlp-genai` and `temporal`, and
+with `--endpoint`, `--scores`, `--metrics` and `--backend`, for example
 `--endpoint is not used with --anonymize, which only writes a file; use --output`.
 
 #### Evaluation results
@@ -964,8 +965,11 @@ The metrics are POSTed as OTLP JSON to `--otlp-endpoint`, else
 `OTEL_EXPORTER_OTLP_ENDPOINT`, with `/v1/metrics` appended. Headers come from
 `--otlp-headers`, else `OTEL_EXPORTER_OTLP_HEADERS`, as
 `name=value,name=value`. The POST does not follow redirects, so pass the
-final URL. It prints `OTLP metrics: exported 6 data points for 1 session(s)`
-on stderr.
+final URL. Any 2xx answer is success, and export prints `OTLP metrics:
+exported 6 data points for 1 session(s)` on stderr. Any other answer, a
+network error, or no answer within 30 seconds prints `OTLP metrics export to
+scheme://host[:port] failed: <reason>`, with the start of an error body on an
+indented line, and exits 1.
 
 `--since` takes a number of days, as `N` or `Nd`, such as `30d` or `0.5d`.
 Hours and dates are refused. Export reads every session in the store before it

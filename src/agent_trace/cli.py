@@ -533,6 +533,22 @@ def _export_endpoint_not_used(args: argparse.Namespace) -> str | None:
     return None
 
 
+# The export formats that --anonymize writes: json as one anonymized JSON
+# document, and ocsf and atif in their own format.
+_ANONYMIZE_FORMATS = ("json", "ocsf", "atif")
+
+
+def _anonymize_format_problem(fmt: str) -> str | None:
+    """Return why --anonymize cannot be used with --format *fmt*, or None.
+
+    Any other format would get no anonymized output in its own format, so
+    export refuses the flag there instead of writing something else.
+    """
+    if fmt in _ANONYMIZE_FORMATS:
+        return None
+    return f"--anonymize is not used with --format {fmt}; use --format json, ocsf or atif"
+
+
 def _export_anonymize_not_used(args: argparse.Namespace) -> str | None:
     """Return why export would ignore --anonymize, or None.
 
@@ -1092,9 +1108,9 @@ def _export_changes_problem(args: argparse.Namespace) -> str | None:
         if getattr(args, flag, None):
             return f"--{flag} is not used with {fmt}, which sends nothing to a backend"
     if getattr(args, "anonymize", False):
-        return f"--anonymize is not used with {fmt}; it writes anonymized JSON only"
+        return _anonymize_format_problem(args.format)
     if getattr(args, "dry_run", False):
-        return f"--dry-run is not used with {fmt}; it needs --anonymize"
+        return f"--dry-run is not used with {fmt}, which does not take --anonymize; drop it"
     if getattr(args, "session_id", None):
         return f"a session ID is not used with {fmt}, which lists the changes of a period"
     if getattr(args, "all", False):
@@ -1281,18 +1297,19 @@ def cmd_export(args: argparse.Namespace) -> int:
 
     # Route to anonymized export when --anonymize is set
     anonymize = getattr(args, "anonymize", False)
+    if anonymize:
+        # Refused before anything is read or written, with --dry-run and
+        # --output too: every other format would get the JSON document.
+        problem = _anonymize_format_problem(getattr(args, "format", "json"))
+        if problem:
+            sys.stderr.write(f"{problem}\n")
+            return 1
     # These formats anonymize the events and write their own format.
     anonymize_here = (
         anonymize and getattr(args, "format", "") in ("ocsf", "atif")
         and not getattr(args, "dry_run", False)
     )
     if anonymize and not anonymize_here:
-        if getattr(args, "format", "") in ("aw-session", "autofa", "task"):
-            sys.stderr.write(
-                f"--anonymize is not used with --format {args.format}; "
-                "it writes anonymized JSON only\n"
-            )
-            return 1
         return cmd_anonymize_export(args)
 
     if getattr(args, "format", "") == "eu-ai-act":
@@ -3532,7 +3549,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--otlp-headers", dest="otlp_headers", metavar="HEADERS",
                           help="OTLP headers as key=value,key=value")
     p_export.add_argument("--anonymize", action="store_true",
-                          help="strip identifying information (paths, hostnames, emails, usernames) from the export")
+                          help="strip identifying information (paths, hostnames, emails, usernames) from the "
+                               "export; with --format json, ocsf or atif only")
     p_export.add_argument("--anonymize-config", dest="anonymize_config", metavar="FILE",
                           help="path to custom anonymization rules YAML file")
     p_export.add_argument("--relative-tags", action="append", metavar="FILE",

@@ -558,7 +558,11 @@ class TestGitHub(ChangesCase):
         self.assertEqual(len(self.urls), 2)
 
     def http_error(self, code):
-        return urllib.error.HTTPError("https://api.github.com/x", code, "rate limit", {}, io.BytesIO(b""))
+        error = urllib.error.HTTPError("https://api.github.com/x", code, "rate limit", {}, io.BytesIO(b""))
+        # Unclosed, it warns when it is collected, into the stderr of a later
+        # test that compares its stderr whole.
+        self.addCleanup(error.close)
+        return error
 
     def test_a_list_that_cannot_be_read_writes_nothing(self):
         for error, reason in (
@@ -951,6 +955,20 @@ class TestRefusals(ChangesCase):
             for form in ("changes", "changes-csv"):
                 with self.subTest(flags, form=form):
                     self.refused(reason.replace("--format changes", f"--format {form}"), *flags, form=form)
+
+    def test_dry_run_and_anonymize_lines(self):
+        # main told --dry-run to add --anonymize, which these formats refuse.
+        for form in ("changes", "changes-csv"):
+            with self.subTest(form=form):
+                self.assertEqual(self.export("--dry-run", form=form), (
+                    1, "", f"--dry-run is not used with --format {form}, which does not take "
+                    "--anonymize; drop it\n",
+                ))
+                for flags in (("--anonymize",), ("--anonymize", "--dry-run")):
+                    self.assertEqual(self.export(*flags, form=form), (
+                        1, "", f"--anonymize is not used with --format {form}; "
+                        "use --format json, ocsf or atif\n",
+                    ))
 
     def test_a_metrics_export_is_refused_before_anything_is_sent(self):
         self.session("writer000001", when=NOW - DAY)

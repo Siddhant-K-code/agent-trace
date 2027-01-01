@@ -691,6 +691,77 @@ class TestParseCustomRules(unittest.TestCase):
                     [("foo", "<foo>")],
                 )
 
+    def rule(self, value: str, key: str = "pattern") -> AnonymizationRule:
+        """Return the one rule of a file whose *key* is *value*, as written."""
+        text = f"rules:\n  - pattern: {value}\n" if key == "pattern" else (
+            f"rules:\n  - pattern: 'x'\n    {key}: {value}\n"
+        )
+        [rule] = _parse_custom_rules(text)
+        return rule
+
+    def test_every_pattern_that_matched_before_matches_the_same(self):
+        # main read a value as v.strip().strip('"').strip("'"). Each of these
+        # matched with it; each replaces the same text now. The double-quoted
+        # ones with \\ are the case a YAML decode would change: a file that
+        # matches a backslash writes it as \\ inside double quotes.
+        cases = (
+            (r'"192\.168\.\d+\.\d+"', ["ip 192.168.1.5", "192x168"]),
+            (r"'192\.168\.\d+\.\d+'", ["ip 192.168.1.5"]),
+            (r"192\.168\.\d+\.\d+", ["ip 192.168.1.5"]),
+            (r'"\bacme\b"', ["acme acmes"]),
+            (r"'\bacme\b'", ["acme acmes"]),
+            ('"ACME Corp"', ["ACME Corp staging"]),
+            ("'ACME Corp'", ["ACME Corp staging"]),
+            ("ACME Corp", ["ACME Corp staging"]),
+            (r'"tab\tsep"', ["tab\tsep"]),
+            (r'"caf\u00e9"', ["caf\u00e9 bar"]),
+            (r'"C:\\Users\\[^\\]+"', ["C:\\Users\\alice\\app"]),
+            (r'"\\\\server\\share"', ["\\\\server\\share"]),
+            (r'"D:\\temp"', ["D:\\temp", "D:\temp"]),
+            (r"'C:\\Users'", ["C:\\Users"]),
+            (r'"192\\.168"', ["192\\.168", "192.168"]),
+            (r'"a\"b"', ['say a"b', "a\\b"]),
+            (r'"a\\\"b"', ['a\\"b']),
+            ("\"it's\"", ["it's"]),
+            ("'it's'", ["it's"]),
+            ("\"'quoted'\"", ["'quoted' and quoted"]),
+            ("'\"quoted\"'", ['"quoted"']),
+            ("''x''", ["x"]),
+            ("'''x'''", ["x"]),
+            # Not one quoted string, so read as before: an unescaped quote
+            # inside double quotes, and a lone quote inside single quotes.
+            ('""x""', ["x", '"x"']),
+            ("'a''b'c'", ["a''b'c", "a'b'c"]),
+            ('"acme" # note', ['acme" # note']),
+            ('"x" "y"', ['x" "y']),
+        )
+        for value, texts in cases:
+            with self.subTest(value=value):
+                before = re.compile(value.strip().strip('"').strip("'"))
+                now = self.rule(value).pattern
+                self.assertTrue(any(before.search(text) for text in texts))
+                for text in texts:
+                    self.assertEqual(now.sub("<X>", text), before.sub("<X>", text))
+
+    def test_quoted_values_read_as_yaml_reads_them(self):
+        # main kept \" and '' as written: a pattern that ends with \" was not
+        # a valid regular expression, and '' matched two quotes.
+        self.assertEqual(self.rule(r'"\"quoted\""').pattern.pattern, '"quoted"')
+        self.assertEqual(self.rule(r'"a\"b"').pattern.pattern, 'a"b')
+        self.assertEqual(self.rule("'O''Brien'").pattern.pattern, "O'Brien")
+        self.assertEqual(self.rule(r'"<a \"b\">"', "replacement").replacement, '<a "b">')
+        self.assertEqual(self.rule("'<O''Brien>'", "replacement").replacement, "<O'Brien>")
+        self.assertEqual(self.rule(r'"say \"hi\""', "description").description, 'say "hi"')
+
+    def test_backslashes_in_double_quotes_are_read_as_written(self):
+        # YAML reads "\\" as one backslash. Files that work today write a
+        # regular expression verbatim, so \\ stays two backslashes: single
+        # quotes, as the docs recommend, are read the same by YAML and here.
+        self.assertEqual(self.rule(r'"192\\.168\\.\d+"').pattern.pattern, r"192\\.168\\.\d+")
+        self.assertEqual(self.rule(r'"\\"').pattern.pattern, r"\\")
+        self.assertEqual(self.rule(r"'192\.168\.\d+\.\d+'").pattern.pattern, r"192\.168\.\d+\.\d+")
+        self.assertEqual(self.rule(r'"\\g<0>"', "replacement").replacement, r"\\g<0>")
+
     def test_rules_only_file_parses_all_fields(self):
         yaml = (
             "# custom rules\n"
