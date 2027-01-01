@@ -5369,8 +5369,9 @@ Live session monitor with kill-switch rules.
 | `--tenant-id ID` | Tag the session and all events; defaults to `AGENT_STRACE_TENANT_ID` |
 
 `--timeout` and `--budget` kill whatever `--on-violation` says, with or
-without `--config`. Every other watch check acts with `--on-violation` (or
-`watchers.retry.alert` from `--config`), including `--max-duration`,
+without `--config`, and the built-in rule `destructive` only warns. Every other
+watch check acts with `--on-violation` (or `watchers.retry.alert` from
+`--config`), including `--max-duration`,
 `--max-cost` and the file's duration and cost limits. They set the same
 limits as `--timeout` and `--budget`, but a default (1800 seconds and $10)
 always applies, so they kill only when that action is `kill`. A project
@@ -5746,6 +5747,7 @@ agent has exited, or its PID now belongs to another process.
 | `budget:N` | Sets the cost limit to N dollars. N is a finite number, 0 or more, and may start with one `$`. Like `--max-cost`, it acts with `--on-violation` and does not kill as `--budget` does. It may lower a cost limit that kills, but never raises it (see below) |
 | `timeout:D` | Sets the duration limit to D, a duration more than 0 such as `30m` or `2h`. Like `--max-duration`, it acts with `--on-violation`, so unlike `--timeout` it kills only when that action is `kill`; it is then checked on every poll cycle, as `--timeout` is. It may lower a duration limit that kills, but never raises it (see below) |
 | `cognitive-debt`, `cognitive-debt:N` | Alert when the session has modified files that have not had human review. N is the threshold, from 0 to 1; without it, `cognitive_debt_threshold` from `--config` is used, or 0.8 |
+| `destructive` | Warn about a [destructive command](review.md#destructive-commands), such as `terraform destroy` or `DROP DATABASE`. Takes no value. It never pauses or kills the agent: when the action is `pause`, `kill` or `require_approval`, the warning goes to the alert log instead. Watch reads `destructive.production_markers` from `.agent-strace.yaml` at startup, not from `--config`, and knows only the calls after it starts |
 
 A cost limit kills when it comes from `--budget` or `per_session_max`, or
 from `--max-cost`, `watchers.cost.max_dollars` or `budget:N` while the
@@ -5808,7 +5810,7 @@ file, which may be missing.
 | `webhook.url` | String: the URL alerts are POSTed to. Empty means no webhook. When `--webhook` is not given, watch refuses at startup a URL it cannot POST to, as for `--webhook` | `""` | `--webhook` |
 | `operation_rules` | Array of objects, each with `tool` (string, default `*`), `pattern` (glob, default `*`), `action` (`alert` or `block`, default `alert`) and `reason` (string). `action` only changes the alert text; what watch does is set by `watchers.retry.alert` | `[]` | |
 | `max_context_pct` | Whole number from 1 to 100 | `90` | `--max-context-pct` |
-| `built_in_rules` | Array of `mcp-poisoning`, `loop` and `cognitive-debt` | `[]` | `--rules` adds to it |
+| `built_in_rules` | Array of `mcp-poisoning`, `loop`, `cognitive-debt` and `destructive` | `[]` | `--rules` adds to it |
 | `cognitive_debt_threshold` | `null`, or a number from 0 to 1 | `null` (0.8 is used) | `--rules cognitive-debt:N` |
 
 Watch checks the file at startup. It refuses the file, prints one line and
@@ -5949,6 +5951,13 @@ the table above. The list is headed `Changed files that control capture` and
 names the event that made each change. It does not change the exit code. See
 [Changes to the files that control capture](review.md#changes-to-the-files-that-control-capture)
 for what counts as a change.
+
+`audit` also lists the destructive commands the session ran, such as
+`terraform destroy`, `DROP DATABASE` or `rm -rf ~`, with the event that came
+right before. It says when the command skipped a confirmation that the program
+had asked for, or came after a credential read. It does not change the exit
+code. See [Destructive commands](review.md#destructive-commands) for the rules
+and for `destructive.production_markers`.
 
 `--verify-chain` checks the session's hash chain first, as [`verify`](#verify)
 does. If the chain is not intact, it prints the `verify` message, skips the

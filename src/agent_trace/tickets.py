@@ -84,7 +84,7 @@ def load_patterns(root: str | Path) -> list[str]:
     if config is None:
         return []
     name, text, is_json = config
-    value = json_section(text, "tickets").get("patterns") if is_json else _yaml_patterns(text)
+    value = json_section(text, "tickets").get("patterns") if is_json else yaml_string_list(text, "tickets", "patterns")
     if value is None:
         return []
     items = [value] if isinstance(value, str) else value
@@ -102,15 +102,15 @@ def load_patterns(root: str | Path) -> list[str]:
     return patterns[:MAX_PATTERNS]
 
 
-def _yaml_patterns(text: str) -> object:
-    """Return ``patterns`` of the ``tickets`` block: None, a string or a list.
+def yaml_string_list(text: str, section: str, key: str) -> object:
+    """Return *key* of the top-level *section* block: None, a string or a list.
 
     False stands for a value in a form this reader does not know.
     """
     value: object = None
     lead: str | None = None
     inside = False
-    for indent, body in yaml_section_lines(text, "tickets"):
+    for indent, body in yaml_section_lines(text, section):
         if lead is None:
             lead = indent
         # The items of a list may have the same indent as its key.
@@ -123,7 +123,7 @@ def _yaml_patterns(text: str) -> object:
             value.append(item)
             continue
         pair = yaml_pair(body) if indent == lead else None
-        inside = pair is not None and pair[0] == "patterns"
+        inside = pair is not None and pair[0] == key
         if pair is not None and inside:
             value = _yaml_value(pair[1])
     return value
