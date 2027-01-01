@@ -3191,6 +3191,18 @@ files afterwards.
 | `PASS_TO_PASS` | grading | the tests that passed in both |
 | `outcome` | grading | what became of the session's lines in the 14 days after merge, as [`cognitive-debt`](cognitive-debt.md) finds it from the local clone: `state` is `reverted`, `fixed`, `rewritten` or `untouched`, and `days` is `14`. `null` when that is not known |
 
+For example, a session that ran `python -m pytest -v`, saw `test_strip` fail,
+edited `parser.py` and ran it again, committed on a branch off `main`:
+
+```
+$ agent-strace export <session-id> --format task --commits main..HEAD \
+    --include-prompt --split --output task.jsonl
+Task written to task.jsonl, and its reference patch and tests to task.grading.jsonl
+  Base 2af196ceafd1, 1 changed and 0 test files, 1 tests to fix, 1 to keep passing
+$ cat task.grading.jsonl
+{"schema_version":"agent-strace-task/0","instance_id":"<session-id>","patch":"diff --git a/parser.py b/parser.py\n...","test_patch":"","FAIL_TO_PASS":["tests/test_parser.py::test_strip"],"PASS_TO_PASS":["tests/test_parser.py::test_plain"],"outcome":null}
+```
+
 - `--commits` is required, because a diff rebuilt from recorded edits misses
   what a shell command changed. The diff starts where the range's branch left
   the other side, as in a pull request. That must be the commit the session
@@ -3210,18 +3222,6 @@ files afterwards.
 - The patch is the content of the repository. It is not redacted. Changed files
   that can hold secrets, such as `.env`, are listed on stderr, so check them
   before you share the task.
-
-For example, a session that ran `pytest -v`, saw `test_strip` fail, edited
-`parser.py` and ran it again, committed on a branch off `main`:
-
-```
-$ agent-strace export <session-id> --format task --commits main..HEAD \
-    --include-prompt --split --output task.jsonl
-Task written to task.jsonl, and its reference patch and tests to task.grading.jsonl
-  Base 2af196ceafd1, 1 changed and 0 test files, 1 tests to fix, 1 to keep passing
-$ cat task.grading.jsonl
-{"schema_version":"agent-strace-task/0","instance_id":"<session-id>","patch":"diff --git a/parser.py b/parser.py\n...","test_patch":"","FAIL_TO_PASS":["tests/test_parser.py::test_strip"],"PASS_TO_PASS":["tests/test_parser.py::test_plain"],"outcome":null}
-```
 
 `--format otlp-genai` writes OTLP/HTTP JSON that follows the OpenTelemetry
 GenAI semantic conventions, with additive OpenInference attributes: an
@@ -3338,7 +3338,8 @@ document with the default `json`, and also with `csv`, `ndjson`, `otlp`,
 counts only and writes nothing. Export reads the rules from
 `--anonymize-config FILE`, else from `.agent-strace/anonymize.yaml` or
 `.agent-strace/anonymize.yml`. A FILE that is missing or cannot be parsed is
-skipped without a message, so check the counts with `--dry-run`. See
+skipped without a message, and the project file, if any, is read instead, so
+check the counts with `--dry-run`. See
 [Trace anonymization](security.md#trace-anonymization) for what is replaced
 and the rules file layout.
 
@@ -3446,6 +3447,16 @@ exit 1:
 - `--anonymize` with `--scores`, `--metrics` or `--backend`, which send the
   session as recorded: `--anonymize is not used with --backend; it writes
   anonymized JSON only`, or the flag it is not used with.
+- `--anonymize` with `--format aw-session`, `autofa` or `task`: `--anonymize
+  is not used with --format task; it writes anonymized JSON only`.
+- `--label` or `--label-from` without `--format autofa`: `--label is used
+  only with --format autofa`. Both together: `--label and --label-from cannot
+  be used together`.
+- `--commits`, `--split` or `--include-prompt` without `--format task`:
+  `--split is used only with --format task`. `--format task` without
+  `--commits`: `--format task needs --commits RANGE, such as
+  origin/main..HEAD: ...`. `--split` without `--output`: `--split needs
+  --output FILE: the grading file is written next to it`.
 - `--protocol` without `--endpoint`: `--protocol is used only with --endpoint;
   OTLP files are always JSON`.
 - `grpc`, from `--protocol` or a variable: `--protocol grpc is not supported:
@@ -3460,9 +3471,9 @@ exit 1:
   used with --format csv; use --format otlp, otlp-genai or temporal`, or the
   flag it is not used with. These ignore `AGENT_STRACE_AGENT_ID`.
 - `--all`, `--since` or `--until` with any `--format` but `eu-ai-act`, or
-  with `--anonymize`, which export one session: `--since is not used with --format json, which exports one session;
-  use --format eu-ai-act --all`. With `--include-subagents` the line says `one
-  session and its subagents`. With `--anonymize` it ends `without
+  with `--anonymize`, which export one session: `--since is not used with
+  --format json, which exports one session; use --format eu-ai-act --all`.
+  With `--include-subagents` the line says `one session and its subagents`. With `--anonymize` it ends `without
   --anonymize`.
 - `--all` or `--until` with `--scores`, `--metrics` or `--backend`: `--all is
   not used with --metrics; use --since Nd for the last N days`. The line names
@@ -3485,16 +3496,6 @@ exit 1:
   `invalid --since value: with --format eu-ai-act --all, use a duration such as
   7d or 12h, a date such as 2026-03-31, a time such as 2026-03-31T12:00:00Z, or
   Unix seconds`.
-- `--label` or `--label-from` without `--format autofa`: `--label is used
-  only with --format autofa`. Both together: `--label and --label-from cannot
-  be used together`.
-- `--commits`, `--split` or `--include-prompt` without `--format task`:
-  `--split is used only with --format task`. `--format task` without
-  `--commits`: `--format task needs --commits RANGE, such as
-  origin/main..HEAD: ...`. `--split` without `--output`: `--split needs
-  --output FILE: the grading file is written next to it`.
-- `--anonymize` with `--format aw-session`, `autofa` or `task`: `--anonymize
-  is not used with --format task; it writes anonymized JSON only`.
 
 The lines never repeat the URL or a header, which can carry a token. They never
 repeat a `--since` or `--until` value either.
@@ -4268,7 +4269,7 @@ The one-word spelling `skills-eval` is deprecated and will be removed in 1.0.0; 
 | `--runs N` | Runs per case without its own `runs`; default is `3` |
 | `--timeout SECONDS` | Per-run timeout; default is `300` |
 | `--case ID` | Only this case. Repeatable |
-| `--workspace PATH` | With `--from-traces`: repository root for skill discovery when a run has no recorded cwd |
+| `--workspace PATH` | With `--from-traces`: repository root for skill discovery when a run has no recorded cwd, and where the case's `SKILL.md` is read for its invocation settings when the case has no `fixture_dir` |
 | `--skills-dir DIR` | Extra skill directory to scan. Repeatable |
 | `--save-traces DIR` | Copy each run's trace store to `DIR/<case_id>/run-<n>/` with `run.json`. Must be new or empty |
 | `--keep-workspaces` | Keep each run's temp workspace, traces, and agent logs |
@@ -4767,8 +4768,11 @@ wrote, for example in CI after a prompt or model change. The session defaults
 to the latest. Each step is a tool name and a hash of its input. The
 divergence score is the edit distance between the fixture's steps and the
 session's, divided by the length of the longer list, so it runs from 0 (the
-same) to 1. The report lists each step that moved, had its input changed, was
-removed or was added.
+same) to 1. The report lists the steps that moved. A fixture step that the
+session lacks is paired with a new session step of the same tool, as
+`changed input`, or else is `removed`. A new session step is `added` only when
+every fixture step of its tool is in the session too, so the list can miss an
+added step that the score counts, as in the example below.
 
 `regression` exits 1 when the score is above `--threshold`, and 0 otherwise.
 It prints one line on stderr and exits 1 when it cannot read the fixture or
@@ -4842,7 +4846,7 @@ without either, `drift` exits 1. With `--since Nd`, the newer half of the
 sessions in that window is the current set, and the older half is the baseline
 unless `--baseline FILE` or `--baseline-range` supplies one. `--current`
 always needs `--baseline FILE` or `--baseline-range`. Exits 1 when the drift
-score exceeds `--threshold` (default: 0.20). `--save-baseline FILE` writes the
+score is at or above `--threshold` (default: 0.20). `--save-baseline FILE` writes the
 current set's fingerprint to FILE and exits 0 without comparing.
 
 The `cost_usd` dimension uses each session's `agent-strace cost` total at the
@@ -4895,7 +4899,7 @@ Characterize an agent's recent behavior: tool mix, error rate, retry rate, file 
 | `--output FILE`, `-o FILE` | none | Also write the fingerprint JSON to FILE. With `--format text`, only the path is printed |
 | `--id ID` | `fp_` and the date of the earliest usable start | Fingerprint ID, saved as `fingerprint_id` and shown as `ID:` |
 | `--compare A.json B.json` | none | Compare two saved fingerprints instead of reading the store |
-| `--threshold N` | `0.20` | With `--compare`, exit 1 when the score is above N |
+| `--threshold N` | `0.20` | With `--compare`, exit 1 when the score is at or above N |
 | `--format text\|json` | `text` | Output format |
 
 `fingerprint` exits 1 when it finds no session.
@@ -5514,7 +5518,7 @@ character of an ID that `str.isprintable()` rejects as its escape.
 ```
 agent-strace audit [session-id] [--policy FILE] [--verify-chain]
 ```
-Check tool calls against a policy file. Flags sensitive file access even without a policy. Exits 1 on violations.
+Check tool calls against a policy file. Flags sensitive file access even without a policy. Exits 1 when a call breaks the policy. Sensitive file access alone is reported but exits 0.
 
 These files count as sensitive, at any depth:
 
@@ -5645,7 +5649,7 @@ calls, no API keys. `--since` takes a git date (default: `90 days ago`).
 agent-strace mcp-scan [--session ID] [--since DURATION_OR_DATE] [--watch]
                        [--patterns FILE] [--project-root DIR] [--format text|json]
 ```
-Scan recorded sessions for runtime MCP tool poisoning indicators. Checks include suspicious tool description instructions, description hash drift against earlier sessions, and risky sequences such as credential reads followed by external HTTP calls. It exits 1 when any finding has high severity, and 0 otherwise. `--watch` prints text whatever `--format` says, and exits 0 when the session's `session_end` event arrives.
+Scan recorded sessions for runtime MCP tool poisoning indicators. Checks include suspicious tool description instructions, description hash drift against earlier sessions, and risky sequences such as credential reads followed by external HTTP calls. It exits 1 when any finding has high severity, and 0 otherwise. Without `--session`, a session whose events cannot be read still counts in `Sessions scanned`, with no finding from it (see [non-object event data](#sessions-with-non-object-event-data) and [unreadable events](#sessions-with-mismatched-or-unreadable-events)). `--watch` prints text whatever `--format` says, and exits 0 when the session's `session_end` event arrives.
 
 | Flag | Description |
 |---|---|
@@ -5792,7 +5796,7 @@ agent-strace identity show
 agent-strace identity sign [session-id] [--agent-name NAME]
 agent-strace identity verify [session-id]
 ```
-Machine identity for agent sessions. `show` creates a persistent identity if one does not exist. It is stored in `~/.agent-trace/identity.json`, or in the file that `AGENT_TRACE_IDENTITY_FILE` names, and it holds the secret HMAC key. `sign` writes an HMAC-SHA256 signature to `identity.json` in the session directory, and creates the identity first if there is none. `verify` checks that signature with this machine's key, and exits 1 when the identity or the signature is missing or does not match. Both take the latest session when no ID is given.
+Machine identity for agent sessions. `show` creates a persistent identity if one does not exist. It is stored in `~/.agent-trace/identity.json`, or in the file that `AGENT_TRACE_IDENTITY_FILE` names, and it holds the secret HMAC key. The file gets the mode your umask gives, such as `0644`, so other users on the machine can read the key until you run `chmod 600` on it. A file that cannot be read as JSON is replaced by a new identity, without a message, the next time `show` or `sign` runs, and signatures made with the old key no longer verify. `sign` writes an HMAC-SHA256 signature to `identity.json` in the session directory, and creates the identity first if there is none. `verify` checks that signature with this machine's key, and exits 1 when the identity or the signature is missing or does not match. Both take the latest session when no ID is given.
 
 | Flag | Description |
 |---|---|
@@ -5959,7 +5963,7 @@ Weekly spend digest: total cost, top sessions, cost by tool, watchdog savings.
 | Flag | Description |
 |---|---|
 | `--since DATE` | Start of the window: an ISO date or time, or a duration such as `7d` or `24h`. Default: 7 days before `--until` |
-| `--until DATE` | End of the window, in the same forms (default: now). A date or time with no zone is local time |
+| `--until DATE` | End of the window, in the same forms (default: now). For both flags, a date or time with no zone is local time |
 | `--team TEAM` | Keep only sessions whose `team` metadata is exactly TEAM |
 | `--format text\|markdown\|json` | Output format (default: `text`) |
 | `--endpoint URL` | Accepted but not used: reading a remote collector is not implemented, so the report always reads the local store |
@@ -6146,13 +6150,15 @@ Start a server-side event collector. See [server.md](server.md) and the [collect
 
 A POST without `Content-Length`, or with `Transfer-Encoding` such as `chunked`, gets 411, and a `Content-Length` that is not decimal digits gets 400. The server closes the connection after each of these replies ([server.md](server.md#request-body-limit)).
 
-The server stores each `POST /events` line with a given session and `seq` once, so a client can resend a batch, and `GET /sessions/<id>` returns `event_count` and `max_seq`. It keeps the `seq` values in memory and stores nothing besides `meta.json` and `events.ndjson` ([server.md](server.md#resent-batches-and-counts)).
+The server stores each `POST /events` line with a given session and `seq` once, so a client can resend a batch, and `GET /sessions/<id>` returns `event_count` and `max_seq`. It keeps the `seq` values in memory and stores nothing for a session besides `meta.json` and `events.ndjson` ([server.md](server.md#resent-batches-and-counts)).
+
+`POST /evidence` stores a [standalone check report](collector-contract.md#standalone-check-reports), as `push --evidence-only` sends it, in its own `.<case code>.json` file in the storage directory, apart from the sessions, and `GET /evidence/<case code>` reads it back. A body over 4096 bytes gets 413, a report that breaks the contract 400, and a case code that a session or a different report already has 409 ([server.md](server.md#api-reference)).
 
 To refuse requests from web pages, the server answers 403 to any POST with an `Origin` header and, on a loopback bind without `--auth-key`, to any GET whose `Host` is not `localhost`, an IP address or an `--allow-host` name ([server.md](server.md#local-evidence-review)).
 
 The server has no SSO, so it refuses to start with `--auth`, `--oidc-issuer`, `--oidc-client-id`, `--oidc-client-secret` or `--enforce-sso`; set `AGENT_STRACE_AUTH_KEY` (or `--auth-key`) to require authentication.
 
-`keygen` prints a new `ast_`-prefixed API key to stdout. Set `AGENT_STRACE_AUTH_KEY` on the client side to inject the header automatically into all outbound collector requests.
+`keygen` prints a new `ast_`-prefixed API key to stdout. Give it to the server in `AGENT_STRACE_AUTH_KEY`. On an agent machine, the same variable adds `Authorization: Bearer <key>` to the events and session metadata that the hooks send to `AGENT_STRACE_ENDPOINT`, and [`org-report --endpoint`](#org-report) reads it when `--auth-key-file` is not given. [`login`](#login) and [`push`](#push) use the key saved in `~/.agent-strace/push.json` instead, [`apply`](#apply) takes `--auth-key`, and `watch --stream-to` sends no `Authorization` header.
 
 ### `auth`
 ```
@@ -6189,8 +6195,9 @@ Manage org-level and workspace-scoped role assignments. Org roles are `owner`,
 Supported actions are `read_sessions`, `run_agent`, `annotate`,
 `manage_policies`, `manage_identities`, `manage_workspaces`,
 `export_compliance`, `manage_rbac`, `manage_billing`, and `manage_sso`.
-Unknown actions require the effective `owner` role. `check` prints
-`allowed` and exits 0, or prints `denied` and exits 1, so a script can test it.
+Unknown actions require the effective `owner` role. `check` prints one line
+that ends `: allowed` and exits 0, or ends `: denied` and exits 1, so a script
+can test the exit code.
 
 Assignments are stored in `rbac.json` in the global trace store (`--trace-dir`, else `$AGENT_TRACE_DIR`, else `.agent-traces`).
 
@@ -6267,7 +6274,9 @@ the file that `log_path` names. Any other value, such as `silent`, logs
 nothing. A `#` at the start of a line or after a space starts a comment,
 except inside quotes. `retention clean --config FILE` reads FILE instead of
 the project policy, and the `clean` flags override both. A `--config` file
-that does not exist is ignored, and the project policy applies. A policy that
+that does not exist is ignored without a message, and `clean` then deletes by
+the project policy, so run it with `--dry-run` first when you pass a new path.
+A policy that
 cannot be used prints one `[retention]` line on stderr and exits 2.
 
 The optional `min_age_days` floor (a nonnegative integer, default 0) protects
@@ -6289,7 +6298,9 @@ agent-strace retention clean --dry-run
 agent-strace retention hold release HOLD_ID --reason "case 42 closed"
 ```
 
-Use the ID printed by `add` or `list` for `HOLD_ID`. A range selects existing
+Use the ID printed by `add` or `list` for `HOLD_ID`. `hold add SESSION` needs
+each whole stored session ID: a prefix prints `[retention] unknown session ID`
+and exits 2. A range selects existing
 sessions by start date, inclusive on both ends in UTC. Later imports need their
 own hold. Overlapping holds must all be released before cleanup can delete a
 session. Held sessions consume neither count nor size budget. Preview and cleanup
@@ -6651,8 +6662,9 @@ keep working on these sessions. The export formats include the data as stored,
 except that `json` and `ndjson` write a NaN or infinite number as `null`.
 `policy backtest` and `policy coverage` keep working too. They list a tool
 call with non-object data as `Tool: ? (malformed data)`, allowed, with no rule
-evaluated. `mcp-scan` without `--session` counts such a session as scanned and
-reports no finding from the events it could not read.
+evaluated. `mcp-scan` without `--session` counts such a session as scanned but
+reports no finding from any of its events, so it can print `No MCP poisoning
+indicators detected.` and exit 0. `mcp-scan --session ID` names the event.
 
 `watch` keeps running when a live event that one of its checks reads has
 non-object data. It skips the checks for that event, prints one line such as
@@ -7054,7 +7066,8 @@ lists the session.
 `baseline update`, `budget-report`, `curve`, `dashboard --trend`, `inflation`,
 `mcp-scan` without `--session`, `oncall`, `optimize`, `sample`, and
 `team-report` go on without the session's events, as before. `mcp-scan` still
-counts the session as scanned, and `oncall` lists no file from it. `dashboard` shows the session as not priced. Earlier versions stopped
+counts the session as scanned, with no finding from it, and `oncall` lists no
+file from it. `dashboard` shows the session as not priced. Earlier versions stopped
 `dashboard` with a traceback when a line was not an object or had no
 `event_type`. `watch`, `mcp-scan --watch`, and `skills` skip a line they cannot
 parse.
