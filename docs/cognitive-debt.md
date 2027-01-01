@@ -102,7 +102,7 @@ The JSON has `outcomes.days`, `outcomes.totals` and one entry per session in
 | `fixed_lines` | The part of `rewritten_lines` that a fix changed |
 | `untouched_lines` | The other merged lines |
 | `merges` | The commits that added the lines, with `pull_request`, `merged_at`, `lines` and `link`: `run` when three of the lines or more are in a row, `half` when they are only half of what the session wrote |
-| `changes` | The commits that changed them: `kind`, `commit`, `pull_request`, `changed_commit`, `days_after_merge`, `lines` and `by_session`: `true` for lines the session changed itself. Those are not in the counts above |
+| `changes` | The commits that changed them: `kind`, `commit`, `pull_request`, `changed_commit`, `days_after_merge`, `lines` and `by_session`: `true` for lines the session changed itself, when the commit puts in what the session wrote there, or nothing. Those are not in the counts above |
 
 `totals.sessions` counts every outcome. The line counts in `totals` are of the
 judged sessions only: `reverted`, `fixed`, `rewritten` and `untouched`.

@@ -71,6 +71,13 @@ _FIX_WORDS = re.compile(
     r"|(?:bug|regression)s?\b(?![ -](?:reports?|templates?|trackers?|tests?|testing|suites?)\b))",
     re.IGNORECASE,
 )
+# The subject git, GitHub, GitLab or Bitbucket writes for a merge names the branch.
+_MERGE_SUBJECT = re.compile(
+    r"Merge (?:pull request #\d+ (?:from|in) |(?:remote-tracking )?branch(?:es)? '|tags? '|commit ')"
+    r"|Merged in \S+ \(pull request #\d+\)"
+)
+# Gitea and Forgejo put the title in the subject, and the branch after it.
+_TITLED_MERGE = re.compile(r"(Merge pull request '.*' \([#!]\d+\)) from \S+ into \S+")
 # The title a revert quotes is not its own wording.
 _QUOTED_TITLE = re.compile(r'\b(?:Revert|Reapply) ".*"')
 # The pull request a commit on the branch came from. Messages are untrusted, so
@@ -119,6 +126,19 @@ def _git_line(cwd: str, *args: str) -> str:
 def _words(rows: Iterable[str]) -> int:
     """Count the lines that hold a word. A lone brace is in every file."""
     return sum(1 for row in rows if _WORD.search(row))
+
+
+def _wording(message: str, *, merged: bool) -> list[str]:
+    """Return the subject, or for a merge the title that the forges put below it.
+
+    The subject git or a forge gives a merge names the branch, which is no wording.
+    Only a whole subject is matched: a search at every place in it takes quadratic time.
+    """
+    rows = [row for row in message.split("\n") if row.strip()]
+    if merged and _MERGE_SUBJECT.match(message):
+        return rows[1:2]
+    titled = _TITLED_MERGE.fullmatch(rows[0]) if merged and rows else None
+    return [titled[1]] if titled else rows[:1]
 
 
 # ---------------------------------------------------------------------------
@@ -257,13 +277,8 @@ class _Step:
 
     @property
     def headline(self) -> str:
-        """The subject, or for a merge the title that GitHub and GitLab put below it.
-
-        The subject git gives a merge names the branch, which is no wording.
-        """
-        rows = [row for row in self.message.split("\n") if row.strip()]
-        named = self.merged and self.message.startswith("Merge ")
-        return "\n".join((*(rows[1:2] if named else rows[:1]), self.title))
+        """The subject's wording, and the title of the pull request when a token was given."""
+        return "\n".join((*_wording(self.message, merged=bool(self.merged)), self.title))
 
     @property
     def text(self) -> str:
@@ -464,7 +479,7 @@ class _History:
         return Counter(_plain(split_lf_lines(data.decode("utf-8", "replace"))))
 
     def subjects(self, step: _Step, path: str) -> str:
-        """Return the subjects of the commits *step* merged that changed the file."""
+        """Return the wording of the commits *step* merged that changed the file."""
         if not step.merged:
             return ""
         key = (step.commit, path)
@@ -474,8 +489,10 @@ class _History:
                 self.cwd, "--literal-pathspecs", "log", "--no-color", "--format=%H",
                 step.commit, f"^{step.parent}", "--", *names,
             ).split()
+            # A merge inside the pull request is read as the one on the branch is.
             self._subjects[key] = "\n".join(
-                step.merged[commit].partition("\n")[0] for commit in listed if commit in step.merged
+                row for commit in listed if commit in step.merged
+                for row in _wording(step.merged[commit], merged=True)
             )
         return self._subjects[key]
 
@@ -598,10 +615,13 @@ def _match(
 
 def _move(
     lines: Sequence[tuple[int, str]], hunks: Sequence[_Hunk],
-) -> tuple[list[tuple[int, str]], list[str]]:
-    """Return the lines that *hunks* leave, with their new numbers, and the texts they change."""
+) -> tuple[list[tuple[int, str]], list[tuple[str, tuple[str, ...]]]]:
+    """Return the lines that *hunks* leave, with their new numbers, and the ones they change.
+
+    Each changed line is its text and the lines that its hunk adds.
+    """
     kept: list[tuple[int, str]] = []
-    changed: list[str] = []
+    changed: list[tuple[str, tuple[str, ...]]] = []
     at = shift = 0
     for hunk in hunks:
         # A hunk that removes nothing adds its lines after old_start.
@@ -609,7 +629,7 @@ def _move(
         end = bisect_left(lines, (start,), at)
         kept.extend((number + shift, text) for number, text in lines[at:end])
         at = bisect_left(lines, (start + hunk.old_count,), end)
-        changed.extend(text for _, text in lines[end:at])
+        changed.extend((text, hunk.added) for _, text in lines[end:at])
         shift += len(hunk.added) - hunk.old_count
     kept.extend((number + shift, text) for number, text in lines[at:])
     return kept, changed
@@ -685,10 +705,16 @@ def _follow(step: _Step, session: _Session, history: _History, days: float) -> N
             new = moved.get(path)
             if new is not None:
                 touched.append(new)
+                kept = Counter(text for _, text in lines)
                 lines, gone = _move(lines, history.hunks(step, new, spaces=False))
                 file.replay(step.time + 1)
-                # The session took these out itself.
-                taken_out = sum(1 for text in gone if not file.lines[text])
+                # The session's own change puts in nothing, or a line it wrote that this merge does not hold.
+                fresh = file.lines - kept
+                taken_out = sum(
+                    1 for text, put in gone
+                    if not file.lines[text]
+                    and (not _words(put) or any(fresh[row] for row in put if _WORD.search(row)))
+                )
                 merge.lines -= taken_out
                 own += taken_out
                 changed += len(gone) - taken_out
