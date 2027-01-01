@@ -34,7 +34,7 @@ from .ci_crosscheck import CIResult, apply_crosscheck
 from .disclosure_check import DisclosureConfig, assess_disclosure
 from .external_evidence import ExternalEvidence
 from .inert import inert
-from .pr_comment import _safe_code_text, _safe_text, pull_request_head_sha
+from .pr_comment import _code_span, _safe_text, pull_request_head_sha
 from .reviewability import (
     CONFIDENCES,
     FINDINGS,
@@ -878,7 +878,7 @@ class NoteEvidence:
         return self._lines(lambda value: inert(value), lambda value: inert(value))
 
     def markdown_lines(self) -> list[str]:
-        return self._lines(lambda value: f"`{_safe_code_text(value)}`", _safe_text)
+        return self._lines(_code_span, _safe_text)
 
 
 def find_note(*, commits_range: str = "", cwd: str | None = None) -> NoteEvidence:

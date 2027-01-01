@@ -3642,7 +3642,7 @@ class TestArtifacts(_StoreCase):
         report = ReviewReport("b", both, (), Threshold(), artifacts=Artifacts(str(packet)))
         self.assertEqual(report.artifacts.packet_session, legacy)
         self.assertIn(
-            "Covers session `old run \u00fc &amp; 'x'` only (1 of 2 linked sessions).",
+            "Covers session `old run \u00fc & 'x'` only (1 of 2 linked sessions).",
             render_markdown(report))
         self.assertIn(f"Covers session {legacy} only (1 of 2 linked sessions).", _text(report))
         long_id = "a" * 200
@@ -5362,7 +5362,10 @@ class TestNetworkScope(_StoreCase):
         markdown = render_markdown(report)
         row = next(line for line in markdown.splitlines() if line.startswith("| ✅ | Scope |"))
         self.assertEqual(row.replace("\\|", "").count("|"), 6)
-        self.assertNotIn("<img", row)
+        # The host reads as recorded in its code span, which shows no HTML.
+        # Plain text around the spans is escaped.
+        self.assertIn("Network hosts outside allowlist: `bad\\|host<img src=x>\\x1b[31m.example`", row)
+        self.assertEqual(row.count("<img"), 1)
         self.assertNotIn("\x1b", row)
         self.assertNotIn("\\/", row)
         self.assertIn("shell/pipe", row)
@@ -5485,6 +5488,54 @@ class TestNetworkScope(_StoreCase):
         text = out.getvalue()
         self.assertIn("Changed during the session with no recorded write: invoice.py", text)
         self.assertIn("Network hosts: api.example (shell)", text)
+
+
+class TestMarkdownCodeSpans(unittest.TestCase):
+    """The review's Markdown shows recorded text in code spans as it is.
+
+    A code span shows no HTML, entity, link or mention, so its text is not
+    escaped. Text around the spans still has its HTML escaped.
+    """
+
+    def test_an_external_signal_subject_reads_as_recorded(self):
+        from agent_trace.external_evidence import SOURCE_MADE_WITH, ExternalEvidence, ExternalSignal
+
+        signal = ExternalSignal(
+            SOURCE_MADE_WITH, "inconclusive", "medium", "Says <b>hi</b>.", "Tool <2.0> & @team",
+        )
+        report = ReviewReport("b", (), (), Threshold(), external=ExternalEvidence(
+            "main..feature", "", (signal,),
+        ))
+        lines = render_markdown(report).splitlines()
+        self.assertIn(
+            "- Made-with trailer `Tool <2.0> & @team`: inconclusive (medium). Says &lt;b&gt;hi&lt;/b&gt;.",
+            lines,
+        )
+        self.assertTrue(any(line.startswith("**External evidence** (commits `main..feature`).") for line in lines))
+
+    def test_a_subject_with_backticks_keeps_its_span(self):
+        from agent_trace.external_evidence import SOURCE_MADE_WITH, ExternalEvidence, ExternalSignal
+
+        signal = ExternalSignal(SOURCE_MADE_WITH, "inconclusive", "medium", "<i>", "`a` <b>")
+        report = ReviewReport("b", (), (), Threshold(), external=ExternalEvidence("r", "", (signal,)))
+        self.assertIn(
+            "- Made-with trailer `` `a` <b> ``: inconclusive (medium). &lt;i&gt;",
+            render_markdown(report).splitlines(),
+        )
+
+    def test_a_markdown_line_stays_on_one_line(self):
+        from agent_trace.reviewability import _markdown_line
+
+        # A line break could start a block, such as HTML, so it becomes a space.
+        self.assertEqual(_markdown_line("one\n<two> `<c>`"), "one &lt;two&gt; `<c>`")
+
+    def test_linked_sessions_read_as_recorded(self):
+        report = ReviewReport("b", (LinkedSession("run@x<1>|`", "branch"),), (), Threshold())
+        self.assertIn(
+            "- `` run@x<1>|` `` (agent-trace session), linked by `branch`: "
+            "session git branch matches the PR branch",
+            render_markdown(report).splitlines(),
+        )
 
 
 if __name__ == "__main__":

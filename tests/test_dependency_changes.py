@@ -803,6 +803,20 @@ class TestReview(Repository):
         )
         self.assertNotIn("tok3n", out.getvalue() + markdown + json.dumps(report.to_dict()))
 
+    def test_markdown_shows_names_and_versions_as_recorded(self):
+        # A code span shows its text as it is, so >=, < and @ are not
+        # written as entities such as &gt; and &#64;.
+        self.change(
+            {"requirements.txt": "", "package.json": {"devDependencies": {}}},
+            {"requirements.txt": "requests>=2.32\nurllib3<3\n",
+             "package.json": {"devDependencies": {"@types/node": ">=20 <23 || 24"}}},
+        )
+        report, _ = self.review(linked=False)
+        self.assertIn(
+            "Dependencies changed: `@types/node` `>=20 <23 \\|\\| 24` added, `requests` `>=2.32` added, "
+            "`urllib3` `<3` added Changed in the PR", render_markdown(report),
+        )
+
     def test_the_change_record_has_a_block(self):
         self.change({"requirements.txt": ""}, {"requirements.txt": "flask==3.0.0\n"})
         self.session("Add flask")
