@@ -572,6 +572,8 @@ Each write counts the lines it adds, read from the argument shapes of Claude Cod
 | `--agent-trace-records FILE` | Also count agent lines from [Agent Trace](git-ai-and-agent-trace.md) records |
 | `--outcome-days N` | Also follow each session's lines for N days after merge, at most `3650`; default is `0`, which leaves the outcomes out |
 
+`--since` and `--until` take a duration as `Nd`, `Nh`, `Nm` or `Ns`, such as `7d` or `24h`, or an ISO date or time. A date, or a time with no zone, is UTC, and the report shows its dates in UTC.
+
 With `--outcome-days N`, the report also says what happened to each session's lines after they were merged: `reverted`, `fixed`, `rewritten` or `untouched`. A session whose days have not passed is `too_recent`, never `untouched`. It reads local git history; with `--github-token` it also reads the titles and descriptions of the pull requests that matter. Without the flag, the JSON report's `outcomes` is `null`. See [Outcomes after merge](cognitive-debt.md#outcomes-after-merge).
 
 `--json-output` and `--badge-output` let one run write every format, so the reports agree and GitHub is asked once. They are written before the main output; if any file cannot be written, `cognitive-debt` exits 1 with "report output could not be written safely". In one run, each GitHub API request is made at most once and shared by every file that needs it. When a request fails, those files count no GitHub review, and one warning on stderr gives the number of failed requests.
@@ -6404,10 +6406,12 @@ Weekly spend digest: total cost, top sessions, cost by tool, watchdog savings.
 | Flag | Description |
 |---|---|
 | `--since DATE` | Start of the window: an ISO date or time, or a duration such as `7d` or `24h`. Default: 7 days before `--until` |
-| `--until DATE` | End of the window, in the same forms (default: now). For both flags, a date or time with no zone is local time |
+| `--until DATE` | End of the window, in the same forms (default: now). |
 | `--team TEAM` | Keep only sessions whose `team` metadata is exactly TEAM |
 | `--format text\|markdown\|json` | Output format (default: `text`) |
 | `--endpoint URL` | Accepted but not used: reading a remote collector is not implemented, so the report always reads the local store |
+
+`--since` and `--until` take a duration as `Nd`, `Nh`, `Nm` or `Ns`, such as `7d` or `24h`, or an ISO date or time. A date, or a time with no zone, is UTC, and the report shows its dates in UTC.
 
 ### `team-report`
 ```
@@ -6424,6 +6428,8 @@ A session's modified files are those its write calls and `file_write` events nam
 | `--by author\|branch\|pr` | Group by git author, active branch, or PR inferred from branch names like `pr-123` (default: `author`) |
 | `--export text\|csv\|json` | Output format (default: `text`). `csv` is intended for spreadsheets and finance workflows |
 | `--outlier-threshold N` | Flag sessions whose cost is above `N` times the report average; default is `2.0` |
+
+`--since` and `--until` take a duration as `Nd`, `Nh`, `Nm` or `Ns`, such as `7d` or `24h`, or an ISO date or time. A date, or a time with no zone, is UTC, and the report shows its dates in UTC.
 
 Session costs are `agent-strace cost` totals at the default model. A session
 that command refuses, or whose events cannot be read, is not priced: it is left
