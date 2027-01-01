@@ -4,7 +4,7 @@ The core package and VS Code extension have independent release lines.
 
 | Line | Tag | Version sources |
 |---|---|---|
-| Core | `vX.Y.Z` | Python package, Copilot plugin, and plugin marketplace metadata |
+| Core | `vX.Y.Z` | Python package, plugins, marketplace metadata, `server.json`, and the Action and GitLab component pins |
 | VS Code extension | `vscode-vX.Y.Z` | Extension package and lock metadata |
 
 Do not make one line wait for, inherit, or publish the other line.
@@ -43,9 +43,11 @@ Set the same `X.Y.Z` value in:
 - `plugins/agent-strace-codex/.codex-plugin/plugin.json`
 - `server.json` at the top level and at `packages[0].version`
 - every `Siddhant-K-code/agent-trace@vX.Y.Z` Action pin in `README.md`,
-  `docs/`, and `examples/` (today `README.md`, `docs/commands.md`,
-  `docs/review.md`, and `examples/ci/agent-eval.yml`). The pinned tag decides
-  the CLI version the Action installs.
+  `docs/`, and `examples/` (today `README.md`, `docs/ci-agents.md`,
+  `docs/cognitive-debt.md`, `docs/commands.md`,
+  `docs/git-ai-and-agent-trace.md`, `docs/review.md`,
+  `examples/ci/agent-eval.yml` and `examples/ci/cognitive-debt-weekly.yml`).
+  The pinned tag decides the CLI version the Action installs.
 - the `version` input default in `templates/agent-review.yml`, the GitLab
   CI/CD component, and every `Siddhant-K-code/agent-trace/vX.Y.Z/` include URL
   for it in `README.md`, `docs/`, and `examples/` (today `docs/review.md`).
@@ -53,7 +55,9 @@ Set the same `X.Y.Z` value in:
 
 The core tag and GitHub release use `vX.Y.Z`. PyPI reports `X.Y.Z`.
 The generated Gemini extension reads the same Python `__version__` value and is
-checked during release validation.
+checked during release validation. Between releases, `server.json` may name a
+later version than `__version__`: the first release that ships the current
+MCP server, never an older one. The release pull request sets both to `X.Y.Z`.
 
 ### Release order
 
@@ -67,12 +71,16 @@ checked during release validation.
    knowing that the entry describes an older provider release. See
    [capture matrix freshness](capture-matrix.md#freshness).
 4. Merge the release pull request to `main`.
-5. The `Release` workflow checks core parity, creates `vX.Y.Z`, and creates the
-   GitHub release at the triggering commit. Its notes are GitHub's generated
+5. The `Release` workflow runs the plugin metadata tests, checks core parity,
+   creates `vX.Y.Z`, and creates the GitHub release at the triggering commit.
+   Its runs wait for each other, so a push that lands while a release is being
+   created finds that release and skips. Its notes are GitHub's generated
    notes from the previous core tag, so extension tags are ignored. They list
    each pull request with its author and thank first-time contributors in a
-   New Contributors section. Add a short summary above them by editing the
-   release.
+   New Contributors section. As soon as the release exists, edit it to add a
+   short summary above them and an `## Upgrade notes` section after them:
+   `update` shows the notes once PyPI has the version. See
+   [Upgrade notes](#upgrade-notes).
 6. The same workflow dispatches `Publish to PyPI` at the exact core tag. This
    explicit dispatch is required because a release created by `GITHUB_TOKEN`
    does not start a `release: published` workflow.
@@ -89,6 +97,40 @@ checked during release validation.
 `Publish to PyPI` also retains its release trigger for core releases created
 outside the automated workflow and a manual dispatch with a required core tag.
 Extension release tags are explicitly ignored.
+
+### Upgrade notes
+
+[`agent-strace update`](commands.md#update) reads the GitHub release notes of
+every release between the installed version and the latest one, and prints
+their upgrade notes first, under a red heading, before it asks to upgrade.
+The generated notes list only pull request titles. The upgrade notes say what
+changes for someone who upgrades: a new refusal or exit code, a changed
+default or output field, a new file or request, or a step to take first. Write
+one bullet per change and name its pull request:
+
+```markdown
+## Upgrade notes
+
+- `mcp-scan --since` now exits 1 on a value it cannot read, such as `2w` (#1068)
+```
+
+`update` reads the section this way (`src/agent_trace/update.py`):
+
+- A heading whose text starts with `Upgrade note` or `Breaking change`, in
+  any case, starts the section. The next heading ends it, so keep it last.
+- Each bullet is one note. A line right under it continues it, and a blank
+  line ends it. Any other line in the section is a note too, so write no
+  placeholder such as `None`.
+- Each note prints on one line. A note over 160 characters (`_LINE_LIMIT`)
+  is cut to 160, ending with `…`. A markdown link prints as its text and its
+  URL in parentheses, and the URL counts toward the 160. Keep each note under
+  160 characters and put a link last.
+- `update` prints at most 20 notes across the releases it lists, then
+  `and N more`. It reads the first 400 lines and 65,536 characters of each
+  release body, and only the newest 100 releases.
+
+Once PyPI has the version, `agent-strace update --check` on an older install
+prints the notes as users see them.
 
 ### README demo image
 
@@ -212,9 +254,9 @@ workload identity path (`vsce publish --azure-credential` with a service
 connection) is documented for Azure Pipelines.
 
 Global Azure DevOps personal access tokens, the only PAT type that can publish
-to the Marketplace, stop working on January 27, 2027. The VS Code publishing
-guide still states December 1, 2026, so finish this setup before December 1,
-2026.
+to the Marketplace, stop working on January 27, 2027. `publish-vscode.yml`
+reads no token: it publishes with `vsce publish --oidc` and
+`ovsx publish --trusted-publishing` only, so it needs the setup below.
 
 One-time setup, done once by the publisher owner before the next
 `vscode-vX.Y.Z` tag:
