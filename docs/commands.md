@@ -3324,6 +3324,7 @@ Export a session. See [production.md](production.md) for per-backend OTLP setup.
 | Add a session to an NVIDIA AutoFA dataset | `--format autofa` |
 | Give a session to a tool that reads ATIF | `--format atif` |
 | Run the session's task again, against another model or instructions | `--format task --commits RANGE` |
+| List every change merged in a period, with its evidence | `--format changes --since DATE`, or `changes-csv` |
 | Send eval scores or behavioral metrics | `--scores`, `--metrics`, `--backend` |
 | Share a session without the user, host and home paths | `--anonymize` |
 
@@ -3511,7 +3512,8 @@ agent-strace export --format changes --since 2026-10-01 --until 2026-12-31 \
 The first line is the header. Then comes one row per pull request merged in the
 period, by merge time (`"record": "change"`), and after them one row per commit
 on the branch that no merged pull request covers (`"record": "direct_change"`).
-`--format changes-csv` takes the same flags and writes the same as CSV: the header as `# name,value` rows, then a table.
+`--format changes-csv` takes the same flags and writes the same as CSV: the
+header as `# name,value` rows, then a table.
 
 | Field of a row | Contents |
 |---|---|
@@ -3568,8 +3570,9 @@ grep -v '^"# ' changes.csv | shasum -a 256    # CSV
   and files over 4 MiB are not read.
 - `--sample N` marks N pull requests and leaves the other rows in place. The pull
   requests, by merge time, are cut into N groups of equal size, and Python's
-  `random.Random(SEED)` draws one in each, where SEED is the string in `sample.seed`. So the same pull requests and seed give
-  the same sample on every Python version.
+  `random.Random(SEED)` draws one in each, where SEED is the string in
+  `sample.seed`. So the same pull requests and seed give the same sample on
+  every Python version.
   Without `--seed`, a random seed is made up and written to the header. Direct
   changes are not drawn from: look at each one. The sample is for your own
   control testing. An external auditor draws their own.
@@ -3690,8 +3693,9 @@ not read `--output`.
 document with the default `json`, and also with `csv`, `ndjson`, `otlp`,
 `otlp-genai`, `temporal` and `eu-ai-act`, whose own format it does not write.
 `--format ocsf` and `atif` anonymize their own format, and `aw-session`,
-`autofa` and `task` refuse the flag. `--anonymize --dry-run` prints the
-counts only and writes nothing. Export reads the rules from
+`autofa`, `task`, `changes` and `changes-csv` refuse the flag.
+`--anonymize --dry-run` prints the counts only and writes nothing. Export
+reads the rules from
 `--anonymize-config FILE`, else from `.agent-strace/anonymize.yaml` or
 `.agent-strace/anonymize.yml`, as UTF-8 with or without a byte order mark. A
 FILE that is missing, cannot be read, is not UTF-8 or holds no rule with a
@@ -3810,8 +3814,9 @@ exit 1:
 - `--anonymize` with `--scores`, `--metrics` or `--backend`, which send the
   session as recorded: `--anonymize is not used with --backend; it writes
   anonymized JSON only`, or the flag it is not used with.
-- `--anonymize` with `--format aw-session`, `autofa` or `task`: `--anonymize
-  is not used with --format task; it writes anonymized JSON only`.
+- `--anonymize` with `--format aw-session`, `autofa`, `task`, `changes` or
+  `changes-csv`: `--anonymize is not used with --format task; it writes
+  anonymized JSON only`.
 - `--anonymize-config` without `--anonymize`, which would export the session
   as recorded: `--anonymize-config requires --anonymize`.
 - `--label` or `--label-from` without `--format autofa`: `--label is used
@@ -3866,7 +3871,15 @@ exit 1:
 - `--change-records`, `--sample` or `--seed` without `--format changes` or
   `changes-csv`: `--sample is used only with --format changes or changes-csv`. And
   with one of them, a session ID, `--all`, `--scores`, `--metrics`, `--backend`,
-  `--anonymize`, a missing `--since`, or `--seed` without `--sample`.
+  `--anonymize`, `--dry-run`, a missing `--since`, or `--seed` without
+  `--sample`, such as `--dry-run is not used with --format changes; it needs
+  --anonymize`. Neither `--anonymize` nor `--anonymize-config` applies to these
+  formats: `--anonymize-config` alone gets `--anonymize-config requires
+  --anonymize`, and with `--anonymize` the line is `--anonymize is not used
+  with --format changes; it writes anonymized JSON only`. A `--sample` below 1
+  gets `invalid --sample value: use a number of pull requests from 1`, and a
+  `--seed` that is empty, over 100 characters or not printable gets `invalid
+  --seed value: use 1 to 100 printable characters`.
 
 The lines never repeat the URL or a header, which can carry a token. They never
 repeat a `--since` or `--until` value either.
