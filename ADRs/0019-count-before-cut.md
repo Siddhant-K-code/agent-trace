@@ -51,41 +51,59 @@ A cut `tool_result` gets one new field, beside `output_chars` and
 
 | Key | Value |
 |---|---|
-| `found` | How many summary lines the output has. `0` when there are none |
+| `found` | How many summaries the output has. `0` when there are none. For unittest, the `Ran N tests` line and its result line are one. For Jest and Vitest, each line is one |
 | `summaries` | The first 8 of them, in order |
 | `runner` | `unittest`, `pytest`, `jest` or `vitest` |
 | `counts` | Whole numbers under the runner's own words, such as `error`, `xpassed`, `deselected` or `expected failures`. `{}` for pytest's `no tests ran` |
 | `line` | Jest and Vitest only, which print several lines: `Test Suites`, `Test Files`, `Tests` or `Errors` |
 | `result` | unittest only: `OK`, `FAILED` or `NO TESTS RAN` |
 | `stopped_early` | `true` when pytest says the run was interrupted or crashed |
-| `coverage_missed` | `true` when the runner says a coverage limit was not met |
+| `coverage_missed` | `true` when pytest, Jest or Vitest says a coverage limit was not met |
 | `unparsed` | `true` for a line that looks like a summary but does not parse. It has no `counts` |
 
-The last three are left out when they do not apply. Plurals are stored as
+The last three are left out when they do not apply. A line looks like a summary
+when it matches `runner_summary._RETRY_FOOTERS`, which also catches one that is
+cut off. The runner prints a stop or a missed coverage limit on a line of its
+own, so that flag goes on every entry of that runner. Plurals are stored as
 `runner_summary` reads them today, so pytest's `errors` is `error`. `counts`
 also holds the totals needed to check that the numbers add up: `ran` for
 unittest, `total` for Jest and Vitest, and both for Jest's `1 of 2 total`.
 
-`push` reads `unknown` when a line is `unparsed`, when `found` is larger than
-the list, or when a runner has more summaries than one run prints.
+`push` makes no label from the counts when a line of the test's own runner is
+`unparsed`, when `found` is larger than the list, or when that runner has more
+summaries than one run prints.
 
 ### What is counted
 
 - **The text.** The output streams, joined as `output_text` joins them, not
   the JSON the hook stores. In that JSON every newline is escaped, so no
-  summary line would match. If the agent says it cut the output itself,
-  nothing is counted.
+  summary line would match.
+- **As the hook received it.** Nothing is counted when the agent says it cut the
+  output itself, as `output_text` checks it: `truncated`, `output_truncated` or
+  `content_omitted` is set, or a stream ends in `...` or `... (truncated)`. An
+  agent that shortens the middle of a long output without such a mark can hide
+  a summary. That is a known limit.
 - **Before redaction.** Only numbers and fixed words are saved, so no secret
   can pass through. A result marked `redacted` can therefore get a label from
   its counts. Today one redacted value, such as a commit ID, makes it
-  `unknown`.
+  `unknown`. An output that is not cut gets no counts, so with a redacted value
+  it still reads `unknown`. This ADR does not change that rule.
 - **Only tests.** The command comes from `tool_input`, which Claude Code sends
   with the result. The hook sorts it with `is_shell_call`, `shell_shape` and
   `segment_label`, as `code_state.before_check` does. An agent that does not
   send the command gets no counts and reads `unknown`, as today.
 - **All four formats, whatever the command.** `npm test` can run Jest, and a
   later `push` could then read it.
-- **Not failed calls.** A cut error already reads `failed` from its exit code.
+- **Not failed calls.** Since
+  [#1072](https://github.com/Siddhant-K-code/agent-trace/pull/1072), a cut error
+  reads `failed` when the tool reported the failure and the exit code belongs to
+  the test. Any other cut error, such as one from `cd src && pytest`, stays
+  `unknown` and has no counts to fall back on.
+- **Not when the output reports a failure.** Some agents put the exit code inside
+  the result object or on its last line, where the cut can drop it. The counts
+  alone could then read as a pass. So the hook reads the whole output with
+  `tool_result_status` first, and counts nothing when that finds a nonzero or a
+  conflicting status.
 - **Not with `hook --metadata-only`.** `push` cannot label those calls, because
   their command is not saved.
 
@@ -104,22 +122,27 @@ for a cut result:
 | Not zero | Failure | `failed` | `exit_code` |
 | Any | No tests ran, stopped early or coverage missed, with no failure counted | As without counts | As without counts |
 
+The exit code is the one the event still has after the cut. A zero that the cut
+drops counts as none.
+
 ### Cost
 
-The hook runs on every tool call, so it counts only after a cut.
+The hook runs on every tool call, so it counts only after a cut. It first looks
+for a `command` or `cmd` in `tool_input`, so a cut `Read` or `Grep` loads
+nothing. Only then does it load `session_paths`, `validation_commands`,
+`session_outcome` and `runner_summary`. It never loads `code_state` or
+`verification`.
 
 | Tool call | Extra time |
 |---|---|
 | Output not cut | none |
-| Output cut, not a test, including `Read` | about 12 ms |
-| Output cut, a test with 20 KB of output | about 20 ms |
-| Output cut, a test with 1 MB of output | about 80 ms |
+| Output cut, no command, such as `Read` | none |
+| Output cut, a command that is not a test | about 4 ms |
+| Output cut, a test with 20 KB of output | about 5 ms |
+| Output cut, a test with 1 MB of output | about 23 ms |
 
-The 12 ms are spent loading the code that sorts commands. Sorting one takes
-under 1 ms. These are medians of 20 runs of a prototype, each in a new process,
-with Python 3.14 on one Apple M5 laptop. Without counting, the whole hook takes
-about 260 ms for the 1 MB output. The pull request with the code measures the
-real hook.
+Most of the 4 ms is loading those modules. These are medians of 20 runs of the
+step 1 code, each in a new process, with Python 3.14 on one Apple M5 laptop.
 
 ## Alternatives considered
 
@@ -139,8 +162,9 @@ real hook.
   and type checkers such as `ruff` and `tsc`.
 - The seven keys of `data.verification` do not change. The
   [collector contract](../docs/collector-contract.md#optional-verification-evidence)
-  does: a pass or a failure from `runner_summary` can have a `truncated` reply.
-  A pass from `exit_code` still needs a `recorded` one.
+  does. A failure from `exit_code` can have a `truncated` reply (#1072), and so
+  can a pass or a failure from `runner_summary` (this ADR). A pass from
+  `exit_code` still needs a `recorded` one.
   `tests/fixtures/verification.ndjson` gets a cut pass.
 - The metadata tier drops `output_counts`, as it drops `verification`.
   Otherwise it would send the key with its values omitted.
