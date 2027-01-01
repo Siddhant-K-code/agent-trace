@@ -173,6 +173,7 @@ from .assertion_changes import assertion_notice
 from . import test_transitions
 from .runner_summary import NoPass, output_text, retry_notice, summary_evidence
 from .suppression_changes import suppression_evidence
+from .test_integrity import LISTED_ONLY, integrity_evidence
 from .network_activity import (
     analyse_sessions as _analyse_network,
     normalize_allow_host as _normalize_allow_host,
@@ -1575,6 +1576,7 @@ def _validation(
     # (completion key, session_id, fact) for each suppression or skip a
     # recorded edit adds. Ordered against the runs below; never holds code text.
     suppressions: list[tuple[tuple[float, int, int], str, dict[str, Any]]] = []
+    integrity: list[dict[str, str]] = []
     claim: Claim | None = None
     transitions = []
     shell_calls = 0
@@ -1598,6 +1600,12 @@ def _validation(
             done = results.get(edit_index, edit_index)
             key = (float(session.events[done].timestamp), rank, done)
             suppressions.append((key, session.session_id, fact))
+        integrity.extend(
+            {**fact, "session_id": session.session_id}
+            for fact in integrity_evidence(
+                session.events, results, outcomes, cwd, unapplied=unapplied,
+            )
+        )
         reports: list[tuple[int, str, bool]] = []
         first_write = len(writes)
         other_edits = []
@@ -1784,6 +1792,8 @@ def _validation(
             facts["background_shells"] = background_shells
         if suppressions:
             facts["suppressions"] = [fact for _, _, fact in suppressions]
+        if integrity:
+            facts["test_integrity"] = integrity
         if tool_calls:
             detail = (
                 f"No known test or check command among "
@@ -1832,6 +1842,8 @@ def _validation(
         facts["unresolved_failures"] = unresolved
     if suppressions:
         facts["suppressions"] = [fact for _, _, fact in suppressions]
+    if integrity:
+        facts["test_integrity"] = integrity
 
     def describe(run: dict[str, Any]) -> str:
         if run["outcome"] == "unknown":
@@ -1850,7 +1862,7 @@ def _validation(
         source += " including a later log read"
     if any("assertion_change" in run for run in final):
         source += "; runner diagnostics and a recorded test edit"
-    if suppressions:
+    if suppressions or integrity:
         source += "; recorded file edits"
 
     detail = "Last run: " + "; ".join(describe(run) for run in final) + "."
@@ -1878,11 +1890,22 @@ def _validation(
         if len(followed) > _PATH_PREVIEW:
             named += f" +{len(followed) - _PATH_PREVIEW} more"
         detail += f" {len(followed)} {noun} added after a failing run: {named}."
+    weakened = [fact for fact in integrity if fact["category"] != LISTED_ONLY]
+    for heading, group in (
+        ("Test integrity", weakened),
+        ("Test detection in non-test code", [f for f in integrity if f["category"] == LISTED_ONLY]),
+    ):
+        if group:
+            named = ", ".join(f"{f['file']} ({f['rule']})" for f in group[:_PATH_PREVIEW])
+            if len(group) > _PATH_PREVIEW:
+                named += f" +{len(group) - _PATH_PREVIEW} more"
+            detail += f" {heading}: {named}."
     if (
         all(run["outcome"] == "passed" for run in final)
         and not stale
         and not unresolved
         and not followed
+        and not weakened
     ):
         exact = all(run["exit_code"] is not None for run in final)
         finding = Finding(
