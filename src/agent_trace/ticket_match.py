@@ -3,7 +3,8 @@
 :mod:`agent_trace.tickets` runs this file in a process of its own. A regular
 expression can take longer than anyone waits for, and only the end of the
 process stops it. It reads ``{"patterns": [...], "texts": [...]}`` on stdin and
-writes ``{"ids": [...], "errors": [[number of the pattern, problem], ...]}``.
+writes ``{"ids": [...], "errors": [[number of the pattern, problem], ...]}``,
+with the IDs of each text in ``"texts"``.
 """
 
 from __future__ import annotations
@@ -45,4 +46,6 @@ if __name__ == "__main__":
     # Each text is searched alone, so ^ and $ are its own start and end.
     results = [find_ids(request["patterns"], text) for text in request["texts"]]
     ids = list(dict.fromkeys(ticket for found, _ in results for ticket in found))
-    json.dump({"ids": ids, "errors": results[0][1] if results else []}, sys.stdout)
+    json.dump({
+        "ids": ids, "errors": results[0][1] if results else [], "texts": [found for found, _ in results],
+    }, sys.stdout)

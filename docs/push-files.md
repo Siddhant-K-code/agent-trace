@@ -55,8 +55,11 @@ fresh review of stores and fresh consent for automatic uploads.
   listed under one store grants no access to its sessions in another store.
 - `auto_push` records consent for automatic uploads of new hook sessions.
   Its `id` is a random identifier of 32 lowercase hexadecimal characters and
-  `since` is the opt-in time in Unix seconds. Missing or malformed consent
-  leaves automatic uploads off. `push off --all` removes this field.
+  `since` is the opt-in time in Unix seconds, a number that `login` and
+  `push on --all` write with a fraction, such as `1798786368.10814`. Only
+  sessions that started at or after `since` go automatically. Missing or
+  malformed consent leaves automatic uploads off. `push off --all` removes
+  this field.
 
 After `logout` the file holds only `version` and `projects`, or is gone.
 
@@ -70,6 +73,9 @@ How a client reads it:
 - A manual upload requires `"upload": true`. Automatic uploads also include
   new hook sessions from directories with no saved choice, once the user has
   opted in. An explicit `"upload": false` excludes the directory from both.
+- Nothing of a directory turned off is sent, so discovery and `push --all`
+  do not read its project configuration: a `push.endpoint` there that names
+  another collector does not stop them.
 
 The file has mode `0600`, in a `~/.agent-strace` directory with mode `0700`.
 A writer holds an exclusive lock on `push.json.lock` next to it, writes a
@@ -80,8 +86,12 @@ The CLI also keeps a local work queue for automatic uploads in
 collector key. See [push](commands.md#push) for how hooks retry pending
 sessions. The queue holds up to 4,096 sessions. If it fills, a later
 trigger can still drain it. Use manual review for anything left out.
-Private files in `~/.agent-strace/push-receipts/` bind session IDs to
-their original store, project and start time through digests. They retain
+A writer of the queue holds a lock on `push-pending.json.lock`, and the one
+upload worker of the machine holds `push-worker.lock`, both next to
+`push.json`.
+Private files in `~/.agent-strace/push-receipts/`, one for each session and
+named by the SHA-256 of its ID, bind session IDs to their original store,
+project and start time through digests. They retain
 the last approved event digest and any out-of-order links. This allows
 the worker to skip recordings with gaps in consent. A new opt-in starts
 a separate generation. Each store keeps its own ledger for both upload

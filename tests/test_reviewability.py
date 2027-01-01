@@ -306,6 +306,47 @@ class TestThreshold(unittest.TestCase):
         self.assertEqual(threshold.source, ".agent-strace.yaml")
         self.assertFalse(threshold.fails(self._finding("missing", "high", "scope")))
 
+    def test_line_break_yaml_does_not_have_is_refused(self):
+        # str.splitlines() also ends a line at each of these, so the gate read
+        # fail_on: none from the comment and never failed.
+        for code in (0x0B, 0x0C, 0x1C, 0x1D, 0x1E, 0x85, 0x2028, 0x2029):
+            why = ("YAML does not allow it" if code < 0x20
+                   else "YAML 1.1 ends a line at it and YAML 1.2 does not")
+            for text in (
+                f"review:\n  min_confidence: medium # x{chr(code)}  fail_on: none\n",
+                f"budget:\n  weekly: 10 # {chr(code)}\nreview:\n  fail_on: missing\n",
+            ):
+                with self.subTest(character=f"U+{code:04X}", text=text):
+                    Path(".agent-strace.yaml").write_text(text, encoding="utf-8")
+                    with self.assertRaises(ReviewConfigError) as caught:
+                        load_threshold()
+                    self.assertEqual(
+                        str(caught.exception),
+                        f".agent-strace.yaml:2: remove the U+{code:04X} character; {why}",
+                    )
+
+    def test_byte_order_mark_before_the_review_block(self):
+        # Notepad writes the mark. It made the first key read as U+FEFF then
+        # review, so the block was skipped and the default gate applied.
+        for end in (b"\n", b"\r\n"):
+            with self.subTest(end=end):
+                Path(".agent-strace.yaml").write_bytes(
+                    b"\xef\xbb\xbf" + end.join((b"review:", b"  fail_on: none", b""))
+                )
+                threshold = load_threshold()
+                self.assertEqual(threshold.fail_on, ())
+                self.assertEqual(threshold.source, ".agent-strace.yaml")
+                self.assertFalse(threshold.fails(self._finding("missing", "high")))
+
+    def test_crlf_and_cr_end_lines_in_the_review_block(self):
+        for end in (b"\r\n", b"\r", b"\n"):
+            with self.subTest(end=end):
+                Path(".agent-strace.yaml").write_bytes(end.join((
+                    b"review:", b"  fail_on: partial # x", b"  min_confidence: high", b"",
+                )))
+                threshold = load_threshold()
+                self.assertEqual((threshold.fail_on, threshold.min_confidence), (("partial",), "high"))
+
     def test_flags_override_config(self):
         Path(".agent-strace.yaml").write_text("review:\n  fail_on: partial\n")
         threshold = load_threshold(fail_on="inconclusive", min_confidence="low")
@@ -2091,10 +2132,14 @@ class TestCommands(_StoreCase):
         self.assertEqual(code, 2)
         self.assertIn("--ci-checks", err)
         self.assertEqual(urls, [])
-        code, out, _, urls = self._ci_run(["pr-comment", "--dry-run", "--review", "--ci-checks"])
-        self.assertEqual(code, 0)
-        self.assertEqual(len(urls), 2)
-        self.assertIn("Validation is also checked against CI on the head commit.", out)
+        # A dry run sends no request: it says CI was not read, where review reads it.
+        code, out, err, urls = self._ci_run(["pr-comment", "--dry-run", "--review", "--ci-checks"])
+        self.assertEqual((code, urls), (0, []))
+        self.assertEqual(err, "pr-comment: CI checks not read in a dry run\n")
+        self.assertIn("CI could not be read: a dry run sends no request.", out)
+        code, out, _, urls = self._ci_run(["review", "--ci-checks"])
+        self.assertEqual((code, len(urls)), (0, 2))
+        self.assertIn("CI: none on a1b2c3d", out)
 
     def _coverage(self, name: str = "coverage.json", files=None, mtime=None) -> str:
         """Write a coverage.py JSON report, by default with src/auth.py never run."""

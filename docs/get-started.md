@@ -94,7 +94,17 @@ Pick your agent. Each one gets hooks that record its session events.
     agent-strace setup --cli cursor
     ```
 
-Other agents, MCP clients and Python code: see [Setup](setup.md).
+    An existing `.cursor/hooks.json` keeps its other hooks, and setup backs it up once as `.cursor/hooks.json.agent-strace.bak` before changing it.
+
+=== "OpenCode"
+
+    ```bash
+    agent-strace setup --cli opencode
+    ```
+
+    This writes a plugin to `~/.config/opencode/plugins/agent-trace.js`. Restart OpenCode to load it. It records sessions in git repositories only ([OpenCode](setup.md#opencode)).
+
+For Amp, copy the [project plugin example](amp.md#record-threads). Other agents, MCP clients and Python code: see [Setup](setup.md).
 
 !!! note "Using Nix?"
     [agents.nix](https://github.com/sudosubin/agents.nix) packages the agent-strace skill, the Copilot CLI plugin and the Codex marketplace, pinned to each release. Add [its overlay](https://github.com/sudosubin/agents.nix#overlay), then use:
@@ -121,6 +131,20 @@ agent-strace health   # what the capture recorded and what it missed
 agent-strace review   # findings for this branch
 ```
 
+`health` shows whether capture worked. For a Claude Code session it starts like this:
+
+```text
+Evidence health: partial
+Session:   11111111-2222-33
+Provider:  claude (from hook events)
+Finalized: yes
+Events:    10
+Types:     session_start 1, session_end 1, tool_call 3, tool_result 2, error 1, user_prompt 1, assistant_response 1
+Redaction: on (recorded at session start)
+```
+
+Check that `Provider` names your agent, that `Finalized` is `yes` after the session ended, and that `Types` has the prompts and tool calls you expect. `partial` is normal: it exits 0, because every agent in the [capture matrix](capture-matrix.md) has known gaps. `unknown`, `invalid` or no session exits 1. If there is no session, run the commands from the directory where the agent ran, since each directory has its own `.agent-traces/`.
+
 For Codex or Claude Code, run the matching check from the same directory and confirm it selected the session you just finished.
 
 ```bash
@@ -130,28 +154,40 @@ agent-strace setup --cli claude --verify --live
 
 ## Upgrade or remove
 
+To upgrade, run:
+
+```bash
+agent-strace update
+```
+
+It lists what changed since your version, asks, and upgrades with uv, pipx or pip, whichever installed agent-strace. When a newer release is out, interactive commands end with one line that says so; `agent-strace update --disable-check` turns it off. See [`update`](commands.md#update).
+
+After upgrading, [check for missing Codex hooks](setup.md#upgrading-codex-hooks), and re-run `agent-strace setup --cli opencode` if you use OpenCode. If you use the [Codex plugin](codex-plugin.md#update), update it and trust its hooks again. [Upgrade](setup.md#upgrade) lists every agent.
+
+To remove agent-strace, first remove the plugin or the hooks that `setup` wrote ([Remove the hooks](setup.md#remove-the-hooks)), because uninstalling leaves them in place. Then uninstall the CLI:
+
 === "uv"
 
     ```bash
-    uv tool upgrade agent-strace
     uv tool uninstall agent-strace
     ```
 
 === "pipx"
 
     ```bash
-    pipx upgrade agent-strace
     pipx uninstall agent-strace
     ```
 
-After upgrading the CLI, [check for missing Codex hooks](setup.md#upgrading-codex-hooks). If you use the [Codex plugin](codex-plugin.md#update), update it and trust its hooks again.
+=== "pip"
 
-Uninstalling leaves the agent's hooks in place. Remove the plugin, or the hooks file that `setup` wrote, as well.
+    ```bash
+    python -m pip uninstall agent-strace
+    ```
 
 ## Privacy
 
 - Secret redaction is on by default.
-- Traces are written only to `.agent-traces/` in the session's working directory.
+- Traces are written to `.agent-traces/` in the session's working directory, or to `AGENT_TRACE_DIR` when it is set. They are not uploaded unless you [turn on uploads](setup.md#upload-sessions-across-repositories) or point the hooks at a collector.
 - Anonymous product telemetry is on by default and never includes prompts, paths or trace contents. Turn it off with `agent-strace telemetry disable`. See [Telemetry](telemetry.md).
 
 ## Next steps

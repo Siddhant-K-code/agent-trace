@@ -63,6 +63,8 @@ _NAMED_IN_DETAIL = 3
 # comment read CI once and agree. Not a user setting.
 CACHE_ENV = "AGENT_STRACE_CI_CHECKS_CACHE"
 _MAX_CACHE_BYTES = 1 << 20
+# The reason an offline read, as in pr-comment --dry-run, gives for CI it did not read.
+NOT_READ_OFFLINE = "a dry run sends no request"
 
 _RUNNERS = r"(?:pytest|jest|vitest|mocha|rspec|go\s+test|cargo\s+test|npm\s+test|unittest)"
 # "The test passes an empty list to parse()" says what a test does, not that
@@ -573,6 +575,7 @@ def read_ci(
     cwd: str | Path = ".",
     opener: Callable[..., Any] | None = None,
     prog: str = "review",
+    offline: bool = False,
 ) -> CIResult:
     """Read the GitHub check runs and commit statuses on the head commit.
 
@@ -583,6 +586,10 @@ def read_ci(
     With ``AGENT_STRACE_CI_CHECKS_CACHE`` set to a file path, a result cached
     there for the same repository and head commit is returned without a
     request, and a new result, unreadable or not, is written there.
+
+    With *offline*, as in a dry run, nothing is requested or written: where
+    it would send a request, a line says CI was not read and the state is
+    ``unreadable``. A cached result is still returned.
     """
     sha = repo = ""
     cache = os.environ.get(CACHE_ENV, "").strip()
@@ -596,6 +603,9 @@ def read_ci(
         token, _ = _platform_token("github")
         if not token:
             raise _CIReadError("set GITHUB_TOKEN or GH_TOKEN")
+        if offline:
+            sys.stderr.write(f"{prog}: CI checks not read in a dry run\n")
+            return CIResult("unreadable", sha, repo, reason=NOT_READ_OFFLINE)
         try:
             runs, statuses, truncated = _fetch(api_url, repo, sha, token, opener)
             result = classify_ci(

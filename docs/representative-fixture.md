@@ -16,7 +16,7 @@ The scenario intentionally includes a session boundary, redacted prompt, file re
 
 ## Walkthrough
 
-This walkthrough uses `fixture_version` 2. Its output comes from agent-strace 0.120.0, the first release that ships `fixture_version` 2, where `agent-strace --version` prints `0.120.0`. Released packages up to and including 0.119.0 ship `fixture_version` 1, which used fixture-only data keys such as `content`, `tool`, `output` and `message`, so their replay output lacks most of the details below.
+This walkthrough uses `fixture_version` 2. Its output comes from agent-strace 0.163.0. Releases from 0.120.0 on ship `fixture_version` 2. The health `Matrix version` is the SHA-256 of the bundled capture matrix, so it changes when a release updates the matrix. Released packages up to and including 0.119.0 ship `fixture_version` 1, which used fixture-only data keys such as `content`, `tool`, `output` and `message`, so their replay output lacks most of the details below.
 
 Load the fixture into a trace directory, then replay it and check its health:
 
@@ -91,7 +91,7 @@ Provider limitations (0):
 
 Capture matrix: no entry applied
 Note: Provider not identified from hook-written evidence; no capture-matrix entry was applied, so provider limitations were not assessed.
-Matrix version: sha256:53d548b7753eb7ca741e651b30d533bd4535d9264841d4f21448deac168ffb19
+Matrix version: sha256:2f82a1bc81c3674dd435487b7d198ec676e5723f406fd9dde9784a0e87172170
 ```
 
 ### Observed facts

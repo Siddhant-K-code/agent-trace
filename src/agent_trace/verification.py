@@ -9,14 +9,16 @@ from dataclasses import dataclass
 from typing import Sequence
 
 from .check_selection import Selection, SelectionReader, ran_no_tests
+from .coverage_report import is_test_path
 from .event_data import event_arguments
+from .file_writes import written_paths
 from .health import reply_state, tool_evidence_for
 from .models import EventType, TraceEvent
 from .opencode_shell import shell_evidence
 from .runner_summary import NoPass, output_text, summary_evidence
 from .session_outcome import tool_result_status
-from .session_paths import command_text, runs_command
-from .shell_split import has_quoted_operator, simple_commands
+from .session_paths import command_text, normalise_path, runs_command, session_cwd
+from .shell_split import changed_paths, has_quoted_operator, simple_commands
 from .validation_commands import ShellShape, segment_label, shell_shape, strip_prefixes
 
 
@@ -85,6 +87,8 @@ class _Run:
     # How many calls changed shell state before and after this one, or None
     # for a call that names its directory and so starts its own shell.
     shell: tuple[int, int] | None
+    # How many calls changed a test file before and after this one.
+    test_edits: tuple[int, int]
 
 
 # A failed call is an error event; health reports no reply for one.
@@ -200,6 +204,20 @@ def _same_shell(prior: _Run, run: _Run) -> bool:
     return prior.shell is not None and run.shell[0] == prior.shell[1]
 
 
+def _edits_test(event: TraceEvent, cwd: str) -> bool:
+    """True when a call visibly writes, moves or removes a test file."""
+    paths = written_paths(event)
+    if not paths and runs_command(event):
+        for change in changed_paths(command_text(event)):
+            if change.removed:
+                # A removed folder takes its files with it.
+                paths += [change.path, f"{change.path}/_"]
+            else:
+                # A shell also saves logs under tests/, but a fixture or an expected output is part of the test.
+                paths += [path for path in (change.path, change.inside) if path and not path.endswith(".log")]
+    return any(is_test_path(normalise_path(path, cwd)) for path in paths)
+
+
 def _compare_invocation(prior: _Run, run: _Run) -> str:
     """Compare the runner's own words, but call them the same only where and as they ran."""
     if prior.place is None or run.place is None:
@@ -217,7 +235,11 @@ def _compare_selection(prior: _Run, run: _Run) -> str:
     # can change them in either call or between the two.
     if prior.setup is None or prior.setup != run.setup or prior.setup[0] or not _same_shell(prior, run):
         return "unknown"
-    return _compare(prior.selection, run.selection)
+    selection = _compare(prior.selection, run.selection)
+    # The same names do not select the same tests once a test file changed.
+    if selection == "same" and prior.test_edits[0] != run.test_edits[1]:
+        return "unknown"
+    return selection
 
 
 def _empty_go_test(result: TraceEvent) -> bool:
@@ -310,12 +332,15 @@ def verification_for(events: Sequence[TraceEvent], seqs: Sequence[int]) -> dict[
     reader = SelectionReader(events[0].session_id, "")
     previous: dict[str, _Run] = {}
     facts = {}
-    changes = 0
+    changes = edits = 0
+    cwd = session_cwd(events)
     for index, event in enumerate(events):
         if event.event_type == EventType.SESSION_START:
             previous.clear()
             reader = SelectionReader(event.session_id, "")
             reader.start(event)
+        test_edits = (edits, edits + _edits_test(event, cwd))
+        edits = test_edits[1]
         if not runs_command(event):
             continue
         command = command_text(event)
@@ -361,11 +386,16 @@ def verification_for(events: Sequence[TraceEvent], seqs: Sequence[int]) -> dict[
             prior = None
         invocation = _invocation(command, label)
         run = _Run(seqs[index], end, invocation, selected.get(label) if invocation else None,
-                   reader.ran_in.get(label), _setup(command, label), shell)
+                   reader.ran_in.get(label), _setup(command, label), shell, test_edits)
         reply = link.reply or reply_state(result)
         outcome, source = "unknown", "none"
-        if reply == "recorded" and not result.redacted:
+        if reply in ("recorded", "truncated") and not result.redacted:
             outcome, source = _outcome(shape, label, result, summary_only=summary_only)
+            # A cut reply can hide that no test ran, so it never shows a pass. It shows a failure only
+            # when the tool reported one, because a command can print an exit line of its own.
+            if reply == "truncated" and ((outcome, source) != ("failed", "exit_code")
+                                         or tool_result_status(result, read_exit_text=False)[0] != "failed"):
+                outcome, source = "unknown", "none"
         if summary_only and source != "runner_summary":
             continue
         previous[label] = run

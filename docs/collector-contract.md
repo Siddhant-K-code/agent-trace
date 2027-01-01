@@ -187,8 +187,10 @@ code with `409`. Clients require a matching receipt and must never fall
 back to `POST /events` or `POST /sessions` after a refusal.
 
 The built-in server also serves `GET /evidence/<case code>` with the
-stored envelope or `404` for an absent report. It stores the record
-separately from sessions. See [retention](security.md#standalone-reports).
+stored envelope, `404` for an absent report, or `400` for a path that is
+not a case code. It stores the record separately from sessions. See
+[retention](security.md#standalone-reports) and
+[server.md](server.md#api-reference).
 
 ### GET /health
 
@@ -552,11 +554,12 @@ command or independently establish its outcome from these labels.
 | `reply` | `recorded`, `truncated`, `omitted`, `absent` at the client before projection |
 | `prior_seq` | Integer zero or an earlier tool **call** line number in this session |
 | `invocation` | `same`, `different`, `unknown` for the parsed runner arguments; `same` only in the same known directory and environment |
-| `selection` | `same`, `different`, `unknown` for the literal test selection under the same variables, wrappers, program and earlier commands; `unknown` after a command such as `export` or `source` in the call, or in a call between them when the shell stays open |
+| `selection` | `same`, `different`, `unknown` for the literal test selection under the same variables, wrappers, program and earlier commands; `unknown` after a command such as `export` or `source` in the call, or in a call between them when the shell stays open, or when a test file visibly changed between them |
 
 The object has exactly these seven keys. An unknown outcome has source
 `none` or `conflict`. A pass or failure requires a recorded reply and
-source `exit_code` or `runner_summary`. Zero means there is no comparable
+source `exit_code` or `runner_summary`, except that a failure from
+`exit_code` can have a `truncated` reply. Zero means there is no comparable
 prior call. Both comparisons must then be `unknown`. Otherwise the
 previous call of this runner must have a linked result or error line before this call.
 A receiver reading one chunk may have neither call in its window.
@@ -827,6 +830,8 @@ lists them all in order and holds what a runner needs:
 
 | Key | Meaning |
 |---|---|
+| `name` | The name of the fixture set, `agent-strace collector contract` |
+| `spec` | The URL of this page |
 | `version` | The contract version the fixtures test |
 | `request_headers` | Headers every request sends. `{credential}` is the receiver's key, `{fixture}` the fixture name and `{step}` the step number from 1 |
 | `request_id_pattern` | What a response's `X-Request-Id` must match |
@@ -1082,6 +1087,14 @@ in case, as a field it does not know, and fills in a missing `event_id`
 with an ID it makes and a missing `timestamp` with the time it stores the
 line. An update ignores `_unknown_fields`, and a line keeps it (see
 [server.md](server.md#api-reference)).
+
+It serves [standalone reports](#standalone-check-reports), so it also
+refuses their shapes outside `POST /evidence`: a case code as a
+`session_id`, in any letter case, an `upload_tier` of `evidence-only`, and
+an `evidence` object with all four report markers. A create or an update
+gets 400 `invalid_request`, and a line is refused as `invalid_session_id`
+for the case code and `invalid_event` for the two fields. The manifest's
+`optional_refusals` does not name these, and no fixture sends them.
 
 Its Python `http.server` base answers a few errors before it has read the
 request headers, so it cannot see `Agent-Strace-Contract` and sends an HTML

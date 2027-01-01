@@ -39,6 +39,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TextIO
 
+from .capture_settings import LineBreakError, strict_config_lines
 from .hook_config import claude_retention_warning
 from .inert import inert
 from .retention_holds import active_holds, cmd_hold, held_session_ids
@@ -92,31 +93,57 @@ class RetentionConfig:
 
     @classmethod
     def load(cls, config_path: str | Path | None = None) -> "RetentionConfig":
-        """Load from .agent-strace.yaml, falling back to defaults."""
+        """Load from .agent-strace.yaml, falling back to defaults.
+
+        *config_path* is the file ``retention clean --config`` names. When it
+        is given, it must be readable: a file that is missing, cannot be read
+        or is not UTF-8 raises ValueError naming it, so cleanup never runs by
+        the project policy instead.
+        """
         project = cls()
         for path in (Path(".agent-strace.yaml"), Path(".agent-strace.yml")):
             if path.exists():
-                project = cls.from_dict(_parse_simple_yaml(path.read_text(encoding="utf-8")))
+                project = cls.from_dict(_read_policy(path))
                 break
-        if not config_path or not Path(config_path).exists():
+        if config_path is None:
             return project
-        override = cls.from_dict(_parse_simple_yaml(Path(config_path).read_text(encoding="utf-8")))
+        override = cls.from_dict(_read_policy(Path(config_path), "--config file "))
         # An alternate cleanup policy can only strengthen the project's floor.
         override.min_age_days = max(project.min_age_days, override.min_age_days)
         override.validate()
         return override
 
 
+def _read_policy(path: Path, label: str = "") -> dict:
+    """Parse the retention config file at *path*, naming it in a refusal.
+
+    *label* goes before the path in the message for a file that cannot be
+    read, such as ``"--config file "``.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"cannot read {label}{path}: {exc.strerror or exc}") from None
+    except UnicodeDecodeError:
+        raise ValueError(f"cannot read {label}{path}: it is not UTF-8 text") from None
+    try:
+        return _parse_simple_yaml(text)
+    except LineBreakError as exc:
+        raise ValueError(f"{path}: {exc}") from None
+
+
 def _parse_simple_yaml(text: str) -> dict:
     """Parse a minimal YAML subset sufficient for retention config.
 
     Handles: top-level keys with scalar values, one level of nesting and
-    comments.
+    comments. Lines end only at CRLF, CR or LF, as in YAML. Text that holds
+    another character str.splitlines() ends a line at, such as U+000C or
+    U+2028, raises LineBreakError, so a limit cannot hide in a comment.
     """
     result: dict = {}
     current_section: str | None = None
 
-    for raw_line in text.splitlines():
+    for raw_line in strict_config_lines(text):
         line = _strip_yaml_comment(raw_line).rstrip()
         stripped = line.lstrip()
 

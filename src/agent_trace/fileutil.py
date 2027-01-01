@@ -248,6 +248,19 @@ def file_lock(path: str | Path, *, timeout: float | None = None) -> Iterator[Non
         os.close(fd)
 
 
+def private_directory(directory: str | Path) -> None:
+    """Create *directory* with mode 0700, or set it to 0700 when others can use it.
+
+    For a folder that holds a key or a token. Only the last folder is made
+    private; missing parents are created as ``mkdir`` makes them. Modes
+    apply on POSIX only, so elsewhere this only creates the folder.
+    """
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name == "posix" and stat.S_IMODE(directory.stat().st_mode) & 0o077:
+        os.chmod(directory, 0o700)
+
+
 def write_atomic(
     path: str | Path,
     text: str,

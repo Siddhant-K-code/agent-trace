@@ -451,21 +451,30 @@ def _yaml_value(text: str) -> str:
     return "" if text.startswith("#") else _without_comment(text).strip(" \t")
 
 
-def project_allows_upload(root: Path, endpoint: str) -> bool:
-    """Check the actual project, even when push was run from somewhere else."""
+def project_allows_upload(root: Path, endpoint: str, *, what: str = "") -> bool:
+    """Check the actual project, even when push was run from somewhere else.
+
+    An error names *what* was checked, such as ``store /x/.agent-traces``;
+    by default that is ``project`` and *root*.
+    """
     if any((root / name).is_symlink() for name in CONFIG_FILES):
         raise PushError("refusing a symlinked project configuration")
     config = _push_config(root)
     if config is None:
         return True
-    _, configured, enabled = config
+    name, configured, enabled = config
     if endpoint and configured is not None:
+        subject = what or f"project {inert(root)}"
         try:
             value = validate_collector_endpoint(configured, allow_insecure_http=True)
         except ValueError:
-            raise PushError("invalid collector in project configuration", EXIT_USAGE) from None
+            raise PushError(f"invalid collector in {name} of {subject}", EXIT_USAGE) from None
         if _canonical(value) != _canonical(endpoint):
-            raise PushError("the project is configured for another collector", EXIT_USAGE)
+            raise PushError(
+                f"{subject} is configured for another collector: push.endpoint in {name} "
+                f"names {inert(value)}, and this machine's key is for {inert(endpoint)}",
+                EXIT_USAGE,
+            )
     return enabled
 
 
@@ -1988,7 +1997,11 @@ def _plural(count: int, word: str) -> str:
 def _skipped_lines(selection: _Selection) -> list[str]:
     lines = []
     if selection.off:
-        lines.append(f"{_plural(selection.off, 'session')} in projects turned off at login")
+        # Turned off at login, with push off or in a discovery review.
+        lines.append(
+            f"{_plural(selection.off, 'session')} in projects turned off "
+            "(run agent-strace push on in a project to turn it on)"
+        )
     if selection.unlisted:
         lines.append(
             f"{_plural(selection.unlisted, 'session')} in projects login has not listed "
@@ -2028,6 +2041,8 @@ def run_dry(settings: Settings, store: TraceStore, selection: _Selection, ledger
     """Print what a run would upload. Nothing is uploaded or written.
 
     Only with *show* are the lines kept until the end, since they are printed.
+    It returns 0 even where a push would stop or leave a session out, so the
+    plan can be read before login: a line says what the push would do.
     """
     if github_run is not None:
         out.write("Dry run: queried GitHub. Nothing was uploaded to the collector.\n")
@@ -2039,6 +2054,9 @@ def run_dry(settings: Settings, store: TraceStore, selection: _Selection, ledger
         out.write("Endpoint: none\n")
     if settings.problem:
         out.write(f"A push would stop: {settings.problem}.\n")
+    if not store.base_dir.is_dir():
+        out.write(_no_store_line(store))
+        return 0
     out.write("Tier: metadata. --show prints each body and line as it would be sent.\n")
     total_lines = 0
     total_bytes = 0
@@ -2078,6 +2096,10 @@ def run_dry(settings: Settings, store: TraceStore, selection: _Selection, ledger
             out.write(f"  {inert(name):<{width}}  {count}\n")
     out.write("Every line leaves out prev_hash; the collector chains the lines it stores.\n")
     _summary_tail(selection, out)
+    not_sent = _not_sent(selection)
+    if not_sent and not settings.problem:
+        # With a problem, the push stops before it leaves anything out.
+        out.write(f"A push would leave out {_plural(not_sent, 'session')} and exit 1.\n")
     if show:
         for session_id, body, pending, _text in rows:
             out.write(f"\n--- {inert(session_id)}: POST /sessions\n")
@@ -2087,6 +2109,17 @@ def run_dry(settings: Settings, store: TraceStore, selection: _Selection, ledger
                 for line in pending:
                     out.write(line.text + "\n")
     return 0
+
+
+def _not_sent(selection: _Selection) -> int:
+    """Count the sessions a run leaves out and exits 1 for: unreadable, or held back by the ledger."""
+    return (len(selection.unreadable) + len(selection.other_tier)
+            + len(selection.newer_rules) + len(selection.unknown_rules))
+
+
+def _no_store_line(store: TraceStore) -> str:
+    return (f"No sessions in {inert(store.base_dir)}; nothing to push. "
+            "Review other projects with agent-strace push --discover DIR.\n")
 
 
 def _push_one(uploader: Uploader, plan: SessionPlan, ledger: dict,
@@ -2325,7 +2358,7 @@ def push_store(store: TraceStore, settings: Settings, out, err, done: list[str],
         return run_dry(settings, store, selection, ledger, show, out, verification=verification,
                        revision=revision, github_run=github_run)
     if not store.base_dir.is_dir():
-        out.write(f"No sessions in {inert(store.base_dir)}; nothing to push. Review other projects with agent-strace push --discover DIR.\n")
+        out.write(_no_store_line(store))
         return 0
     try:
         lock = file_lock(path, timeout=LEDGER_LOCK_TIMEOUT)
@@ -2371,8 +2404,7 @@ def push_store(store: TraceStore, settings: Settings, out, err, done: list[str],
             # No plan came after it: it was unreadable.
             _restore(ledger, settings.endpoint, placed)
             write_ledger(path, ledger)
-        not_sent = (len(selection.unreadable) + len(selection.other_tier)
-                    + len(selection.newer_rules) + len(selection.unknown_rules))
+        not_sent = _not_sent(selection)
         # Found streamed in this run, and skipped as found in an earlier one.
         streamed += selection.streamed
         out.write(
@@ -2391,7 +2423,7 @@ def push_store(store: TraceStore, settings: Settings, out, err, done: list[str],
         return 0 if failed + not_sent == 0 else 1
 
 
-def evidence_body(store: TraceStore, meta: SessionMeta) -> dict:
+def evidence_body(store: TraceStore, meta: SessionMeta, *, review: dict[str, list[int]] | None = None) -> dict:
     """Build a report directly from a frozen prefix. Skip the session metadata projection."""
     from .evidence_only import envelope, project
     from .evidence_contract import valid_envelope
@@ -2411,7 +2443,7 @@ def evidence_body(store: TraceStore, meta: SessionMeta) -> dict:
         ]
         if any(validate_optional_tenant_id(event.tenant_id) not in ("", tenant) for event in events):
             raise _Unreadable("inconsistent tenant")
-        body = envelope(project(events, [seq for seq, _ in records], chain_ok=chain.ok))
+        body = envelope(project(events, [seq for seq, _ in records], chain_ok=chain.ok, review=review))
         if valid_envelope(body) and body["session_id"] != session_id:
             return body
     except (_Unreadable, OSError, ValueError, TypeError, KeyError, RecursionError, OverflowError):
@@ -2420,7 +2452,7 @@ def evidence_body(store: TraceStore, meta: SessionMeta) -> dict:
     raise PushError("cannot summarize this recording, check the local event file and size limits")
 
 
-def _send_evidence(store, sid, settings, out, err, *, dry_run, show, clock, opener):
+def _send_evidence(store, sid, settings, out, err, *, dry_run, show, explain, clock, opener):
     from .login import project_fallback, session_project
 
     try:
@@ -2428,22 +2460,42 @@ def _send_evidence(store, sid, settings, out, err, *, dry_run, show, clock, open
         root = session_project(meta, project_fallback(store))
     except (OSError, ValueError, TypeError, RecursionError):
         raise PushError("cannot read the requested local session") from None
-    if settings.auto_push:
-        message = "automatic metadata uploads are enabled separately, stop them with agent-strace push off --all"
-        if not dry_run:
-            raise PushError(message)
-        out.write(f"An upload would stop because {message}.\n")
-    if not dry_run:
-        if not settings.key or not settings.endpoint:
-            raise PushError("sign in to a compatible collector before uploading")
-        if _choice(settings.projects, root) is not True or not project_allows_upload(Path(root), settings.endpoint):
-            raise PushError("the recorded project is not enabled for this collector")
-    body = evidence_body(store, meta)
+    # What stops a real upload, in its order. A dry run prints it and goes on to the preview.
+    stop = ""
+    if settings.problem:
+        # Only a dry run gets here with one: run_push stops an upload on it.
+        stop = _EXPLAINED_SETTINGS_STOP if explain else settings.problem
+    elif settings.auto_push:
+        stop = "automatic metadata uploads are enabled separately, stop them with agent-strace push off --all"
+    elif not settings.key or not settings.endpoint:
+        stop = "sign in to a compatible collector before uploading"
+    elif _choice(settings.projects, root) is not True:
+        stop = "the recorded project is not enabled for this collector"
+    else:
+        try:
+            allowed = project_allows_upload(Path(root), settings.endpoint)
+        except PushError as exc:
+            if not (dry_run and explain):
+                raise
+            # --explain prints fixed text only, never a path or a collector from a config file.
+            raise PushError("the recorded project's configuration does not allow this upload", exc.code) from None
+        if not allowed:
+            stop = "the recorded project is not enabled for this collector"
+    if stop and not dry_run:
+        raise PushError(stop)
+    if stop:
+        out.write(f"An upload would stop: {stop}.\n")
+    review = {} if dry_run and explain else None
+    body = evidence_body(store, meta, review=review)
     raw = json.dumps(body, allow_nan=False)
     if dry_run:
         out.write("Dry run: one evidence summary, zero events. A real upload generates a new case code.\n")
         if show:
             out.write(raw + "\n")
+        if review is not None:
+            from .evidence_only import review_notes
+
+            err.write(review_notes(body["evidence"], review))
         return 0
     client = Client(settings.endpoint, settings.key, opener, clock)
     uploader = Uploader(client, clock or Clock(), err)
@@ -2459,17 +2511,80 @@ def _send_evidence(store, sid, settings, out, err, *, dry_run, show, clock, open
     return 0
 
 
+# What --explain says for a settings problem: its text can name a path or an endpoint.
+_EXPLAINED_SETTINGS_STOP = "sign in to a compatible collector before uploading"
+
+
+def _run_stores(args, settings: Settings, out, err, done: list[str], *, dry_run, show, explain,
+                verification, revision, run_url, evidence_id, clock, opener) -> int:
+    """Check what turns every upload off, then push or preview each store.
+
+    AGENT_STRACE_PUSH=0 and push.enabled: false in the current directory stop
+    a dry run as they stop a push. Any other stop a dry run shows in its plan.
+    """
+    if os.environ.get("AGENT_STRACE_PUSH") == "0":
+        raise PushError("uploads disabled by AGENT_STRACE_PUSH")
+    if getattr(args, "all_stores", False):
+        from .push_discovery import reviewed_stores
+        stores = reviewed_stores(settings, out)
+        if not stores:
+            out.write("No sessions in reviewed projects to push.\n")
+            if settings.problem:
+                # Only a dry run gets here with one.
+                out.write(f"A push would stop: {settings.problem}.\n")
+            return 0
+    else:
+        trace_dir = str(getattr(args, "trace_dir", None) or default_trace_dir())
+        try:
+            store = TraceStore(trace_dir, read_only=True)
+        except (OSError, ValueError) as exc:
+            if explain:
+                raise PushError("cannot read the local trace store, check the workspace and trace directory") from None
+            raise PushError(f"could not read the trace store {inert(trace_dir)}: {inert(exc)}") from None
+        try:
+            allowed = project_allows_upload(Path.cwd(), "")
+        except PushError as exc:
+            if explain:
+                raise PushError("cannot read the project configuration, check the local files", exc.code) from None
+            raise
+        if not allowed:
+            raise PushError("uploads are disabled by project configuration")
+        if evidence_id is not None:
+            return _send_evidence(store, evidence_id, settings, out, err, dry_run=dry_run, show=show,
+                                  explain=explain, clock=clock, opener=opener)
+        stores = [(store, None)]
+
+    github_run = None
+    if run_url is not None:
+        from .revision_evidence import read_github_run
+
+        try:
+            github_run = read_github_run(run_url)
+        except ValueError:
+            raise PushError("could not read --github-run, check the Actions run URL and access") from None
+    for store, allowed in stores:
+        code = push_store(store, settings, out, err, done, dry_run=dry_run, show=show,
+                          verification=verification, revision=revision, github_run=github_run,
+                          clock=clock, opener=opener, allowed=allowed)
+        if code:
+            return code
+    return 0
+
+
 def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=None) -> int:
     """Run ``agent-strace push``. Tests pass their own *clock* and *opener*."""
     out, err = _Redacting(sys.stdout), _Redacting(sys.stderr)
     dry_run = bool(getattr(args, "dry_run", False))
     show = bool(getattr(args, "show", False))
+    explain = bool(getattr(args, "explain", False))
     verification = bool(getattr(args, "verification", False))
     run_url = getattr(args, "github_run", None)
     revision = bool(getattr(args, "revision", False)) or run_url is not None
     done: list[str] = []
     try:
         evidence_id = getattr(args, "evidence_only", None)
+        if explain and (evidence_id is None or not dry_run):
+            raise PushError("--explain requires --evidence-only SESSION_ID and --dry-run", EXIT_USAGE)
         if evidence_id is not None and (verification or revision or getattr(args, "push_action", None)
                                         or getattr(args, "all_stores", False) or getattr(args, "discover", None)):
             raise PushError("--evidence-only takes one session and cannot be combined with other modes", EXIT_USAGE)
@@ -2492,53 +2607,31 @@ def run_push(args: argparse.Namespace, *, clock: Clock | None = None, opener=Non
             raise PushError("use --show with --all --dry-run after discovery", EXIT_USAGE)
         if show and not dry_run:
             raise PushError("--show needs --dry-run", EXIT_USAGE)
-        settings = load_settings(args, Path.cwd())
+        try:
+            settings = load_settings(args, Path.cwd())
+        except PushError as exc:
+            if explain:
+                # Ordinary diagnostics can include a local path or a value from push.json.
+                raise PushError("cannot read push settings, check the local configuration", exc.code) from None
+            raise
         out.secrets = err.secrets = settings.secrets
+        # A real push stops on a settings problem here. A dry run shows it in
+        # its plan and exits 0, so it can be read before login.
         if settings.problem and not dry_run:
             raise PushError(settings.problem)
         if getattr(args, "discover", None):
             from .push_discovery import discover
             return discover(args, settings, out, err)
-        if os.environ.get("AGENT_STRACE_PUSH") == "0" and not dry_run:
-            raise PushError("uploads disabled by AGENT_STRACE_PUSH")
-        if getattr(args, "all_stores", False):
-            from .push_discovery import reviewed_stores
-            stores = reviewed_stores(settings, out)
-            if not stores:
-                out.write("No sessions in reviewed projects to push.\n")
-                return 0
-        else:
-            trace_dir = str(getattr(args, "trace_dir", None) or default_trace_dir())
-            try:
-                store = TraceStore(trace_dir, read_only=True)
-            except (OSError, ValueError) as exc:
-                raise PushError(f"could not read the trace store {inert(trace_dir)}: {inert(exc)}") from None
-            if not dry_run and not project_allows_upload(Path.cwd(), ""):
-                raise PushError("uploads are disabled by project configuration")
-            if evidence_id is not None:
-                return _send_evidence(store, evidence_id, settings, out, err, dry_run=dry_run, show=show,
-                                      clock=clock, opener=opener)
-            stores = [(store, None)]
-
-        github_run = None
-        if run_url is not None:
-            from .revision_evidence import read_github_run
-
-            try:
-                github_run = read_github_run(run_url)
-            except ValueError:
-                raise PushError("could not read --github-run, check the Actions run URL and access") from None
-        for store, allowed in stores:
-            code = push_store(store, settings, out, err, done, dry_run=dry_run, show=show,
-                              verification=verification, revision=revision, github_run=github_run,
-                              clock=clock, opener=opener, allowed=allowed)
-            if code:
-                return code
-        return 0
+        return _run_stores(args, settings, out, err, done, dry_run=dry_run, show=show, explain=explain,
+                           verification=verification, revision=revision, run_url=run_url,
+                           evidence_id=evidence_id, clock=clock, opener=opener)
     except KeyboardInterrupt:
         out.write("\n")
         if getattr(args, "evidence_only", None) is not None:
-            err.write("Stopped. Check the collector before submitting again. A new run uses a new case code.\n")
+            if dry_run:
+                err.write("Stopped the local preview. No report sent.\n")
+            else:
+                err.write("Stopped. Check the collector before submitting again. A new run uses a new case code.\n")
             return EXIT_INTERRUPTED
         err.write("Stopped. Sessions confirmed before the stop are in the upload ledger.\n")
         return EXIT_INTERRUPTED

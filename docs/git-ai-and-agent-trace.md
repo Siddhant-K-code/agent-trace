@@ -62,9 +62,10 @@ says the ref is missing and prints the command to fetch it.
 A record must have a `version` of `0.x` or `1.x`, an `id`, an RFC 3339
 `timestamp` and a `files` list. Each file has a `path` and a `conversations`
 list. Each conversation has a `contributor` (`type` is `ai`, `mixed`, `human`
-or `unknown`, with an optional `model_id`) and `ranges` with `start_line` and
-`end_line`. A range with its own `contributor` overrides the conversation's;
-when it names another type, it does not keep the conversation's model.
+or `unknown`, with an optional `model_id`; any other `type` counts as
+`unknown`) and `ranges` with `start_line` and `end_line`. A range with its own
+`contributor` overrides the conversation's; when it names another type, it
+does not keep the conversation's model.
 `vcs.revision` names the commit. A record without one is its own revision.
 
 The spec does not say where records are stored. Pass the file your tool
@@ -183,7 +184,7 @@ to the reviewability check and to cognitive debt, and
 - uses: actions/checkout@v4
   with:
     fetch-depth: 0
-- uses: Siddhant-K-code/agent-trace@v0.162.0
+- uses: Siddhant-K-code/agent-trace@v0.164.0
   with:
     review-commits: origin/${{ github.base_ref }}..HEAD
     review-agent-trace-records: agent-trace.jsonl
@@ -224,8 +225,10 @@ untrusted:
   over its cap is not read.
 - A note or record is skipped whole, and counted as malformed, when it has a
   wrong field type, a non-finite number (`NaN`, `Infinity`, `1e999`), nesting
-  too deep to parse, an unknown key, or an unsupported version. No part of it
-  is used.
+  too deep to parse, a git-ai attestation key that matches no row of the
+  [key table](#git-ai-notes), or an unsupported version. No part of it is
+  used. Other keys, in a git-ai note's metadata or an Agent Trace record, are
+  ignored.
 - Line numbers must be whole numbers from 1 to 10,000,000, with the start no
   later than the end.
 - A path must be relative and stay inside the repository: no leading `/`, no
@@ -233,12 +236,17 @@ untrusted:
   characters.
 - Output holds counts, repository-relative paths and tool names. Paths are
   printed through the same escaping as other trace text, so control
-  characters show as escapes. A tool name is shown only when it is letters,
-  digits, `_` and `-`. Models appear only in JSON. Prompts, URLs, author
-  names and custom attributes are never shown.
+  characters show as escapes. A tool name is shown only when it is at most 40
+  letters, digits, `_` and `-`, starting with a letter or digit. Models
+  appear only in JSON. Prompts, URLs, author names and custom attributes are
+  never shown.
 
 ## Not supported yet
 
+- Reading git-ai notes or Agent Trace records in
+  [`blame FILE:LINE`](commands.md#blame). It links a commit to sessions by
+  its `Agent-Strace-Session` and `Amp-Thread-ID` trailers, or by the files the
+  sessions wrote.
 - Writing Agent Trace records (`export --format agent-trace`). A recorded
   write holds the text an agent wrote, not the line numbers it landed on in
   the committed file, so a record would need a line mapping agent-strace does

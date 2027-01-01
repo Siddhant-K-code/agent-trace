@@ -121,7 +121,7 @@ Use setup-generated hooks when the agent CLI has its own lifecycle hook system.
 
 | CLI | Setup | What's traced |
 |---|---|---|
-| Claude Code | [Native plugin](claude-code-plugin.md) or `agent-strace setup --cli claude` | Session start/end, user prompts, assistant responses, tool calls/results |
+| Claude Code | [Native plugin](claude-code-plugin.md) or `agent-strace setup --cli claude` | Session start/end, user prompts, the final response, tool calls/results and failures. No token usage. See the [capture matrix](capture-matrix.md#claude-code) |
 | OpenAI Codex | [Native plugin](codex-plugin.md) or `agent-strace setup --cli codex` | Session start/end, user prompts, assistant responses, `PreToolUse`/`PostToolUse` tools, subagent starts/stops recorded in the parent session, with the subagent's tool calls and final message attributed to it, and per-request token usage from `PostModelRequest` (Codex 0.164.0 and later). [Review and enable the hooks](setup.md#trust-the-hooks-and-verify-capture) after installing or updating them. See the [capture matrix](capture-matrix.md#openai-codex) |
 | Gemini CLI | `agent-strace setup --cli gemini` | Session start/end, prompts, assistant responses, `BeforeTool`/`AfterTool` tools |
 | Cursor (now [Grok Build](https://docs.grok.com/build/)) | `agent-strace setup --cli cursor` | Session start/end, prompts, shell execution, file edits, assistant responses when emitted by its hooks. The `grok` terminal UI records through the Claude Code hooks instead ([setup](setup.md#grok-build-terminal-ui)) |

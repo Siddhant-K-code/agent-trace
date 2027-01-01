@@ -38,6 +38,15 @@ _KEY = re.compile(r"""(?P<quote>["']?)(?P<key>[A-Za-z_][A-Za-z0-9_-]*)(?P=quote)
 # The space or tab just before the "#" of a comment.
 _COMMENT = re.compile(r"[ \t]#")
 _YAML_NULLS = ("", "~", "null", "Null", "NULL")
+# Where YAML ends a line: CRLF, CR or LF.
+_LINE_END = re.compile(r"\r\n|\r|\n")
+# The other characters str.splitlines() ends a line at. YAML does not allow
+# the C0 controls (U+000B, U+000C, U+001C to U+001E) anywhere in a file. YAML
+# 1.1 readers, such as PyYAML, end a line at NEL, U+2028 and U+2029, and YAML
+# 1.2 readers read them as text.
+_OTHER_LINE_BREAKS = re.compile(
+    "[" + "".join(map(chr, (0x0B, 0x0C, 0x1C, 0x1D, 0x1E, 0x85, 0x2028, 0x2029))) + "]"
+)
 
 
 @dataclass(frozen=True)
@@ -93,13 +102,55 @@ def json_section(text: str, name: str) -> dict[str, Any]:
     return section if isinstance(section, dict) else {}
 
 
+class LineBreakError(ValueError):
+    """A config line holds a character that YAML readers refuse or read as a line end."""
+
+    def __init__(self, number: int, char: str) -> None:
+        self.number = number
+        code = f"U+{ord(char):04X}"
+        if ord(char) < 0x20:
+            self.reason = f"remove the {code} character; YAML does not allow it"
+        else:
+            self.reason = (
+                f"remove the {code} character; YAML 1.1 ends a line at it and YAML 1.2 does not"
+            )
+        super().__init__(f"line {number}: {self.reason}")
+
+
+def config_lines(text: str) -> list[str]:
+    """Split *text* into lines where YAML ends one: at CRLF, CR or LF only.
+
+    A byte order mark at the start of *text*, which editors such as Notepad
+    write, is dropped, as YAML readers drop it, so the first key reads as
+    itself. One anywhere else stays as text. Unlike str.splitlines(), the
+    other characters that it ends a line at stay in the line as text, and a
+    file that ends with a line end gives a last empty line.
+    """
+    return _LINE_END.split(text.removeprefix("\ufeff"))
+
+
+def strict_config_lines(text: str) -> list[str]:
+    """Split *text* like config_lines, refusing the other line-breaking characters.
+
+    Raises LineBreakError for the first line that holds U+000B, U+000C,
+    U+001C to U+001E, NEL, U+2028 or U+2029. The message names the line and
+    the character, never the text.
+    """
+    lines = config_lines(text)
+    for number, line in enumerate(lines, 1):
+        found = _OTHER_LINE_BREAKS.search(line)
+        if found:
+            raise LineBreakError(number, found[0])
+    return lines
+
+
 def yaml_section_lines(text: str, name: str) -> Iterator[tuple[str, str]]:
     """Yield the indent and the rest of each line in the top-level block *name*.
 
     Blank lines and lines that are only a comment are left out.
     """
     inside = False
-    for raw_line in re.split(r"\r\n|\r|\n", text):
+    for raw_line in config_lines(text):
         line = raw_line.rstrip(" \t")
         body = line.lstrip(" \t")
         if not body or body.startswith("#"):

@@ -3,16 +3,16 @@
 **Before you merge an agent's pull request, see what its session did and did
 not prove.**
 
-agent-trace records Claude Code, Copilot CLI, Codex, Gemini CLI and Cursor
-(now Grok Build) sessions as local traces. `review` then checks a branch against them for
-rationale, scope, validation, stewardship and evidence health. It runs no
-model and has no runtime dependencies.
+agent-trace records Claude Code, Copilot CLI, Codex, Gemini CLI, Cursor
+(now Grok Build), OpenCode and Amp sessions as local traces. `review` then
+checks a branch against them for rationale, scope, validation, stewardship
+and evidence health. It runs no model and has no runtime dependencies.
 
 ## Install
 
 ```bash
 uv tool install agent-strace
-# Or --cli claude, codex, gemini or cursor
+# Or --cli claude, codex, gemini, cursor or opencode
 agent-strace setup --cli copilot
 ```
 
@@ -74,6 +74,8 @@ A review can only use what the agent's session recorded.
   This project is not the Agent Trace spec.
 - [Platform-team install](platform-install.md): machine-wide, metadata-only
   capture through Copilot CLI policy hooks and Claude Code managed settings.
+- [Upgrade, move or remove](setup.md#upgrade-move-or-remove): the steps after
+  `agent-strace update`, on a new machine, and to take the hooks out.
 
 Provider guides:
 
@@ -86,7 +88,10 @@ Provider guides:
 - [Copilot cloud agent capture](copilot-cloud-agent.md): partial, unverified
   repository hooks that stream events to a collector.
 - [GitHub Agentic Workflows runs](gh-aw.md): import a run's `aw_session.jsonl`.
-- [Setup](setup.md): Gemini CLI and Cursor (now Grok Build) are also covered here.
+- [Amp](amp.md): record threads with the project plugin example, or import
+  a thread export.
+- [Setup](setup.md): Gemini CLI, Cursor (now Grok Build) and
+  [OpenCode](setup.md#opencode) are also covered here.
 
 ## Reference
 
@@ -109,6 +114,11 @@ Provider guides:
   boundaries.
 - [Product telemetry](telemetry.md): what the CLI and editor extension send,
   when sending starts, and how to turn it off.
+- To stop every request the CLI makes on its own, set `DO_NOT_TRACK=1`: it
+  turns off [product telemetry](telemetry.md#user-controls) and the
+  [new version check](commands.md#new-version-notice). Hooks upload traces
+  only after you [turn on uploads](setup.md#upload-sessions-across-repositories)
+  or set `AGENT_STRACE_ENDPOINT`.
 
 ## Labs
 

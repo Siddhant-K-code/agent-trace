@@ -65,14 +65,22 @@ def _under_roots(path: Path, roots: list[Path]) -> bool:
 
 def _collect(stores: dict[Path, set[str] | None], settings: push.Settings, out,
              roots: list[Path] | None = None) -> _Stores:
-    """Validate *all* stores before the first request. Count IDs even in excluded projects."""
+    """Validate *all* stores before the first request. Count IDs even in excluded projects.
+
+    Nothing of a project turned off in push.json is sent, so its
+    configuration is not read: its sessions are kept, for the review to list
+    and for push to count as turned off. A store's own configuration is read
+    first, unless every session here is of a project turned off: then it is
+    read only when one of their directories is missing, so that a store
+    turned off in it is skipped, not refused.
+    """
     occurrences: Counter[str] = Counter()
     result: _Stores = []
     enabled: dict[Path, bool] = {}
 
-    def allowed(directory: Path) -> bool:
+    def allowed(directory: Path, what: str = "") -> bool:
         if directory not in enabled:
-            enabled[directory] = push.project_allows_upload(directory, settings.endpoint)
+            enabled[directory] = push.project_allows_upload(directory, settings.endpoint, what=what)
             if not enabled[directory]:
                 out.write(f"Skipping {inert(directory)}: uploads are disabled by project configuration.\n")
         return enabled[directory]
@@ -82,22 +90,33 @@ def _collect(stores: dict[Path, set[str] | None], settings: push.Settings, out,
             raise push.PushError("missing or unsafe trace store; review projects again with --discover")
         store = TraceStore(path, read_only=True, use_workspace_env=False)
         fallback = login.project_fallback(store)
-        pairs = {}
-        store_enabled = allowed(path.parent)
+        candidates = []
         for meta in store.list_sessions():
             occurrences[meta.session_id] += 1
             project = login.session_project(meta, fallback)
-            if not store_enabled or (reviewed is not None and project not in reviewed):
+            if reviewed is not None and project not in reviewed:
                 continue
             directory = Path(project)
             if roots is not None and not _under_roots(directory, roots):
                 continue
+            candidates.append((meta.session_id, project, directory,
+                               push_controls.excluded(settings.projects, project)))
+
+        what = f"store {inert(path)}"
+        pairs: dict[str, str] = {}
+        if (not candidates or not all(off for *_, off in candidates)) and not allowed(path.parent, what):
+            candidates = []
+        for session_id, project, directory, off in candidates:
             if directory not in enabled and not _directory(directory):
-                if reviewed is not None:
-                    raise push.PushError("missing or unsafe project directory; review again with --discover")
-                continue
-            if allowed(directory):
-                pairs[meta.session_id] = project
+                if reviewed is None:
+                    continue
+                if not allowed(path.parent, what):
+                    # A store turned off in its configuration is skipped, whatever it holds.
+                    pairs = {}
+                    break
+                raise push.PushError("missing or unsafe project directory; review again with --discover")
+            if off or allowed(directory):
+                pairs[session_id] = project
         result.append((store, pairs))
 
     duplicates = {sid for sid, count in occurrences.items() if count > 1}

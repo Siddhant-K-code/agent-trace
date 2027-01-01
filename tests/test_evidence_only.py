@@ -19,7 +19,7 @@ except ImportError:
     from tests.test_verification import pair
 
 from agent_trace import cli, push
-from agent_trace.evidence_only import envelope, project
+from agent_trace.evidence_only import envelope, project, review_notes
 from agent_trace.models import EventType, TraceEvent
 
 SID = "example-0001"
@@ -53,6 +53,54 @@ class TestSummary(unittest.TestCase):
             self.assertEqual((summary["later_edits"], summary["stale_passes"], summary["ended"]), (1, 1, True))
             self.assertEqual(summary["clean_retries"], 0)
             self.assertNotIn("secret", json.dumps(summary))
+
+    def test_a_test_edited_before_its_retry_earns_no_credit(self):
+        for path, matched in (("tests/test_secret.py", 0), ("src/secret.py", 1)):
+            between = edit()
+            between.data = {"path": path}
+            events = cases()
+            summary = summarize(events[:2] + [between] + events[2:])
+            self.assertEqual((summary["failed"], summary["passed"], summary["matched_retries"]), (1, 1, matched))
+
+    def test_local_snapshot_diagnostics_do_not_change_the_report(self):
+        clean = dict(version=1, duration_ms=5, base="a" * 40, tree="b" * 40, files=[])
+        baseline = summarize(pair(exit_code=0))
+        for before, after, reason in (
+            (dict(clean, files=["private.py"]), clean, "Uncommitted changes"),
+            (clean, dict(clean, tree="c" * 40), "Revision changed"),
+            (dict(unavailable=True), clean, "Snapshot unavailable"),
+        ):
+            with self.subTest(reason=reason):
+                events = pair(exit_code=0)
+                events[0].data["code_state"] = before
+                events[1].data["code_state"] = after
+                lines = {}
+                report = project(events, [3, 5], chain_ok=True, review=lines)
+                self.assertEqual(report, baseline)
+                text = review_notes(report, lines)
+                self.assertIn(f"{reason} (line 5).", text)
+                for private in ("private.py", clean["base"], clean["tree"]):
+                    self.assertNotIn(private, text)
+                untrusted = {}
+                project(events, [3, 5], chain_ok=False, review=untrusted)
+                self.assertNotIn(reason, untrusted)
+
+    def test_explain_preserves_hook_error_and_retry_rules(self):
+        for command, matched in (("pytest private.py", True), ("ruff check . ; pytest private.py", False)):
+            with self.subTest(command=command):
+                events = (pair(command=command, result="Exit code 1\n1 failed in 0.1s", failure=True)
+                          + pair(1, command=command, result="1 passed in 0.1s", exit_code=0))
+                lines = {}
+                report = project(events, [1, 2, 3, 4], chain_ok=True, review=lines)
+                self.assertEqual(report, summarize(events))
+                self.assertEqual(report["matched_retries"], int(matched))
+                self.assertEqual(lines["Recorded error"], [2])
+                self.assertNotIn("Missing or ambiguous reply", lines)
+                if matched:
+                    self.assertNotIn("Outstanding failure", lines)
+                    self.assertNotIn("Incomplete check", lines)
+                else:
+                    self.assertEqual(lines["Incomplete check"], [2, 4])
 
     def test_fixture_and_no_transitive_credit(self):
         events = cases() + [edit(), ending()]
@@ -191,6 +239,94 @@ class TestEvidenceOnlyPush(PushCase):
             self.assertEqual([s.path for s in proxy.seen], ["/evidence"])
             self.assertFalse(telemetry.mock_calls)
 
+    def test_explain_is_local_even_when_refused(self):
+        self.record()
+        self.save_login("http://127.0.0.1:9")
+        argv = ["agent-strace", "--trace-dir", str(self.traces), "push", "--explain"]
+        with mock.patch.object(cli, "_product_telemetry") as telemetry, no_network(), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            for flags in ([], ["--dry-run"], [*FLAG], [*FLAG, "--dry-run", "--github-run", "invalid"], ["on"]):
+                with mock.patch.object(sys, "argv", argv + flags), self.assertRaises(SystemExit) as stop:
+                    cli.main()
+                self.assertEqual(stop.exception.code, push.EXIT_USAGE)
+            with mock.patch.object(sys, "argv", argv + [*FLAG, "--dry-run"]), self.assertRaises(SystemExit) as stop:
+                cli.main()
+            self.assertEqual(stop.exception.code, 0)
+            self.assertFalse(telemetry.mock_calls)
+
+    def test_explain_does_not_print_config_values_or_paths_on_refusal(self):
+        self.record()
+        self.save_login("http://127.0.0.1:9")
+        self.push_json.write_text('{"version":"private-version"}')
+        with no_network():
+            code, out, err = self.run_push(*FLAG, "--dry-run", "--explain")
+            self.assertNotEqual(code, 0)
+            self.assertNotIn(str(self.home), out + err)
+            self.assertNotIn("private-version", out + err)
+            self.assertIn("push settings", err)
+            self.save_login("http://127.0.0.1:9")
+            with mock.patch.dict(os.environ, AGENT_STRACE_WORKSPACE="../private-workspace"):
+                code, out, err = self.run_push(*FLAG, "--dry-run", "--explain")
+            self.assertNotEqual(code, 0)
+            self.assertNotIn(str(self.traces), out + err)
+            self.assertNotIn("private-workspace", out + err)
+            self.assertIn("trace store", err)
+
+    def test_explain_uses_physical_lines_and_keeps_the_same_json_preview(self):
+        self.make_session(SID)
+        events = pair(exit_code=1) + pair(1, exit_code=1) + pair(2, exit_code=0) + [edit(), ending()]
+        self.store.append_events(SID, events)
+        path = self.events_path(SID)
+        path.write_bytes(b"\n" + path.read_bytes())
+        self.save_login("http://127.0.0.1:9")
+        before = self.local_files()
+        with no_network(), mock.patch("agent_trace.evidence_only.secrets.token_hex", return_value="a" * 32):
+            plain = self.run_push(*FLAG, "--dry-run", "--show")
+            code, out, review = self.run_push(*FLAG, "--dry-run", "--show", "--explain")
+        self.assertEqual((code, plain), (0, (0, out, "")))
+        self.assertEqual(json.loads(out.splitlines()[-1])["evidence"]["matched_retries"], 1)
+        self.assertIn("Outstanding failure (line 3)", review)
+        self.assertIn("Stale pass (line 7)", review)
+        self.assertIn("Snapshot not recorded (line 7). If supported, enable --code-state", review)
+        self.assertIn("Some passes lack verified clean revision snapshots.", review)
+        self.assertIn("approval separately", review)
+        for value in (SID, "ev1_", "private", "Bash", "pytest", "secret-path", "1700000", events[0].event_id):
+            self.assertNotIn(value, review)
+        self.assertEqual(self.local_files(), before)
+        self.assertFalse(self.ledger_file.exists())
+
+    def test_explain_bounds_examples_and_distinguishes_missing_and_uncertain(self):
+        self.make_session(SID)
+        events = pair() + pair(1)[:1] + pair(2)[1:] + pair(3) + pair(4)
+        events[4].redacted = True
+        events[-1].event_type = EventType.ERROR
+        self.store.append_events(SID, events)
+        self.save_login("http://127.0.0.1:9")
+        with no_network():
+            code, out, review = self.run_push(*FLAG, "--dry-run", "--explain")
+        self.assertEqual(code, 0)
+        self.assertNotIn("ev1_", out + review)
+        # The ordinary result and the hooked error both lack an exit status.
+        for reason in ("Unknown outcome (lines 2, 8)", "Missing or ambiguous reply (line 3)",
+                       "Unpaired result (line 4)", "Incomplete check (line 6)", "Recorded error (line 8)",
+                       "No session end"):
+            self.assertIn(reason, review)
+        self.assertNotIn("private", out + review)
+        self.add_events(SID, 5)
+        with no_network():
+            code, _, review = self.run_push(*FLAG, "--dry-run", "--explain")
+        self.assertEqual(code, 0)
+        self.assertIn("Missing or ambiguous reply (lines 11, 12, 13). Latest 3 of 6.", review)
+
+    def test_explain_without_checks_gives_a_next_step(self):
+        self.make_session(SID)
+        self.store.append_events(SID, [edit(), ending()])
+        self.save_login("http://127.0.0.1:9")
+        with no_network():
+            code, _, review = self.run_push(*FLAG, "--dry-run", "--explain")
+        self.assertEqual(code, 0)
+        self.assertIn("No check outcome captured. Confirm which checks were required and record their results.", review)
+
     def test_preview_and_wire_differ_only_by_fresh_code(self):
         self.record()
         self.make_session("unrelated", events=3)
@@ -230,7 +366,14 @@ class TestEvidenceOnlyPush(PushCase):
     def test_interrupt_has_no_ordinary_ledger_claim(self):
         self.record()
         with mock.patch.object(push, "evidence_body", side_effect=KeyboardInterrupt):
-            code, out, err = self.run_push(*FLAG, "--dry-run")
+            for flags in (["--dry-run"], ["--dry-run", "--explain"]):
+                code, out, err = self.run_push(*FLAG, *flags)
+                self.assertEqual(code, push.EXIT_INTERRUPTED)
+                self.assertNotIn("ledger", out + err)
+                self.assertNotIn("collector", err)
+                self.assertIn("local preview", err)
+            self.save_login("http://127.0.0.1:9")
+            code, out, err = self.run_push(*FLAG)
             self.assertEqual(code, push.EXIT_INTERRUPTED)
             self.assertNotIn("ledger", out + err)
             self.assertIn("case code", err)
@@ -256,13 +399,20 @@ class TestEvidenceOnlyPush(PushCase):
     def test_local_preview_needs_no_key_and_never_ignores_partial_line(self):
         self.record()
         with no_network():
-            self.assertEqual(self.run_push(*FLAG, "--dry-run")[0], 0)
-            self.assertNotEqual(self.run_push(*FLAG)[0], 0)
+            # The preview is printed without a key, and says the upload would stop.
+            code, out, err = self.run_push(*FLAG, "--dry-run")
+            self.assertEqual(code, 0, err)
+            self.assertIn("An upload would stop: not logged in: this machine has no saved key.", out)
+            self.assertIn("Dry run: one evidence summary, zero events.", out)
+            self.assertEqual(self.run_push(*FLAG)[0], 1)
             with self.events_path(SID).open("ab") as f:
                 f.write(b'{"private-pending"')
             code, out, err = self.run_push(*FLAG, "--dry-run", "--show")
             self.assertNotEqual(code, 0)
             self.assertNotIn("private-pending", out + err)
+            # The preview names the login stop, then says what it found itself.
+            self.assertIn("An upload would stop: not logged in", out)
+            self.assertIn("Error: cannot summarize this recording", err)
 
     def test_respect_project_and_global_gates(self):
         self.record()
@@ -277,6 +427,45 @@ class TestEvidenceOnlyPush(PushCase):
             login["auto_push"] = {"id": "a" * 32, "since": 100}
             self.push_json.write_text(json.dumps(login))
             self.assertIn("automatic", self.run_push(*FLAG)[2])
+
+    def test_a_preview_says_what_stops_the_upload(self):
+        self.record()
+        not_enabled = "the recorded project is not enabled for this collector"
+        auto = "automatic metadata uploads are enabled separately, stop them with agent-strace push off --all"
+        with no_network():
+            for choices in ({}, {self.project: {"upload": False}}):
+                with self.subTest(choices=choices):
+                    self.save_login("http://127.0.0.1:9", projects=choices)
+                    code, _, err = self.run_push(*FLAG)
+                    self.assertEqual((code, err), (1, f"Error: {not_enabled}.\n"))
+                    code, out, _ = self.run_push(*FLAG, "--dry-run")
+                    self.assertEqual(code, 0)
+                    self.assertIn(f"An upload would stop: {not_enabled}.\n", out)
+                    self.assertIn("Dry run: one evidence summary, zero events.", out)
+            self.save_login("http://127.0.0.1:9")
+            with mock.patch.dict(os.environ, AGENT_STRACE_PUSH="0"):
+                self.assertEqual(self.run_push(*FLAG, "--dry-run"), self.run_push(*FLAG))
+                self.assertEqual(self.run_push(*FLAG)[2], "Error: uploads disabled by AGENT_STRACE_PUSH.\n")
+            login = json.loads(self.push_json.read_text())
+            login["auto_push"] = {"id": "a" * 32, "since": 100}
+            self.push_json.write_text(json.dumps(login))
+            self.assertEqual(self.run_push(*FLAG)[2], f"Error: {auto}.\n")
+            code, out, _ = self.run_push(*FLAG, "--dry-run")
+            self.assertEqual(code, 0)
+            self.assertIn(f"An upload would stop: {auto}.\n", out)
+            # The recorded project names another collector: a plain preview
+            # says which, and --explain prints fixed text.
+            self.save_login("http://127.0.0.1:9")
+            Path(self.project).mkdir(parents=True)
+            (Path(self.project) / ".agent-strace.yaml").write_text(
+                "push:\n  endpoint: https://private-collector.example\n", encoding="utf-8")
+            code, _, err = self.run_push(*FLAG)
+            self.assertEqual(code, push.EXIT_USAGE)
+            self.assertIn(f"project {self.project} is configured for another collector", err)
+            self.assertEqual(self.run_push(*FLAG, "--dry-run"), (code, "", err))
+            code, out, err = self.run_push(*FLAG, "--dry-run", "--explain")
+            self.assertEqual((code, out), (push.EXIT_USAGE, ""))
+            self.assertEqual(err, "Error: the recorded project's configuration does not allow this upload.\n")
 
     def test_no_abbreviation_discovery_ordinary_modes_or_github_lookup(self):
         with no_network(), contextlib.redirect_stderr(io.StringIO()):

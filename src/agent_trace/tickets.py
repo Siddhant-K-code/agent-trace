@@ -30,7 +30,7 @@ import json
 import os
 import re
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -169,12 +169,26 @@ def find_tickets(
 
     *text* can also be several texts. Each is searched on its own.
     """
+    found = _search(patterns, [item for item in ([text] if isinstance(text, str) else text) if item], source)
+    return _tickets(found["ids"], source, f"tickets.patterns: {source}") if found else []
+
+
+def find_ticket_ids(patterns: list[str], texts: Sequence[str], source: str) -> list[list[str]] | None:
+    """Return the ticket IDs *patterns* find in each of *texts*, or None if they could not be searched."""
+    found = _search(patterns, texts, source)
+    if found is None:
+        return None
+    usable = {t["id"] for t in _tickets(found["ids"], source, f"tickets.patterns: {source}")}
+    return [[ticket_id for ticket_id in ids if ticket_id in usable] for ids in found["texts"]]
+
+
+def _search(patterns: list[str], texts: Sequence[str], source: str) -> dict[str, Any] | None:
+    """Return what ticket_match.py writes for *texts*, or None with a line on stderr."""
     # Imported here: hooks load this module for each prompt, few look for IDs.
     import subprocess
 
-    texts = [item for item in ([text] if isinstance(text, str) else text) if item]
     if not texts:
-        return []
+        return {"ids": [], "texts": []}
     request = json.dumps({"patterns": patterns, "texts": texts}).encode("ascii")
     try:
         result = subprocess.run(
@@ -182,16 +196,17 @@ def find_tickets(
             input=request, capture_output=True, timeout=MATCH_TIMEOUT, check=True,
         )
         found = json.loads(result.stdout)
-        ids, errors = found["ids"], found["errors"]
+        errors = found["errors"]
+        found = {"ids": found["ids"], "texts": found["texts"]}
     except subprocess.TimeoutExpired:
         _warn(f"tickets.patterns: stopped looking in the {source} after {MATCH_TIMEOUT:g} seconds")
-        return []
+        return None
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         _warn(f"tickets.patterns: could not look in the {source}")
-        return []
+        return None
     for number, problem in errors:
         _warn(f"tickets.patterns: pattern {number} is not a valid regular expression: {problem}")
-    return _tickets(ids, source, f"tickets.patterns: {source}")
+    return found
 
 
 def _tickets(ids: Iterable[str], source: str, where: str) -> list[dict[str, str]]:

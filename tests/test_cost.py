@@ -722,5 +722,30 @@ class TestTraceTextShowsAsText(unittest.TestCase):
             self.assertTrue(line.isprintable(), ascii(line))
 
 
+class TestParseSince(unittest.TestCase):
+    def test_accepts_lowercase_z_and_ascii_durations(self):
+        import datetime as dt
+        from agent_trace.cost import _since_description, parse_since
+
+        now = 1_765_000_000.0
+        self.assertEqual(parse_since("7d", now=now), now - 7 * 86400)
+        self.assertEqual(parse_since("2W", now=now), now - 14 * 86400)
+        self.assertEqual(
+            parse_since("2026-12-05t12:00:00z", now=now),
+            dt.datetime(2026, 12, 5, 12, 0, tzinfo=dt.timezone.utc).timestamp(),
+        )
+        self.assertEqual(_since_description("7d"), "last 7 days")
+
+    def test_rejects_unicode_digits_and_non_finite_durations(self):
+        from agent_trace.cost import _since_description, parse_since
+
+        huge = "1" + "0" * 400 + "d"
+        for bad in ("\u0661d", huge):
+            with self.subTest(bad=bad[:16]):
+                with self.assertRaises(ValueError):
+                    parse_since(bad)
+        self.assertEqual(_since_description(huge), f"since {huge}")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -11,7 +11,7 @@ Use a trusted Git project where the workspace root is the Git root, the base is 
 In the environment Amp uses for the project, install the tested package version alongside the project's test dependencies. Use Python 3.10 or newer. For an orb, install it **inside the orb** or in the project's orb setup.
 
 ```sh
-python3 -m pip install 'agent-strace==0.162.0'
+python3 -m pip install 'agent-strace==0.164.0'
 python3 -c 'from agent_trace import code_state, code_match'
 git rev-parse --verify refs/remotes/origin/main
 ```
@@ -72,7 +72,7 @@ agent-strace review SESSION_ID --commits origin/main..HEAD
 ```
 
 - One thread is one session under `.agent-traces/` in the workspace root. A thread has no end, so its session ends when no turn and no tool call is running, and the next one resumes it. The session ID is the full thread ID, so the ID in a thread's URL, or the start of it, works with `review` and `inspect`.
-- For a shell command that runs a known check, the plugin passes [`--code-state`](setup.md#code-state-around-checks), so `review` can tell which code the check ran on.
+- The plugin passes [`--code-state`](setup.md#code-state-around-checks) with every `shell_command` call, so when the command runs a known check, `review` can tell which code it ran on.
 - Prompts, commands, file contents and output are recorded, with secrets redacted. To leave them out, add `'--metadata-only'` to `HOOK` in `index.ts`. `review` then cannot tell which commands were tests.
 - Amp waits for the hook before and after each tool call, usually about 0.1 seconds. An event that takes over 15 seconds is dropped. A failure to record is logged, and the tool call goes ahead.
 
@@ -83,14 +83,51 @@ Not covered:
 - The outcome of a command that continues in the background, or that times out on a Mac satellite. `review` reports it as unknown.
 - Who sent a prompt. Amp does not tell plugins, so a message from another thread, a schedule or a finished background subagent is recorded like yours, and `review` counts it as a human turn.
 - Model names, token counts and cost.
-- Threads that ran without the plugin.
+- Threads that ran without the plugin. [Import them](#import-past-threads) instead.
+
+The [capture matrix](capture-matrix.md) has no entry for threads the plugin records, so `health` prints `Capture matrix: no entry applied` and assesses no provider limitations. The list above is what is known to be missing. An imported thread uses the [Amp thread export](capture-matrix.md#amp-thread-export) entry.
+
+### If no session appears
+
+- Check that the plugin loaded: `amp plugins list` in the CLI, or `agent_trace_check` in the loaded plugin's tools.
+- Run `agent-strace --version` in the executor's environment. It must print 0.158.0 or later. Otherwise set `AGENT_STRACE_BIN` to the full path.
+- For each event it could not save, the plugin logs a line that starts with `agent-trace could not record`, with the event and the reason, such as a missing executable, the 15 second limit or a `hook error` from `agent-strace`.
+- Sessions go to `.agent-traces/` in the workspace root, or to `AGENT_TRACE_DIR` when it is set in the executor's environment. Run `agent-strace list` from that root.
+
+## Review an Amp pull request
+
+Amp adds an `Amp-Thread-ID` trailer to each commit it makes, with a link to its thread. [`blame`](commands.md#blame) and `review --commits` read it (agent-strace 0.160.0 or later). `blame` looks the session up by the whole thread ID, so it finds a thread the plugin recorded or you imported. A trailer whose thread is not in the trace store leaves the line unknown. Nothing is fetched from ampcode.com. From the pull request's branch:
+
+```sh
+agent-strace blame calc.py:1
+agent-strace review --commits origin/main..HEAD
+```
+
+```text
+calc.py:1
+
+  Commit:      be218ab45e4b (calc.py:1)
+  Confidence:  exact
+  Session:     T-019b2f4e-aaaa-7bbb-8ccc-0123456789ab (named by a trailer in the commit)
+  Event:       #3 create_file, 2027-01-01 06:58:24 UTC
+  Prompt:      Add a test for add()
+```
+
+`review` links the session by branch or by the files it wrote, as for any agent, and lists each thread the trailers name under external evidence. A thread link is `present` at low confidence, because the thread itself is not read:
+
+```text
+External evidence (commits origin/main..HEAD):
+  - Amp thread https://ampcode.com/threads/T-019b2f4e-aaaa-7bbb-8ccc-0123456789ab: present (low). Amp-Thread-ID in 1 commit. ...
+```
+
+The [disclosure check](review.md#disclosure) counts the trailer as both a declaration and evidence. See [review](review.md) for the findings and the GitHub Action.
 
 ## Limits and storage
 
 - [`changes.prompt`](https://ampcode.com/docs/customize/plugins#changes-prompt) adds instructions to **Ship** only. Open the dialog to inspect them before sending. The agent can skip a step. Keep required CI checks on the final commit.
 - `compare` reads only the tests that this tool ran, never ordinary shell runs. Run one check at a time per thread. Ignored files, installed dependencies and test coverage are outside the comparison.
 - The worktree's Git directory holds `amp-agent-trace/<SHA-256 of thread ID>/`. Each test creates a local AgentTrace session. It can contain file paths and Git object IDs. The tool returns a summary to the Amp thread and discards raw test output. Run the suite directly to debug a failure.
-- To remove the example, remove the two plugin files and reload configuration. Local evidence stays in the Git directory and `.agent-traces/` until you remove it or discard the checkout.
+- To remove the example, remove the two plugin files, and the `/.amp/plugins/agent-trace/` line from `info/exclude` if you added it, then reload configuration. Thread recording stops with it. Local evidence stays in the Git directory and `.agent-traces/` until you remove it or discard the checkout.
 
 ## Read existing traces in Amp
 
