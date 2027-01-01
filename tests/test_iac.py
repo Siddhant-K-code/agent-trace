@@ -251,6 +251,8 @@ class TestParseYaml(unittest.TestCase):
             "in another block": (2, "review:\n  fail_on: missing # {c}rbac:\n"
                                     "rbac:\n  - user: bob\n    role: viewer\n"),
             "in a later line": (4, "rbac:\n  - user: bob\n    role: viewer\n# {c}\n"),
+            "with no final line end": (3, "rbac:\n  - user: bob\n"
+                                          "    role: viewer # x{c}    role: admin"),
         }
         for code in (0x0B, 0x0C, 0x1C, 0x1D, 0x1E, 0x85, 0x2028, 0x2029):
             why = ("YAML does not allow it" if code < 0x20

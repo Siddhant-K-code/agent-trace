@@ -193,6 +193,10 @@ class TestConfigLines(unittest.TestCase):
                 self.assertEqual(error.number, 3)
                 self.assertEqual(str(error), f"line 3: remove the U+{code:04X} character; {why}")
                 self.assertNotIn("secret", str(error))
+                # The last line is checked too, also with no line end after it.
+                with self.assertRaises(LineBreakError) as caught:
+                    strict_config_lines(f"a: 1\nb: 2 # x{chr(code)}")
+                self.assertEqual(caught.exception.number, 2)
 
     def test_other_characters_are_not_refused(self):
         # A tab, a byte order mark, other controls and a no-break space are
