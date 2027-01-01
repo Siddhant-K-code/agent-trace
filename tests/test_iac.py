@@ -256,6 +256,7 @@ class TestParseYaml(unittest.TestCase):
             "after a section": (4, f'{rbac}note: "see\n'),
             "closed on the next line": (1, f'note: "see\n  docs"\n{rbac}'),
             "text after the quote": (1, f'note: "see" docs\n{rbac}'),
+            "escaped quote at the end": (1, f'note: "see\\"\n{rbac}end: x"\n'),
         }.items():
             with self.subTest(name):
                 with self.assertRaisesRegex(
