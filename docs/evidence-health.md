@@ -10,7 +10,7 @@ It does not score agent quality, infer misconduct, or claim that a provider expo
 
 - `healthy` — the observed stream has the expected boundaries and relationships and no declared capture limitation was supplied.
 - `partial` — the stream is reviewable but has an observed gap or a declared provider limitation.
-- `unknown` — there is not enough completed evidence to judge yet, for example an active session without an end marker.
+- `unknown` — there is not enough completed evidence to judge yet, for example a session with no events. An active session from a provider with declared capture limitations, which is every provider in the capture matrix, reads `partial` instead.
 - `invalid` — the stream is internally contradictory, for example duplicate boundaries, duplicate event IDs, mixed session IDs, or a non-finite timestamp.
 
 Every non-healthy result includes machine-readable reason codes and human explanations. Reasons also distinguish observed defects from provider limitations.
@@ -516,3 +516,17 @@ The core assessment module intentionally does not read configuration files, prov
 This keeps the health rules independently testable and gives later integration work one stable source of reason codes rather than several slightly different implementations.
 
 [`agent-strace review`](review.md) reuses this adapter as the evidence health finding in the PR reviewability check.
+
+`health` also prints these facts when the session has the data for them.
+They never change the status or the exit code. `Hooks:` needs the hook
+settings that the hooks record at session start, and `Files:` the working
+tree that they record at the start and the end.
+
+| Line | Says |
+|---|---|
+| `Redaction:`, `Redacted:` | whether secret redaction was on, as recorded at session start, and how many events it changed |
+| `Hooks:` | whether the agent's hook settings changed since the previous session of the same agent in the same directory. A copy that a collector received in the metadata tier has no hook file paths or digests, so it prints `not compared` |
+| `Files:` | the files that git says changed during the session with no file event, such as a file a script wrote |
+| `Tool evidence` | with `--tool-evidence`, each tool call with its linked result or error, or `missing` or `ambiguous` when no single result or error links to it |
+
+See [`health`](commands.md#health) for the output and the JSON.

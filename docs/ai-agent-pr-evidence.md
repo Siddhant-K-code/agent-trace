@@ -25,7 +25,9 @@ full-content mode.
 
 `review` reports rationale, scope, validation, stewardship, and evidence
 health. Each finding includes a status, confidence, and source. Prompt text and
-command strings are not printed.
+command strings are not printed. [Review an agent PR
+locally](review.md#review-an-agent-pr-locally) walks through one report and
+says what to check for each status.
 
 ## Pull request comment
 
@@ -77,8 +79,9 @@ agent-strace review --format markdown --commits origin/main..HEAD \
 
 Paste the `review` output into the pull request body as printed, including a
 `fail` result. `review` links sessions by the current git branch; pass
-`--branch NAME` for another branch. `--commits` is optional and adds commit
-trailer evidence. `share --dry-run` prints category counts and writes nothing.
+`--branch NAME` for another branch. `--commits` is optional. It adds commit
+trailer evidence and also links sessions that wrote the files those commits
+change. `share --dry-run` prints category counts and writes nothing.
 `share` then writes the metadata-only packet to the `--output` path, or to
 `session-<id>.html` in the current directory. Send that file to the reviewer;
 the review table lists it as a local file, not uploaded. With no linked
