@@ -725,7 +725,11 @@ def cmd_lint(args: argparse.Namespace) -> int:
     if lint_all:
         sessions = store.list_sessions()
         if since_str:
-            cutoff = _parse_since(since_str)
+            try:
+                cutoff = _parse_since(since_str)
+            except ValueError as exc:
+                sys.stderr.write(f"Error: {exc}\n")
+                return 1
             # A start that is not a usable time is in no window.
             sessions = [
                 s for s in sessions
@@ -792,20 +796,27 @@ def cmd_lint(args: argparse.Namespace) -> int:
 
 
 def _parse_since(s: str) -> float:
-    """Parse a duration string like '7d', '24h' into a Unix timestamp cutoff."""
+    """Parse a duration ('7d', '24h', '15m', '30s') or ISO date/time into a UTC Unix cutoff."""
+    import datetime
+    import math
+    import re
     import time as _time
+
     s = s.strip()
     multipliers = {"d": 86400, "h": 3600, "m": 60, "s": 1}
-    if s[-1] in multipliers:
-        try:
-            return _time.time() - float(s[:-1]) * multipliers[s[-1]]
-        except ValueError:
-            pass
-    # Try ISO date
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([dDhHms])", s)
+    if match is not None:
+        offset = float(match.group(1)) * multipliers[match.group(2).lower()]
+        if math.isfinite(offset):
+            return _time.time() - offset
+    # Python 3.10 does not read a trailing Z.
+    iso = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
     try:
-        import datetime
-        dt = datetime.datetime.fromisoformat(s)
-        return dt.timestamp()
+        dt = datetime.datetime.fromisoformat(iso)
     except ValueError:
         pass
+    else:
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.timestamp()
     raise ValueError(f"Cannot parse --since value: {s!r}")
