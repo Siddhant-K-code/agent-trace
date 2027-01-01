@@ -49,7 +49,7 @@ On Windows, agent-strace turns on virtual terminal processing for the console an
 agent-strace labs
 ```
 
-Lists the labs commands by group, with one-line help, and exits 0. Labs commands are experimental or specialist commands outside the review job. They keep their names, flags, output and exit codes, and print no warning; only `agent-strace --help` leaves them out. See [labs.md](labs.md).
+Lists the labs commands by group, with one-line help, and exits 0. Labs commands are experimental or specialist commands outside the review job. They keep their names, flags, output and exit codes, and print no warning unless they are [deprecated](labs.md#deprecated-commands); only `agent-strace --help` leaves them out. `labs` marks a deprecated command `(deprecated)`. See [labs.md](labs.md).
 
 `agent-strace --help` also leaves out plumbing that other tools call: `hook`, `pr-comment`, `export`, `inspect`, `tree`, `annotate`, `validate` and `backfill-meta`. `agent-strace --help-all` lists every command.
 
@@ -180,6 +180,22 @@ it is short plain text; see
 [the agent's stated goal](review.md#the-agents-stated-goal). See
 [review.md](review.md).
 
+The findings also list what the sessions did that a reviewer may want to
+look at: [approvals and merges the session submitted](review.md#approvals-and-merges-the-session-submitted),
+[scripts it wrote and ran](review.md#scripts-the-session-wrote-and-ran),
+[files changed with no recorded write](review.md#files-changed-with-no-recorded-write),
+[packages it installed](review.md#packages-the-session-installed),
+[dependency changes](review.md#dependency-changes),
+[network activity](review.md#network-activity),
+[changes to the files that control capture](review.md#changes-to-the-files-that-control-capture),
+a passing retry that [ran fewer tests](review.md#a-passing-retry-ran-fewer-tests)
+or [changed the failing assertion](review.md#a-passing-retry-changed-the-failing-assertion),
+[added suppressions and test skips](review.md#added-suppressions-and-test-skips),
+[numeric and time-zone changes](review.md#numeric-and-time-zone-changes),
+[which code the tests ran on](review.md#check-which-code-the-tests-ran-on),
+and which [named tests](review.md#findings) were fixed, stayed green or broke.
+Most of them never change a status. Each section says when one does.
+
 | Flag | Description |
 |---|---|
 | `SESSION_ID ...` | Session IDs or prefixes; otherwise use sessions attributed to the current branch |
@@ -194,8 +210,8 @@ it is short plain text; see
 | `--cognitive-debt-mode report\|check` | `report` adds the result. `check` also fails unless the result is a pass (default: `report`). |
 | `--artifact-url URL` | https URL of the uploaded artifact. Without it, files are shown as not uploaded. |
 | `--commits RANGE` | Git revision range to read `Entire-Checkpoint`, `Agent-Logs-Url`, `Claude-Session`, `Amp-Thread-ID`, `Assisted-by`, `Generated-by` and `Made-with` trailers, agent co-authors, Copilot cloud agent and Google Jules authors, and aider name suffixes from |
-| `--otel-logs FILE` | Claude Code OpenTelemetry logs export to read `safety_event` from |
-| `--agent-trace-records FILE` | [Agent Trace](git-ai-and-agent-trace.md) records to read line attribution from |
+| `--otel-logs FILE` | Claude Code OpenTelemetry logs export, OTLP JSON or JSON Lines, to read `safety_event` from |
+| `--agent-trace-records FILE` | [Agent Trace](git-ai-and-agent-trace.md) records to read line attribution from: one JSON record, a JSON array, or JSON Lines |
 | `--publish-note` | Write the findings to a git note on HEAD in `refs/notes/agent-strace`. Needs a session named on the command line or matched by branch. A branch match whose sessions wrote none of the pull request's files (`branch_unverified`) is refused: name the session. See [review notes](review.md#review-notes). |
 | `--from-note` | When no session is linked, read the findings from the review note for the head commit |
 | `--disclosure off\|report\|check` | Compare the AI assistance the PR declares with the agent evidence. `report` adds the result, `check` also fails on `evidence_not_declared` or `agent_signoff` (default: the config file, then `off`) |
@@ -366,10 +382,15 @@ and the exit code is unchanged.
 
 Flags override the config file. Exit codes: `0` pass, `1` threshold,
 cognitive debt or disclosure check failed, `2` bad config, unknown session,
+an invalid `--fail-on`, `--findings` or `--artifact-url` value,
 unreadable `--pr-body`, a `--commits` value that is not a revision range,
-`--publish-note` with `--from-note`, `--approvals` without `--change-record`, a
+`--entire` without `--commits`, `--publish-note` with `--from-note`,
+`--entire`, `--ci-checks` or `--coverage`, `--approvals` without
+`--change-record`, `--junit` and `--change-record` naming the same file, a
 note that could not be published, or a `--junit` or `--change-record` file that
-could not be written.
+could not be written. A missing `--evidence-packet`, `--cognitive-debt`,
+`--coverage`, `--otel-logs` or `--agent-trace-records` file is reported as
+unavailable and does not exit `2`.
 
 ### `share`
 ```
@@ -453,7 +474,7 @@ instead of a time or a zero.
 | Flag | Description |
 |---|---|
 | `session-id` | Session ID or prefix (default: latest session) |
-| `-o`, `--output FILE` | Output path (default: `session-<id>.html`) |
+| `-o`, `--output FILE` | Output path (default: `session-<first 12 characters of the ID>.html`) |
 | `--stdout` | Write the HTML to stdout instead of a file |
 | `--open` | Open the written HTML in the default browser |
 | `--include-content` | Include full prompts, responses, commands, paths, tool inputs, tool results, and other content-rich values |
@@ -540,9 +561,9 @@ Each write counts the lines it adds, read from the argument shapes of Claude Cod
 | `--session ID` | Score one session by ID or prefix |
 | `--since DATE` | Start of reporting window. Accepts ISO dates or durations like `30d`; default is `30d` |
 | `--until DATE` | End of reporting window. Accepts ISO dates or durations like `7d`; default is now |
-| `--by repository|branch` | Group summary rows by repository or branch. The legacy `author` value is accepted as an alias for repository and never emits individual rankings |
+| `--by repository\|branch` | Group summary rows by repository or branch. The legacy `author` value is accepted as an alias for repository and never emits individual rankings |
 | `--threshold N` | Label known unreviewed coverage above this ratio; default is `0.7` |
-| `--format text|json|badge` | Terminal text, versioned machine JSON, or Shields static JSON |
+| `--format text\|json\|badge` | Terminal text (default), versioned machine JSON, or Shields static JSON |
 | `--output FILE`, `-o FILE` | Atomically write the complete output to a file |
 | `--json-output FILE` | Also write the JSON report to this file, from the same run as the main output |
 | `--badge-output FILE` | Also write the badge JSON to this file, from the same run as the main output |
@@ -551,7 +572,7 @@ Each write counts the lines it adds, read from the argument shapes of Claude Cod
 | `--agent-trace-records FILE` | Also count agent lines from [Agent Trace](git-ai-and-agent-trace.md) records |
 | `--outcome-days N` | Also follow each session's lines for N days after merge, at most `3650`; default is `0`, which leaves the outcomes out |
 
-With `--outcome-days N`, the report also says what happened to each session's lines after they were merged: `reverted`, `fixed`, `rewritten` or `untouched`. A session whose days have not passed is `too_recent`, never `untouched`. It reads local git history; with `--github-token` it also reads the titles and descriptions of the pull requests that matter. See [Outcomes after merge](cognitive-debt.md#outcomes-after-merge).
+With `--outcome-days N`, the report also says what happened to each session's lines after they were merged: `reverted`, `fixed`, `rewritten` or `untouched`. A session whose days have not passed is `too_recent`, never `untouched`. It reads local git history; with `--github-token` it also reads the titles and descriptions of the pull requests that matter. Without the flag, the JSON report's `outcomes` is `null`. See [Outcomes after merge](cognitive-debt.md#outcomes-after-merge).
 
 `--json-output` and `--badge-output` let one run write every format, so the reports agree and GitHub is asked once. They are written before the main output; if any file cannot be written, `cognitive-debt` exits 1 with "report output could not be written safely". In one run, each GitHub API request is made at most once and shared by every file that needs it. When a request fails, those files count no GitHub review, and one warning on stderr gives the number of failed requests.
 
@@ -560,6 +581,8 @@ With `--outcome-days N`, the report also says what happened to each session's li
 `agent-strace watch --rules cognitive-debt:0.8` enables a live rule that alerts when a session has modified files that have not yet had human review.
 
 The text report prints each file path relative to the session's recorded `working_dir` when the file is below it, and unchanged otherwise. JSON keeps the recorded `path` and adds `relative_path`, which is `null` when the file is not below the recorded `working_dir`. See [File paths](cognitive-debt.md#file-paths).
+
+`cognitive-debt` exits 0 whatever status it reports, also `above_threshold`. To fail a pull request on it, pass its JSON to [`review --cognitive-debt FILE --cognitive-debt-mode check`](#review).
 
 `cognitive-debt` exits 1 with "trace input could not be read safely" when a session it reads has a [corrupt](#list) `meta.json`. It exits 1 with the same line when the start time of a session it reads is not usable, with or without `--session`. Without `--session`, it reads every session in the store. With `--session`, it prints `Session not found: ID` and exits 1 when no session has that ID or prefix, or when the store refuses to read the session. See [Session IDs](#session-ids).
 
@@ -601,28 +624,26 @@ workflow.
 | `python-version` | `3.12` | Python version |
 | `install-extras` | none | Optional extras, e.g. `openai,anthropic` |
 | `agent-strace-version` | none | CLI version to install from PyPI, e.g. `0.108.1`. Overrides the version taken from the Action ref. Use a version no older than the Action ref: the Action's scripts pass review flags that older versions reject, and the check then ends in error. |
-| `post-pr-comment` | `auto` | Post or update the structured session summary on the PR. `auto` posts on `pull_request` and `pull_request_target` events when `github-token` is set; a comment it cannot post is a warning and leaves the result unchanged. `true` posts on any event and fails the step when the comment is not posted. `false` never posts. With `review`, also posts when no session exists but a review note or Entire checkpoints were read, [external evidence shows agent involvement](review.md#github-action), or the `review-disclosure` check fails |
-| `github-token` | `${{ github.token }}` | Token for PR comments, with `publish-pr-artifact` to publish to the pull request's Artifacts tab, in a [merge queue](review.md#merge-queues) to read the pull request a `gh-readonly-queue/*` branch tests, and with `cognitive-debt-team` to read the reviews of merged pull requests. The workflow token needs `pull-requests: write` to comment or publish and `pull-requests: read` to read reviews. |
+| `post-pr-comment` | `auto` | Post or update the structured session summary on the PR. `auto` posts on `pull_request` and `pull_request_target` events when `github-token` is set; a comment it cannot post is a warning and leaves the result unchanged. `true` posts on any event and fails the step when the comment is not posted. `false` never posts. A pull request from a fork, or a run with nothing to post, gets a notice and no comment, also with `true`. Any other value fails the step. With `review`, also posts when no session exists but a review note or Entire checkpoints were read, [external evidence shows agent involvement](review.md#github-action), or the `review-disclosure` check fails |
+| `github-token` | `${{ github.token }}` | Token for PR comments, with `publish-pr-artifact` to publish to the pull request's Artifacts tab, in a [merge queue](review.md#merge-queues) to read the pull request a `gh-readonly-queue/*` branch tests, with `cognitive-debt-team` to read the reviews of merged pull requests, with `review-ci-checks` to read check runs and commit statuses, and with `review-approvals` to read the pull request's reviews. The workflow token needs `pull-requests: write` to comment or publish and `pull-requests: read` to read reviews. |
 | `run-eval` | `auto` | Run `agent-strace eval`. `auto` runs it only when the `config` file exists, `true` always runs it, `false` never does. Any other value fails the step. |
 | `upload-traces` | `auto` | Upload `trace-dir` as the `agent-traces` artifact. `auto` uploads only when the eval runs, so a job without the eval uploads no raw traces. `true` uploads on every run, as earlier versions did. `false` never uploads. Any other value fails the step. |
-| `review` | `true` | Run `agent-strace review` and fail the step per the threshold. With `post-pr-comment`, the table is added to the single PR comment. `false` skips it. |
+| `review` | `true` | Run `agent-strace review` and fail the step per the threshold. With `post-pr-comment`, the table is added to the single PR comment. `false` skips it. Any other value fails the step. |
 | `review-fail-on` | none | Statuses that fail the check. Empty uses the config file, then `missing`. |
 | `review-min-confidence` | none | Lowest confidence that can fail. Empty uses the config file, then `medium`. |
-| `review-commits` | none | Revision range, such as `origin/main..HEAD`, passed as `--commits` to the check and to cognitive debt. Needs `fetch-depth: 0`. Fetches `refs/notes/ai` from the PR head repository for the [git-ai notes](git-ai-and-agent-trace.md#ci-fetch-the-notes), and the Entire checkpoints its trailers name, unless `review-fetch-agent-refs` is `false`. |
+| `review-commits` | none | Revision range, such as `origin/main..HEAD`, passed as `--commits` to the check and to cognitive debt. Needs `fetch-depth: 0`. The check reads [external evidence](evidence-health.md#external-evidence) from it, and the disclosure check reads its commit messages. Empty in a `merge_group` run, it is the event's `base_sha..head_sha` when both commits are in the clone; see [merge queues](review.md#merge-queues). Fetches `refs/notes/ai` from the PR head repository for the [git-ai notes](git-ai-and-agent-trace.md#ci-fetch-the-notes), and the Entire checkpoints its trailers name, unless `review-fetch-agent-refs` is `false`. |
 | `review-fetch-agent-refs` | `auto` | With `review` and `review-commits`: read-only fetch of agent evidence refs from the PR head repository, `refs/notes/ai` and the Entire checkpoints that `Entire-Checkpoint` trailers in the range name, so the check reads the checkpoints when no agent-trace session is linked. It grades their sessions like agent-trace sessions, so their findings can fail the check per the threshold. See [evidence order](review.md#evidence-order). `auto` and `true` fetch; `true` without `review-commits` adds a notice. `false` fetches neither. A range over 500 commits adds a notice and skips the checkpoints. A failed fetch never fails the job; any other value fails the step. |
-| `review-otel-logs` | none | Claude Code OpenTelemetry logs export, passed as `--otel-logs` to the check |
+| `review-otel-logs` | none | Claude Code OpenTelemetry logs export in the workspace (OTLP JSON or JSON Lines), passed as `--otel-logs` to the check for external evidence. Reported, not graded. |
 | `review-agent-trace-records` | none | Agent Trace records file, passed as `--agent-trace-records` to the check and to cognitive debt |
-| `review-note` | `true` | With `review` and no session in `trace-dir` linked to the PR: fetch `refs/notes/agent-strace` from the PR head repository and use the [review note](review.md#review-notes). Its findings were reported by the author's machine and are unsigned. `false` turns this off. |
-| `review-commits` | none | Git revision range for [external evidence](evidence-health.md#external-evidence), such as `origin/${{ github.base_ref }}..HEAD`. Needs `fetch-depth: 0`. Also the commit messages the disclosure check reads. |
-| `review-otel-logs` | none | Claude Code OpenTelemetry logs export in the workspace, for external evidence |
+| `review-note` | `true` | With `review` and no session in `trace-dir` linked to the PR: fetch `refs/notes/agent-strace` from the PR head repository and use the [review note](review.md#review-notes). Its findings were reported by the author's machine and are unsigned. `false` turns this off. Any other value fails the step. |
 | `review-disclosure` | none | With `review`: `off`, `report`, or `check`, the [disclosure check](review.md#disclosure). `check` also fails on `evidence_not_declared` or `agent_signoff`. Empty uses the config file, then `off`. |
 | `review-strict-links` | `false` | With `review`: `true` passes `--strict-links`, so a session linked only by time, on another branch, on the PR branch without writing its files (`branch_unverified`), or in a repository not known to be this one is refused, not reviewed. See [strict links](review.md#strict-links). Any other value than `true` or `false` fails the step. |
 | `review-ci-checks` | `false` | With `review`: `true` passes `--ci-checks` to the check, so it also reads the check runs and commit statuses on the pull request's head commit. Give the job `checks: read` and `statuses: read`, and run it after the test jobs with `needs:`; otherwise CI reads as pending. See [check test claims against CI](review.md#check-test-claims-against-ci). Any other value than `true` or `false` fails the step. |
 | `review-coverage` | none | With `review`: coverage report in the workspace, passed as `--coverage` to the check and its pull request comment, so changed source files with zero executed lines make validation `partial`. Write it in the same job or download it from the test job. See [find changed files no test ran](review.md#find-changed-files-no-test-ran). |
 | `review-approvals` | `false` | With `review`: `true` passes `--approvals` to the review run that writes `change-record.json`, so the record's `approval` block holds the pull request's GitHub approvals and whether one of the head is independent. An approval that a tool call of a linked session submitted is marked and never counts as independent. The review comment shows elapsed minutes, diff size and feedback for approvals on that head. Give the job `pull-requests: read` and `contents: read` for comparisons of earlier commits. Approvals usually come after the pull request opens, so run it on `merge_group` or on `pull_request_review` with `types: [submitted]`. Never changes the check result. See [approvals](review.md#approvals). Any other value than `true` or `false` fails the step. |
-| `review-attest` | `false` | With `review`: `true` signs `change-record.json` with [`actions/attest`](https://github.com/actions/attest) after the check writes it, so an auditor can check that the file is the one a workflow run in this repository wrote. The subject is the record file; the predicate holds only the record's schema and digest, the change it covers and the gate's result, threshold and failing checks. Give the job `id-token: write` and `attestations: write`. Not on GitHub Enterprise Server, and private or internal repositories need GitHub Enterprise Cloud. On a public repository the attestation is public. Pull requests from forks are skipped with a notice on every event. Runs when the check fails too. A failed attestation fails the step, and so the job, and never changes `review-result`. See [sign the change record](review.md#sign-the-change-record). Any other value than `true` or `false` fails the step. |
+| `review-attest` | `false` | With `review`: `true` signs `change-record.json` with [`actions/attest`](https://github.com/actions/attest) after the check writes it, so an auditor can check that the file is the one a workflow run in this repository wrote. The subject is the record file; the predicate holds only the record's schema and digest, the change it covers and the gate's result, threshold and failing checks. Give the job `id-token: write` and `attestations: write`. Not on GitHub Enterprise Server, and private or internal repositories need GitHub Enterprise Cloud. On a public repository the attestation is public. Pull requests from forks, or whose head repository is unknown, as after the fork was deleted, are skipped with a notice on every event. A review that writes no change record adds a notice and attests nothing. Runs when the check fails too. A failed attestation fails the step, and so the job, and never changes `review-result`. See [sign the change record](review.md#sign-the-change-record). Any other value than `true` or `false` fails the step. |
 | `publish-pr-artifact` | `false` | With `review`: `true` passes `--pr-artifact` to the Markdown review run, so `review.md` is also published to the pull request's Artifacts tab (GitHub public preview) as `agent-trace review`, tied to the head commit the run reviewed, with the recorded checks and the files changed after them. Next to it, `agent-trace evidence packet` is the interactive, privacy-minimized evidence packet of the first linked session, as HTML. Neither holds a prompt, command string or tool output. When the head moved on before the run published, it publishes nothing and adds a notice. Needs `pull-requests: write`. Runs on `pull_request`, `pull_request_target`, `pull_request_review` and `pull_request_review_comment` events and skips forks, with a notice. A report it cannot publish is a warning and never changes the check result; the PR comment and workflow artifacts are unchanged. See [Artifacts tab](review.md#artifacts-tab). Any other value than `true` or `false` fails the step. |
-| `cognitive-debt` | `auto` | With `review`: `false` skips the report, `report` adds it, `check` also fails unless the result is a pass. `unknown` is never a pass. `auto` is `false` on `pull_request`, `pull_request_target` and `merge_group` and `report` on other events: cognitive debt reads GitHub reviews of merged pull requests only, so before merge it cannot see the review. Run it on the default branch after merge, or use `cognitive-debt-team` on a schedule. |
+| `cognitive-debt` | `auto` | With `review`: `false` skips the report, `report` adds it, `check` also fails unless the result is a pass. `unknown` is never a pass. `auto` is `false` on `pull_request`, `pull_request_target` and `merge_group` and `report` on other events: cognitive debt reads GitHub reviews of merged pull requests only, so before merge it cannot see the review. Run it on the default branch after merge, or use `cognitive-debt-team` on a schedule. Any other value fails the step. |
 | `cognitive-debt-team` | `false` | `true` runs the [team cognitive debt report](cognitive-debt.md#team-view-in-ci) instead of the eval, the review and the PR comment: the commits on the checked-out branch in `cognitive-debt-window`, the Entire checkpoints their trailers name (imported into `trace-dir`), the git-ai notes in `refs/notes/ai` and `review-agent-trace-records`, grouped by repository. Writes the JSON, the badge and the job summary, and never fails on debt. Needs `fetch-depth: 0`, `contents: read` and `pull-requests: read`. For `schedule` and `workflow_dispatch`; on a pull request it warns that it cannot see the review. `review-fetch-agent-refs: false` skips the fetch. Any other value fails the step. |
 | `cognitive-debt-window` | `30d` | With `cognitive-debt-team`: the reporting window, passed as `--since`. A duration such as `30d` or an ISO date before now; any other value fails the step. |
 | `import-claude-action` | none | Execution file of a [Claude Code GitHub Action](ci-agents.md#claude-code-github-action) run, the `execution_file` output of `anthropics/claude-code-action`. Imported into `trace-dir` with `import --claude-action` before the eval, the review and the PR comment. The file exists only in the job that ran Claude: in another job, download it as an artifact first. A path with no file is a warning; a file that cannot be imported fails the step. Not used with `cognitive-debt-team`. |
@@ -630,8 +651,8 @@ workflow.
 | Output | Description |
 |---|---|
 | `passed` | `true` if all scorers passed, `false` if one failed; empty if the eval did not run |
-| `summary-path` | Path to the written eval summary markdown |
-| `review-passed` | `true` or `false` when `review` ran; empty otherwise |
+| `summary-path` | Path to the eval step's summary file (`$GITHUB_STEP_SUMMARY`), which holds the eval table; empty if the eval did not run or failed |
+| `review-passed` | `true` or `false` when `review` ran; empty otherwise. With `post-pr-comment: "true"`, a comment that was not posted makes it `false` while `review-result` stays `pass`. |
 | `review-result` | `pass`, `fail`, or `error` when `review` ran |
 | `review-markdown-path` | Path to `review.md` on the runner |
 | `review-json-path` | Path to `review.json` on the runner |
@@ -645,7 +666,7 @@ workflow.
 | `cognitive-debt-json-path` | Path to the schema v1 cognitive debt JSON, for the review session or the `cognitive-debt-team` report; empty if not generated |
 | `cognitive-debt-badge-path` | Path to the Shields endpoint JSON, for the review session or the `cognitive-debt-team` report; empty if not generated |
 | `cognitive-debt-status` | `clean`, `partial`, `above_threshold`, `unknown`, or empty |
-| `cognitive-debt-result` | `pass`, `fail`, or `unavailable`; empty with `cognitive-debt-team` |
+| `cognitive-debt-result` | `pass`, `fail`, or `unavailable`; empty when `cognitive-debt` is off, as `auto` is on pull request and merge queue events, and with `cognitive-debt-team` |
 | `artifacts-dir` | Directory with the PR evidence files, or the `cognitive-debt-team` files |
 | `evidence-artifact-url` | URL of the `agent-trace-pr-evidence` artifact; empty if not uploaded |
 | `pr-artifact-url` | With `publish-pr-artifact`, the page of the `agent-trace review` artifact in the pull request's Artifacts tab; empty if it was not published |
@@ -669,7 +690,9 @@ it. Set `upload-traces` to `true` to upload it on every run, or `false` to
 never upload it.
 With `review`, the evidence packet and cognitive debt files are uploaded as
 `agent-trace-pr-evidence`, and `review.json`, `review.md`, `review.junit.xml`
-and `change-record.json` as `agent-trace-pr-review`. See [review.md](review.md#github-action)
+and `change-record.json`, with `review-attest` also `change-record.sigstore.json`,
+as `agent-trace-pr-review`. With `cognitive-debt-team`, the team JSON and badge
+are uploaded as `agent-trace-cognitive-debt-team`. See [review.md](review.md#github-action)
 and [keeping the change record after artifacts expire](review.md#keeping-the-change-record).
 
 [Marketplace listing](https://github.com/marketplace/actions/agent-trace-eval)
@@ -696,24 +719,28 @@ agent-strace setup --disable-here | --enable-here
 
 For Codex, save custom hooks before setup replaces `hooks.json`. Then [review and enable the hooks](setup.md#trust-the-hooks-and-verify-capture) in **Settings > Hooks** in the app or `/hooks` in the terminal. `codex exec` silently skips untrusted hooks.
 
-Print or install hooks config for supported agent CLIs. `--cli claude` prints Claude Code settings JSON for `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`); `--cli codex` writes `$CODEX_HOME/hooks.json` or `~/.codex/hooks.json`, the directory Codex reads (a set `CODEX_HOME` must already exist; `CODEX_CONFIG_DIR` is ignored), first preserving an existing file once as `hooks.json.agent-strace.bak`, unless an enabled agent-trace Codex plugin in `$CODEX_HOME/config.toml` already registers the hooks, in which case it writes nothing, prints the plugin path and how to remove it, and says that it did not apply a given `--redact` or `--no-redact` (see [codex-plugin.md](codex-plugin.md#duplicate-hook-avoidance)); `--cli gemini` writes a Gemini CLI extension under `$GEMINI_CLI_HOME/.gemini/extensions/agent-strace` or `~/.gemini/extensions/agent-strace`, the directory Gemini CLI loads (`GEMINI_CONFIG_DIR` is ignored); `--cli cursor` writes `.cursor/hooks.json` or `$CURSOR_CONFIG_DIR/hooks.json` for Cursor, now the Grok Build desktop app (the `grok` terminal UI skips these hooks by default and records through the `--cli claude` hooks instead); `--cli copilot` writes `$COPILOT_HOME/hooks/agent-strace.json` or `~/.copilot/hooks/agent-strace.json`, unless an enabled agent-trace Copilot CLI plugin under `installed-plugins` already registers the hooks, in which case it writes nothing, prints the plugin path, and says that it did not apply a given `--redact` or `--no-redact`; `--cli copilot-cloud` writes `.github/hooks/agent-strace.json` and `.github/hooks/agent-strace-cloud.sh` at the root of the current git repository for Copilot cloud agent, prints the hooks JSON, and prints an optional `copilot-setup-steps.yml` without writing it (partial and unverified coverage; see [copilot-cloud-agent.md](copilot-cloud-agent.md)); `--cli opencode` writes the OpenCode plugin to `$OPENCODE_CONFIG_DIR/plugins/agent-trace.js`, `$XDG_CONFIG_HOME/opencode/plugins/agent-trace.js` or `~/.config/opencode/plugins/agent-trace.js`, first preserving a different file it did not write once as `agent-trace.js.agent-strace.bak`, and prints an `opencode.json` MCP entry for `agent-strace mcp` without writing it (see [setup.md](setup.md#opencode)); `--cli all` configures all supported local CLIs and excludes `copilot-cloud` and `opencode`. Restore Codex with `cp ~/.codex/hooks.json.agent-strace.bak ~/.codex/hooks.json` (use `$CODEX_HOME` when set); repeated setup runs do not overwrite the backup. The Grok Build desktop app also runs Claude Code hooks by default, so `--cli cursor`, `--cli claude` (also with `--verify`) and `--cli all` warn when it would run both hook sets and record each session twice, and say how to turn off its Claude Code import (see [setup.md](setup.md#recording-one-session-twice)). Secret redaction is enabled by default; use `--no-redact` only for trusted local traces.
+Print or install hooks config for supported agent CLIs. `--cli claude` prints Claude Code settings JSON for `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`); `--cli codex` writes `$CODEX_HOME/hooks.json` or `~/.codex/hooks.json`, the directory Codex reads (a set `CODEX_HOME` must already exist; `CODEX_CONFIG_DIR` is ignored), first preserving an existing file once as `hooks.json.agent-strace.bak`, unless an enabled agent-trace Codex plugin in `$CODEX_HOME/config.toml` already registers the hooks, in which case it writes nothing, prints the plugin path and how to remove it, and says that it did not apply a given `--redact`, `--no-redact` or `--code-state` (see [codex-plugin.md](codex-plugin.md#duplicate-hook-avoidance)); `--cli gemini` writes a Gemini CLI extension under `$GEMINI_CLI_HOME/.gemini/extensions/agent-strace` or `~/.gemini/extensions/agent-strace`, the directory Gemini CLI loads (`GEMINI_CONFIG_DIR` is ignored); `--cli cursor` writes `.cursor/hooks.json` or `$CURSOR_CONFIG_DIR/hooks.json` for Cursor, now the Grok Build desktop app (the `grok` terminal UI skips these hooks by default and records through the `--cli claude` hooks instead); `--cli copilot` writes `$COPILOT_HOME/hooks/agent-strace.json` or `~/.copilot/hooks/agent-strace.json`, unless an enabled agent-trace Copilot CLI plugin under `installed-plugins` already registers the hooks, in which case it writes nothing, prints the plugin path, and says that it did not apply a given `--redact`, `--no-redact` or `--code-state`; `--cli copilot-cloud` writes `.github/hooks/agent-strace.json` and `.github/hooks/agent-strace-cloud.sh` at the root of the current git repository (outside one, in the current directory, with a warning) for Copilot cloud agent, prints the hooks JSON, and prints an optional `copilot-setup-steps.yml` without writing it (partial and unverified coverage; see [copilot-cloud-agent.md](copilot-cloud-agent.md)); `--cli opencode` writes the OpenCode plugin to `$OPENCODE_CONFIG_DIR/plugins/agent-trace.js`, `$XDG_CONFIG_HOME/opencode/plugins/agent-trace.js` or `~/.config/opencode/plugins/agent-trace.js`, first preserving a different file it did not write once as `agent-trace.js.agent-strace.bak`, and prints an `opencode.json` MCP entry for `agent-strace mcp` without writing it (see [setup.md](setup.md#opencode)); `--cli all` configures all supported local CLIs and excludes `copilot-cloud` and `opencode`. Restore Codex with `cp ~/.codex/hooks.json.agent-strace.bak ~/.codex/hooks.json` (use `$CODEX_HOME` when set); repeated setup runs do not overwrite the backup. The Grok Build desktop app also runs Claude Code hooks by default, so `--cli cursor`, `--cli claude` (also with `--verify`) and `--cli all` warn when it would run both hook sets and record each session twice, and say how to turn off its Claude Code import (see [setup.md](setup.md#recording-one-session-twice)). Secret redaction is enabled by default; use `--no-redact` only for trusted local traces. Amp has no `--cli` value: to record Amp threads, add the project plugin in [amp.md](amp.md#record-threads).
 
 `--global` writes user-level hooks for every agent, including OpenCode, that record only inside git repositories and step aside where a repository has its own agent-strace hooks; `--disable-here` and `--enable-here` turn them off and on again for the current repository (see [Global setup](setup.md#global-setup)).
 
 | Flag | Default | Description |
 |---|---|---|
-| `--cli PROVIDER` | `claude` (`all` with `--global`) | Configure `claude`, `codex`, `gemini`, `cursor`, `copilot`, `copilot-cloud`, `opencode`, or `all` (`all` excludes `copilot-cloud` and `opencode`) |
+| `--cli PROVIDER` | `claude` (`all` with `--global`) | Configure `claude`, `codex`, `gemini`, `cursor`, `copilot`, `copilot-cloud`, `opencode`, or `all` (`all` excludes `copilot-cloud`, and `opencode` unless `--global` is given) |
 | `--verify` | off | Read-only check of installed hooks and the agent-trace CLI version; requires `--cli codex` or `--cli claude`; returns non-zero if incomplete or hooks are disabled; does not capture events. With `--global`, any `--cli` value except `copilot-cloud`: reports per agent what records in the current directory and why, and returns non-zero when the [settings file](setup.md#turning-global-hooks-off) cannot be read (see [Checking what records](setup.md#checking-what-records)). With `--cli codex`: **Codex user-level** hooks in `$CODEX_HOME` or `~/.codex`, or instead the hooks of an agent-trace Codex plugin that `config.toml` enables (with a warning when `hooks.json` also has agent-trace hooks, so every event is recorded twice), and the `config.toml` `[features]` hooks flag; also fails if a set `CODEX_HOME` is not an existing directory; skips Codex profiles, `-c` overrides, and project, system, or managed config layers. With `--cli claude`: **Claude Code user settings** hooks, plus hook-disabling settings and agent-trace hooks in project, local, and managed settings (see [setup.md](setup.md)) |
 | `--live` | off | With `--verify`, run the static setup check and then inspect the newest recorded session whose hook evidence matches the requested provider. Reports the session, capture method, event types, boundaries, redaction, evidence health, and packaged capture-matrix gaps. Returns non-zero when matching reviewable evidence is unavailable. Supports `claude` and `codex` only and never starts a provider process |
 | `--session SESSION_ID` | newest matching | Select a session ID or prefix for `--verify --live` instead of automatic newest-provider selection |
 | `--redact` | on | Explicitly enable secret redaction in generated hook commands |
 | `--no-redact` | off | Disable automatic secret redaction in generated hook commands |
 | `--code-state` | off | Also record which code each test or check ran on. Adds `--code-state` to the hook that runs before a tool. See [Code state around checks](setup.md#code-state-around-checks). Not allowed with `--managed` or `--cli copilot-cloud`, and not applied where an agent-trace plugin registers the hooks |
-| `--global` | off | Install hooks for every agent, or the `--cli` agent, at user level with `hook --scope user`. They record only inside git repositories, skip repositories that are turned off or have their own agent-strace hooks, and drop an event another agent-strace hook for that agent just recorded. Merges into `~/.claude/settings.json` and `~/.cursor/hooks.json` (`CURSOR_CONFIG_DIR` is ignored) and backs each up once as `<name>.agent-strace.bak`; writes nothing if any file cannot be merged. Cannot be combined with `--managed`, `--cli copilot-cloud` or `--live`. See [Global setup](setup.md#global-setup) |
-| `--disable-here` | off | Turn global hooks off in the current git repository with `git config --local agent-trace.enabled false`. Outside a git repository, exits 1 and prints a `folders` rule to add instead. Takes no other flag |
-| `--enable-here` | off | Remove `--disable-here` for the current git repository, setting `agent-trace.enabled` to `true` when a settings rule or global git config would still turn it off. Takes no other flag |
+| `--global` | off | Install hooks for every agent, or the `--cli` agent, at user level with `hook --scope user`. They record only inside git repositories, skip repositories that are turned off or have their own agent-strace hooks, and drop an event another agent-strace hook for that agent just recorded. Merges into `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`) and `~/.cursor/hooks.json` (`CURSOR_CONFIG_DIR` is ignored) and backs each up once as `<name>.agent-strace.bak`; writes nothing if any file cannot be merged. Cannot be combined with `--managed`, `--cli copilot-cloud` or `--live`. See [Global setup](setup.md#global-setup) |
+| `--disable-here` | off | Turn global hooks off in the current git repository with `git config --local agent-trace.enabled false`. Outside a git repository, exits 1 and prints a `folders` rule to add instead. Also exits 1 when a rule that takes precedence keeps global hooks on. Cannot be combined with `--global`, `--cli`, `--verify` or `--managed` (exit 2) |
+| `--enable-here` | off | Remove `--disable-here` for the current git repository, setting `agent-trace.enabled` to `true` when a settings rule or global git config would still turn it off. Outside a git repository, exits 1. Cannot be combined with `--global`, `--cli`, `--verify` or `--managed` (exit 2) |
 | `--managed` | off | Print machine-wide hooks for Copilot CLI policy (`/etc/github-copilot/policy.d/agent-strace.json`, or `C:\ProgramData\GitHub\Copilot\policy.d\` on Windows) or a Claude Code managed settings drop-in (`managed-settings.d/agent-strace.json`), and print the target path on standard error. Writes nothing. Hooks run an absolute `agent-strace` path in exec form with `hook --metadata-only`. Requires `--cli copilot` or `--cli claude`; `--no-redact` is rejected. With `--verify`, read-only check of the installed managed files: root ownership and permissions (POSIX), one metadata-only hook per event, managed `disableAllHooks`, and the executable version; warns on user-level agent-trace hooks and an enabled agent-trace Copilot CLI plugin. `--live` works with `--cli claude` only. See [Platform-team install](platform-install.md) |
 | `--executable PATH` | `agent-strace` on `PATH` | With `--managed`, the absolute path the hooks run |
+
+`setup` exits 0 on success, 1 when it cannot write a file or a check fails,
+and 2 when flags conflict, such as `--live` without `--verify` or
+`--managed --cli codex`.
 
 Use the full live verification after recording one harmless local session:
 
@@ -770,7 +797,8 @@ declares known gaps, so their sessions are at least `partial`.
 
 Use `agent-strace health --tool-evidence` to find calls with gaps. Numbers
 count **all** events in stored order, starting at 1. The extra rows use
-only these positions and fixed labels.
+only these positions and fixed labels. A session with no tool call prints
+`no tool calls recorded`.
 
 ```
 Tool evidence (events numbered from 1):
@@ -881,7 +909,8 @@ the reasons or the exit code.
 - Event types are counted per type, in a fixed order. Only types present in
   the trace are listed.
 - The redaction mode comes from the `session_start` events that hooks, the
-  Copilot and Codex transcript imports and the Entire checkpoint reader write.
+  Copilot and Codex transcript imports, the Entire checkpoint reader and the
+  Claude Code Action and Amp thread imports write.
   Each one records `redaction` as `on` or `off`, including resume and compact
   starts. The mode is `on` or `off` when every session start recorded the same
   value, `mixed` when they differ or only some recorded it, and `not_recorded`
@@ -898,8 +927,8 @@ the reasons or the exit code.
   on. Redacted session metadata is reported separately.
 
 `health` also says whether the hook settings changed since the previous session
-of the same agent in the same directory. Each `session_start` a hook writes
-records `hook_config`: the agent's hook config files that hold hook settings,
+of the same agent in the same directory. Each `session_start` a hook writes,
+except for Amp, records `hook_config`: the agent's hook config files that hold hook settings,
 in the project and for the user, with a digest and whether an agent-strace
 entry is in them.
 
@@ -933,6 +962,9 @@ Files:     1 file changed with no file event
 
 - The change was made by a shell command, a script, another program or a
   person. The trace does not say which.
+- `deleted` after a path means the file was deleted, and `shell redirect` means
+  a recorded shell command names it as a `>` or `tee` target. After 20 files, a
+  last line says how many more. `--format json` lists them all.
 - It prints `not compared` when a state is missing, such as for a session that
   has not ended, with the reason when a hook recorded one.
 - This is a fact, and never changes the status or the exit code.
@@ -944,15 +976,16 @@ Files:     1 file changed with no file event
 | `status`, `reasons`, `provider`, `capture_method`, `capture_matrix_version`, `observed_start`, `observed_end`, `event_count`, `schema_version` | The evidence-health result. Each reason has `code`, `message`, `kind` and `event_id` |
 | `session_id` | The resolved session |
 | `session_finalized` | `true`, `false` (active) or `null` (not known) |
-| `provider_source` | `hook_events`, `hook_metadata`, `checkpoint_import` (an Entire checkpoint session), `action_output_import` (a Claude Code Action run) or `null` |
+| `provider_source` | `hook_events`, `hook_metadata`, `checkpoint_import` (an Entire checkpoint session), `action_output_import` (a Claude Code Action run), `thread_export_import` (an imported Amp thread) or `null` |
 | `event_types` | Count of each observed event type, such as `{"session_start": 1, "tool_call": 2}`. Empty when the session has no events |
 | `tool_evidence` | Only with `--tool-evidence`. One row per call in order, or `[]` if none. Each has `call_event`, `outcome` (`recorded_result`, `recorded_error`, `missing`, `ambiguous`), `outcome_event` (event number or `null` without a match), and `reply` (`omitted`, `truncated`, `absent` or `recorded` for results, otherwise `null`) |
 | `redaction` | `mode` (`on`, `off`, `mixed` or `not_recorded`), `session_start_modes` (`on`, `off` or `not_recorded` for each session start in order: the implicit start first when the first hook was not SessionStart, then each `session_start` event), `redacted_event_count` and `metadata_redacted` |
 | `hook_config` | Only when the session's hooks recorded it, even if this copy omits it: `compared_with` (the earlier session, or `null`), `changes`, each with `path` and `change` (`changed`, `added`, `removed` or `agent_strace_entry_removed`), and `omitted` (`true` only on a metadata-tier copy that omits the hook file paths, digests or directory) |
 | `working_tree` | Only when the session's hooks recorded it: `compared` (`true` when an end was compared with its start), `unavailable` (why not, or `null`) and `unrecorded_change`, each with `path`, and `added` and `removed`, `deleted` or `shell_target` when they apply |
 | `capture_matrix` | `schema_version`, `version` (SHA-256 of the packaged matrix), the `entry` applied or `null`, its `blind_spots` (`source`, `text`, and `capability` for coverage lines) and a `note` when no entry was applied |
-| `external` | Only with `--commits`, `--otel-logs` or `--agent-trace-records`: `commits`, `otel_logs` (file name), `agent_trace_records` (file name), `graded` (always `false`), `shows_agent` (see [agent involvement](evidence-health.md#agent-involvement)) and `signals`, each with `source` (`entire_checkpoint`, `copilot_agent_logs`, `claude_session`, `assisted_by`, `generated_by`, `made_with`, `agent_coauthor`, `agent_author`, `aider_name`, `claude_code_otel`, `commit_trailers`, `git_ai_notes` or `agent_trace_records`), `subject`, `status`, `confidence`, `detail` and `facts` |
+| `external` | Only with `--commits`, `--otel-logs` or `--agent-trace-records`: `commits`, `otel_logs` (file name), `agent_trace_records` (file name), `graded` (always `false`), `shows_agent` (see [agent involvement](evidence-health.md#agent-involvement)) and `signals`, each with `source` (`entire_checkpoint`, `copilot_agent_logs`, `claude_session`, `amp_thread`, `assisted_by`, `generated_by`, `made_with`, `agent_coauthor`, `agent_author`, `aider_name`, `claude_code_otel`, `commit_trailers`, `git_ai_notes` or `agent_trace_records`), `subject`, `status`, `confidence`, `detail` and `facts` |
 | `checkpoint_signatures` | Only for a session read from an Entire checkpoint: one entry per checkpoint with `checkpoint_id`, `state` (see [checkpoint signatures](review.md#checkpoint-signatures)), `commit`, `key`, `checked_by` (`git`, `github` or `null`), `head_commit` and `reason` |
+| `retention_warning` | Only for a Claude Code session when a [retention](#retention) floor (`min_age_days`) is set and Claude Code's `cleanupPeriodDays` is shorter: the warning, which text output prints as a `WARNING:` line after `Session:` |
 
 `capture_matrix_version` is empty when no entry was applied, while
 `capture_matrix.version` always names the matrix that was consulted. To list
@@ -964,14 +997,14 @@ agent-strace health <session-id> --format json | jq '.reasons[] | select(.kind =
 
 ### `import`
 ```
-agent-strace import <path.jsonl>
+agent-strace import <path>
 agent-strace import --grade-firewall <aw_session.jsonl|-> [--format text|json]
 agent-strace import --discover [--claude-dir DIR] [--copilot-dir DIR] [--codex-dir DIR]
 agent-strace import --enrich [--with-text] <events.jsonl>
 agent-strace import --entire [CHECKPOINT_ID ...] [--commits RANGE]
 agent-strace import --claude-action <claude-execution-output.json>
 ```
-Import a session log: a Claude Code JSONL transcript, a [GitHub Agentic Workflows](gh-aw.md) `aw_session.jsonl` file, a GitHub Copilot `events.jsonl`, a Codex rollout, the execution file of a [Claude Code GitHub Action](ci-agents.md#claude-code-github-action) run or an exported [Amp thread](#amp-threads); see [Claude Code GitHub Action runs](#claude-code-github-action-runs). A Copilot or Codex import builds a full session for runs that had no hooks installed, such as the Copilot app or sessions recorded before [`setup`](#setup); see [Copilot and Codex transcripts](#copilot-and-codex-transcripts). `--enrich` adds what the Copilot hooks cannot see to a session they captured; see [Enriching a Copilot hook session](#enriching-a-copilot-hook-session). `--entire` imports sessions from Entire checkpoints in the git clone; see [Entire checkpoints](#entire-checkpoints).
+Import a session log: a Claude Code JSONL transcript, a [GitHub Agentic Workflows](gh-aw.md) `aw_session.jsonl` file, a GitHub Copilot `events.jsonl`, a Codex rollout, the execution file of a [Claude Code GitHub Action](ci-agents.md#claude-code-github-action) run (see [Claude Code GitHub Action runs](#claude-code-github-action-runs)) or an exported [Amp thread](#amp-threads). A Copilot or Codex import builds a full session for runs that had no hooks installed, such as the Copilot app or sessions recorded before [`setup`](#setup); see [Copilot and Codex transcripts](#copilot-and-codex-transcripts). `--enrich` adds what the Copilot hooks cannot see to a session they captured; see [Enriching a Copilot hook session](#enriching-a-copilot-hook-session). `--entire` imports sessions from Entire checkpoints in the git clone; see [Entire checkpoints](#entire-checkpoints).
 
 `--grade-firewall` reads the original gh-aw file or standard input (`-`) and
 prints [aggregate firewall grades](gh-aw.md#grade-firewall-evidence-locally).
@@ -980,7 +1013,7 @@ This mode skips import, storage and telemetry. Only this mode accepts
 produced, including unavailable measurements.
 Unreadable or invalid input exits 1. Conflicting import modes exit 2.
 
-`--discover` lists available sessions in `~/.claude/projects/` (`--claude-dir`), Copilot's `session-state/<id>/events.jsonl` files (`--copilot-dir`, default `$COPILOT_HOME` or `~/.copilot`) and Codex rollouts under `sessions/` and `archived_sessions/` (`--codex-dir`, default `$CODEX_HOME` or `~/.codex`). It reads only each Copilot and Codex file's first line, lists the session's working directory and path, and leaves out Codex Guardian review threads. It lists only regular files, or symlinks to them, and skips entries it cannot read, such as a broken symlink. The imported session starts with a `session_start` event, which holds the `cwd` when the log records a working directory.
+`--discover` lists available sessions in `~/.claude/projects/` (`--claude-dir`), Copilot's `session-state/<id>/events.jsonl` files (`--copilot-dir`, default `$COPILOT_HOME` or `~/.copilot`) and Codex rollouts under `sessions/` and `archived_sessions/` (`--codex-dir`, default `$CODEX_HOME` or `~/.codex`). It reads only each Copilot and Codex file's first line, lists the session's working directory and path, and leaves out Codex Guardian review threads. It lists only regular files, or symlinks to them, and skips entries it cannot read, such as a broken symlink. For a Claude Code session it lists the start of the session ID, the size and the project directory. It does not list Amp threads: export one with `amp threads export`. When it finds no session, it prints `No Claude Code, GitHub Copilot or Codex sessions found.` and exits 1. The imported session starts with a `session_start` event, which holds the `cwd` when the log records a working directory.
 
 A file whose first character is `[` and that parses as a Claude Code Action
 execution file is read as one, whatever it is called; see
@@ -1010,7 +1043,18 @@ session's directory, and exits 0, so importing the same file twice does not
 duplicate its events. To import a log again, for example after the Claude
 session continued, delete that directory first. Nothing is written until the
 whole log has been converted, so a log that fails to import leaves no partial
-session behind.
+session behind. For example:
+
+```
+$ agent-strace import session.jsonl
+Imported session 0a1b2c3d-1111-2222-3333-444455556666
+  1 tool calls, 1 LLM requests, 115 tokens
+  7 events
+  Replay with: agent-strace replay 0a1b2c3d-1111-2222-3333-444455556666
+$ agent-strace import session.jsonl
+Session 0a1b2c3d-1111-2222-3333-444455556666 is already imported; nothing written.
+  To import it again, delete .agent-traces/0a1b2c3d-1111-2222-3333-444455556666 first.
+```
 
 Lines that are not JSON objects are skipped, as lines that are not JSON are.
 So are lines that are not UTF-8, such as a last line cut mid-character, lines
@@ -1040,10 +1084,15 @@ These errors print one line to stderr, exit 1 and write nothing:
 - `Cannot import <path>: <reason>`: neither the log nor its file name or
   directory holds a usable session ID, the trace store refuses the session,
   for example because it was erased, the rollout is a Codex Guardian review
-  thread (`it is a Codex Guardian review thread, not an agent session`), or
+  thread (`it is a Codex Guardian review thread, not an agent session`), an
+  Amp export holds more than one thread or was cut short (see
+  [Amp threads](#amp-threads)), or
   an `aw_session.jsonl` file has a missing, invalid or unsupported
   `session.format` header (see [The header](gh-aw.md#the-header)) or an
   invalid `session.checkpoint` (see [The checkpoint](gh-aw.md#the-checkpoint)).
+- `--with-text needs --enrich`: `--with-text` was given without `--enrich`.
+
+With no path and no mode, `import` prints its usage lines and exits 1.
 
 For an `aw_session.jsonl` file, the summary also prints whether its
 checkpoint verified (`Checkpoint verified: sha256 a3632efd898f…, 721
@@ -1202,6 +1251,21 @@ plugin. A thread that the plugin recorded is already in the store, and nothing i
 written. Prompts a person sent, assistant text, token usage, tool
 calls and their results are kept under the full thread ID, with the exit codes Amp recorded for
 `shell_command` and `mac_shell`. Tool names and arguments are Amp's own.
+Text is cut to 2,000 characters and redacted as for
+[Copilot and Codex transcripts](#copilot-and-codex-transcripts). The
+`session_start` records the path of the export, `redaction`, the working
+directory from the thread's `file:` URI (left out when it names another host),
+the Amp client version and the thread's model.
+
+```
+$ agent-strace import thread.json
+Imported session T-00000000-0000-0000-0000-000000000000
+  11 tool calls, 1025810 tokens
+  47 events
+  13 model calls with recorded token usage
+  Skipped 4 records not imported: thinking 3, subagent (its steps are not in the export) 1
+  Replay with: agent-strace replay T-00000000-0000-0000-0000-000000000000
+```
 
 Reasoning and the text Amp injects are never stored. Messages another thread, a
 schedule or an event sent are counted and not stored, so `review` does not take
@@ -1210,6 +1274,10 @@ results for calls made inside `code_exec`; the summary counts both. A command
 that went on in the background, or timed out on a Mac, has no exit code, and
 `review` reports its outcome as unknown. So it does for one still running, or
 waiting for approval, when the thread was exported. A file holds one thread.
+A file with more than one thread is refused with `Cannot import <path>: the
+file holds more than one Amp thread; export each to its own file`, and an
+export cut short with `Cannot import <path>: not one whole Amp thread export:
+<reason>`. Both exit 1 and write nothing.
 [`health`](#health) grades the session `partial` at best, also after hooks add
 to it: see [Amp thread export](capture-matrix.md#amp-thread-export).
 
@@ -1226,7 +1294,7 @@ the workflow.
 
 | Flag | Description |
 |---|---|
-| `--claude-action FILE` | Import this execution file. Unlike a plain path, a file of another format is refused with `Cannot import <path>: not a Claude Code Action execution file, ...` (exit 1), not read as a JSONL log. Cannot be combined with a path, `--discover`, `--enrich`, `--with-text`, `--entire` or `--commits` (exit 2). |
+| `--claude-action FILE` | Import this execution file. Unlike a plain path, a file of another format is refused (exit 1), not read as a JSONL log: `Cannot import <path>: not a JSON execution file (JSONDecodeError)` when it is not one JSON document, such as a JSONL log, and `Cannot import <path>: not a Claude Code Action execution file, ...` when it is JSON of another shape. Cannot be combined with a path, `--discover`, `--enrich`, `--with-text`, `--entire` or `--commits` (exit 2). |
 
 The session ID is the `session_id` of the run's `system`/`init` message, the
 same ID the run's own Claude Code transcript uses, so a run imported from
@@ -1335,8 +1403,10 @@ A checkpoint not in the clone is named on stderr with the command to fetch
 pushed checkpoints:
 `git fetch origin 'refs/entire/checkpoints/*:refs/entire/checkpoints/*'`.
 A checkpoint that cannot be read, such as one whose `metadata.json` is not a
-JSON object or holds a file over 64 MiB, is skipped and named on stderr with
-the reason; the other checkpoints are still imported.
+JSON object, that holds a file over 64 MiB or more than 64 session
+directories, is skipped and named on stderr with the reason; the other
+checkpoints are still imported. One import reads at most 512 MiB from
+checkpoints in total; checkpoints past that are skipped the same way.
 
 Exit codes:
 
@@ -1425,7 +1495,7 @@ login starts off, and typing its number turns it back on. Enter keeps the
 list as shown.
 
 The interactive prompt then offers automatic uploads for new hook sessions
-in all projects except those turned off. Only `y` or `yes` enables them.
+in all projects except those turned off. Only `y` or `yes`, in any case, enables them.
 Enter, `--yes`, `--key-stdin` and noninteractive login leave them off.
 If you signed in from home and saw no projects, your key still works.
 Run `agent-strace push on --all` to opt in later, or
@@ -1460,14 +1530,16 @@ nor other text in the shape of a key:
 Logged in: this machine has the key key-4f1a9c for https://collector.example.com in /home/dev/.agent-strace/push.json.
 ```
 
-Without a saved key it prints `Not logged in: this machine has no saved key.`
+When automatic uploads are on, it adds `Automatic uploads are on. Run
+agent-strace push off --all to stop them.` Without a saved key it prints
+`Not logged in: this machine has no saved key.`
 It never prints the key, sends no request, takes no lock and creates nothing.
 A saved key shorter than 16 characters, which an older `login` saved but
 `push` does not send, gets a second line: `The key is shorter than 16
 characters, which push does not send; get a longer key from the collector,
 then run agent-strace login again.`
-`logout` and the question about a saved key name the endpoint and `key_id` by
-the same rules.
+`logout` names the endpoint and `key_id` by the same rules, and the question
+about a saved key names the endpoint by them.
 
 A saved key is a `key` that is a string and not empty. For any other `key`,
 such as `""`, `0`, `true`, `null`, a list or an object, `login --status`
@@ -1537,7 +1609,7 @@ login keeps project choices but requires a fresh review and a fresh opt-in.
 `push` reads it.
 
 The file has mode `0600`, in a `~/.agent-strace` directory with mode `0700`;
-an existing directory that others can read is set to `0700`. The file is
+an existing directory that gives its group or others any access is set to `0700`. The file is
 written to a temporary file with mode `0600` and renamed over `push.json`.
 On Windows the file instead gets the access rules of its folder. `login`,
 `logout` and `login --status` refuse a symlinked `push.json` or
@@ -1552,7 +1624,8 @@ agent-strace logout
 ```
 Remove this machine's key from `~/.agent-strace/push.json`. `logout` keeps
 `projects`, so a later `login` starts with the same choices, and removes the
-file when there are none. It sends no request, so the collector accepts the
+file when there are none. It drops `auto_push` and `project_stores`, so
+automatic uploads stop and `push --all` needs a new `push --discover`. It sends no request, so the collector accepts the
 key until it is revoked there. `logout` names the key's `key_id`, when
 `push.json` has one that `login --status` would show, to find it in the
 collector's list of keys. A `key`
@@ -1576,6 +1649,42 @@ Upload the sessions of the trace store (`--trace-dir`, see
 [Global options](#global-options)) to the collector this machine signed in
 to with [`login`](#login), and confirm each one by count. `push` runs once,
 when you run it.
+
+**Sign in to your own collector and push.** Start
+[`agent-strace server`](server.md) with a key from `agent-strace server keygen`,
+keep the key in a file only you can read, and give it on standard input.
+Then preview and push from the project's directory:
+
+```bash
+agent-strace login --endpoint http://127.0.0.1:4317 --key-stdin --yes < key.txt
+agent-strace push --dry-run
+agent-strace push
+```
+
+```
+The collector accepted the key.
+...
+Projects with sessions from the last 30 days in .agent-traces:
+  1. on   /tmp/demo/app (1 session)
+Kept the list as shown (--yes).
+Saved this machine's key for http://127.0.0.1:4317 in /home/dev/.agent-strace/push.json.
+Automatic uploads are off. Run agent-strace push on --all to enable them without signing in again.
+Dry run: nothing was sent.
+Endpoint: http://127.0.0.1:4317 (from push.json)
+Tier: metadata. --show prints each body and line as it would be sent.
+Would send 1 session, 7 event lines, 3390 bytes in all:
+  11111111-2222-33  /tmp/demo/app  7 lines, seq 1-7, 3390 bytes
+Values left out or replaced, by field (count of values):
+  ...
+Pushing to http://127.0.0.1:4317 (metadata tier).
+  11111111-2222-33  uploaded: 7 events confirmed (7 sent in this run)
+Done: 1 uploaded, 0 up to date, 0 not uploaded.
+```
+
+A second `push` sends nothing and prints `Done: 0 uploaded, 1 up to date, 0 not uploaded.`
+In a directory with no trace store, `push` prints `No sessions in
+.agent-traces; nothing to push.` with a pointer to `push --discover DIR`, and
+exits 0.
 
 **Send a check summary without events.** Choose a single recording by
 its full local ID. Previewing works offline without a saved key.
@@ -1618,9 +1727,10 @@ see the same JSON preview on stdout. The explanation never goes into the
 report. The command refuses `--explain` without both `--dry-run` and
 `--evidence-only` and sends no telemetry or network requests.
 
-To submit, first confirm that the collector supports `POST /evidence`.
-Use a signed-in machine and a project already allowed for upload. Stop
-automatic metadata uploads with `agent-strace push off --all` if enabled.
+To submit, first confirm that the collector supports `POST /evidence`;
+[`agent-strace server`](server.md) does. Use a signed-in machine and a
+project already allowed for upload. The upload is refused while automatic
+metadata uploads are on: stop them with `agent-strace push off --all`.
 Check any separately configured live streaming or exports as well. Then run
 `agent-strace push --evidence-only SESSION_ID`. Keep the returned case code
 with the local recording if you need to revisit it.
@@ -1652,7 +1762,8 @@ AGENT_STRACE_METADATA_FACTS=tests,truncation agent-strace push --dry-run --show
   the hook's cut suffix and a recorded original character count larger
   than the stored preview. This can coexist with `result: "[OMITTED]"`.
 
-An unset variable, an empty item or an unknown item adds no facts. An
+An unset or empty variable adds no facts. So does a list with an empty or
+unknown item, such as `tests,` or `tests,lint`: it adds neither fact. An
 absent flag means unknown. Existing fields follow the normal metadata rules.
 `--show` prints the actual outgoing metadata, which can include identifiers.
 Keep that preview private. To apply the same choice on a subsequent push,
@@ -1829,6 +1940,12 @@ add stores or projects. If the same session ID appears in multiple reviewed
 stores, `--all` skips every copy and warns. Both discovery and `--all`
 require `AGENT_STRACE_WORKSPACE` to be unset.
 
+`--all` goes one store at a time: each prints its own plan, or its own
+`Done:` line, and the run stops at the first store that fails. A reviewed
+store or project whose config cannot be read or names another collector
+stops discovery and `--all` before any request, with exit 2, even when that
+project is turned off.
+
 **What is sent: the metadata tier.** Exactly this, and the two fields
 `push` adds below:
 
@@ -1841,7 +1958,7 @@ require `AGENT_STRACE_WORKSPACE` to be unset.
   `trace_flags`, a whole number for the counts and `depth`, `true` or `false`
   for `redacted`, and a finite number of 0 or more for the times and the
   duration. A value of another type, NaN, an infinity or a negative number
-  is left out. A text field goes only when
+  is left out, and so is a value of `0`, `false` or `""`. A text field goes only when
   `meta.json` holds that string as written: an object, a list, a number or
   a bool there is left out, even under `parent_session_id`, which the store
   reads as text. Event lines name the session's `tenant_id` only when the
@@ -1860,7 +1977,9 @@ require `AGENT_STRACE_WORKSPACE` to be unset.
   `hook_event`, `hook_event_name`, `stop_reason`, `reason`, `status`,
   `duration_ms`, `agent_id`, `agent_type`, `agent_name`, `child_session_id`,
   `child_link`, `token_usage`, `input_tokens`, `output_tokens` and
-  `total_tokens`, with `capture: "metadata-only"` added. Of those, `source`,
+  `total_tokens`, and `opencode_shell_ref` when it is 24 lowercase hex
+  digits, a digest that links an OpenCode background shell to its
+  completion, with `capture: "metadata-only"` added. Of those, `source`,
   `reason`, `stop_reason` and `status` go only as a short label: up to 64
   letters, digits, `_`, `.`, `:` or `-`, such as `end_turn`, or
   `no session-start`. Other text there becomes `[OMITTED]`, so an imported
@@ -1953,7 +2072,9 @@ keeps the confirmed `seq` for each endpoint and session;
   502 or 504, is tried
   5 times in all, waiting about 1, 2, 4 and 8 s between tries (half to all of
   each, at random). Then a collector that cannot be reached stops the run,
-  and a 5xx answer fails that session only.
+  and a 5xx answer fails that session only. A host name that does not
+  resolve is tried the same way. Any other connection error, such as a TLS
+  certificate that does not verify, stops the run at once.
 - A reset or cut connection on a `POST /events` of two or more lines, or a 413,
   splits the batch in two halves and sends each at once. Python's HTTP client
   sends the whole body before it reads the answer, so a collector that
@@ -2217,7 +2338,8 @@ in between count toward what the collector has, so a loss they make up for
 goes unseen.
 
 **`--dry-run`** prints the endpoint and where it came from, why a push would
-stop if it would, the tier, each session with the lines and bytes that would
+stop if it would (except for `AGENT_STRACE_PUSH=0` and `push.enabled: false`
+in the current directory, which it does not check), the tier, each session with the lines and bytes that would
 leave, the values left out or replaced by field, and the sessions left out.
 It makes no collector request, writes nothing and works without a collector
 key. Only an explicit `--github-run` contacts GitHub. `--show` also
@@ -2232,8 +2354,9 @@ lines posts it.
 | Flag | Default | Description |
 |---|---|---|
 | `--endpoint URL` | see above | The collector to push to. It must be the endpoint in `push.json`, in any spelling of it |
+| `on`, `off` | none | Allow or exclude the current directory for manual and automatic uploads. With `--all`, turn automatic uploads on or off. `on` needs a saved key and asks in a terminal; `off` works before `login`. Takes no other option but `--all` |
 | `--all` | off | Upload from reviewed stores. With `on` or `off`, change automatic uploads for this login instead |
-| `--discover DIR` | off | Review existing projects under DIR without uploading. Repeat for more roots. Cannot combine with `--all` |
+| `--discover DIR` | off | Review existing projects under DIR without uploading. Repeat for more roots. Cannot combine with `--all`, `--evidence-only`, `--show`, `--verification`, `on` or `off` |
 | `--dry-run` | off | Print the plan or discovered projects without saving or uploading. An explicit `--github-run` still queries GitHub |
 | `--evidence-only SESSION_ID` | off | Send one standalone check summary with a fresh case code and zero event rows. Preview with `--dry-run --show` |
 | `--explain` | off | With `--evidence-only SESSION_ID --dry-run`, show local review lines and next steps on stderr |
@@ -2244,10 +2367,10 @@ lines posts it.
 
 | Exit code | Meaning |
 |---|---|
-| `0` | Every session that can go is uploaded, up to date, streamed or settled by exact count, or the dry run printed |
-| `1` | A session is not uploaded, or the run stopped: not logged in, another endpoint named, the key refused, the collector not reached or asking to wait too long, a requested GitHub run could not be read, another `push` running on the store, or a ledger of another version |
-| `2` | `--endpoint`, `AGENT_STRACE_PUSH_ENDPOINT` or `push.endpoint` is not a usable URL; or, with neither of the first two set, the config file in the current directory cannot be read or has a `push` that is not a block or an object; or an invalid combination of push options, or a `--github-run` value that is not a run URL |
-| `130` | Stopped with Ctrl-C; the sessions confirmed before it are in the ledger |
+| `0` | Every session that can go is uploaded, up to date, streamed or settled by exact count, or the dry run printed. Also: `on`, `off` or a discovery review saved its choice or found nothing to change, or `--evidence-only` uploaded its case |
+| `1` | A session is not uploaded, or the run stopped: not logged in, another endpoint named, the key refused, the collector not reached or asking to wait too long, a requested GitHub run could not be read, another `push` running on the store, or a ledger of another version. Also `AGENT_STRACE_PUSH=0`, `push.enabled: false` in the current directory, no reviewed stores for `--all`, a `push.json` of another version, `push on` declined, outside a terminal or without a saved key, and, with `--evidence-only`, a session that cannot be read or summarized, automatic uploads on, a project not turned on, or a case the collector did not confirm |
+| `2` | `--endpoint`, `AGENT_STRACE_PUSH_ENDPOINT` or `push.endpoint` is not a usable URL; or, with neither of the first two set, the config file in the current directory cannot be read or has a `push` that is not a block or an object; or an invalid combination of push options, or a `--github-run` value that is not a run URL; or, with `--discover` or `--all`, a reviewed store's or project's config that cannot be read or names another collector |
+| `130` | Stopped with Ctrl-C; the sessions confirmed before it are in the ledger. With `--evidence-only`, it says whether a report may have been sent: check the collector before running it again, since a new run makes a new case code |
 
 ---
 
@@ -2299,7 +2422,7 @@ these.
 - Name your projects. `[A-Z]+-\d+` also finds `UTF-8` and `SHA-256`.
 - Only the IDs are kept from the prompt, and secrets are redacted before the search. With `--metadata-only` or a remote collector (`AGENT_STRACE_ENDPOINT`), hooks search only the branch. `record` and `record-http` see no prompts.
 - [`review --commits`](review.md#tickets) searches the commit subjects with the same patterns.
-- A search that takes more than 5 seconds is stopped. A pattern that cannot be used is skipped. Both print a line on stderr.
+- A search that takes more than 5 seconds is stopped. A pattern that cannot be used, is empty or is longer than 200 characters is skipped, and only the first 20 patterns are used. Each of these prints a line on stderr.
 
 A `meta.json` written by an older collector can hold a start time or end time
 that is not a usable number, such as text, a list, an object, `true`, `null`,
@@ -2429,10 +2552,11 @@ agent-strace replay [session-id] [--format terminal|html] [--live] [--speed N]
 |---|---|
 | `--format html` | Export a self-contained HTML replay: the same layout as [`share`](#share), with a play button and a slider |
 | `--diff SESSION_B` | Export side-by-side HTML diff against SESSION_B |
-| `--live` | Replay with real-time delays |
-| `--speed N` | Speed multiplier for `--live` (default: 1.0) |
-| `--filter TYPES` | Comma-separated event types to show |
-| `--limit N` | Cap at N events |
+| `-o`, `--output FILE` | File for `--format html` (default: `session-<first 12 characters of the ID>.html`) or `--diff` (default: the first 8 characters of each ID, as in `diff-aaaa1111-vs-bbbb2222.html`) |
+| `--live` | Pause between events for the time that passed between them, divided by `--speed`. Each pause is at most 2 seconds |
+| `--speed N` | Speed multiplier for `--live` (default: `0`, which prints every event at once, even with `--live`). Use `--live --speed 1` for real time and `--speed 2` for twice as fast |
+| `--filter TYPES` | Comma-separated event types to show, such as `tool_call,error`. An unknown type prints `Invalid filter` and exits 1 |
+| `--limit N` | Show only the first N events, with a line that says how many were left out |
 | `--expand-subagents` | Inline subagent sessions under the parent tool_call that started them (the child's `parent_event_id`). When one tool_call started several, each shows, in start order |
 | `--tree` | Show session hierarchy without full replay |
 
@@ -2597,7 +2721,7 @@ The upgrade runs without a shell, with its output on your terminal. This process
 | Exit code | Meaning |
 |---|---|
 | 0 | Up to date, updated, declined at the prompt, or no terminal and no `--yes` (nothing changed). With `--check`: up to date |
-| 1 | The upgrade failed or reported another version, or this install cannot be upgraded from here. With `--check`: a newer release exists |
+| 1 | The upgrade failed or reported another version, or this install cannot be upgraded from here. With `--check`: a newer release exists. With `--disable-check` or `--enable-check`: the setting could not be saved |
 | 2 | PyPI could not be reached or gave no version, or `--disable-check` or `--enable-check` was combined with `--check` or `--yes` |
 
 `update` sends `GET https://pypi.org/pypi/agent-strace/json` and, only when a newer release exists, `GET https://api.github.com/repos/Siddhant-K-code/agent-trace/releases?per_page=100`. Neither carries a token; GitHub allows 60 such requests an hour from one address, and past that, or when GitHub cannot be reached, `update` prints the [releases page](https://github.com/Siddhant-K-code/agent-trace/releases) instead and the update still works. Text from the release notes loses escape sequences and control characters before it is printed. See [Update check](security.md#update-check).
@@ -2621,7 +2745,7 @@ It never shows, and nothing is requested, when:
 
 It also stays quiet in a run that showed the telemetry notice or the research invite. After the first successful interactive `setup` that configures hooks, agent-strace prints one line, once ever, asking for a star on the repository; `setup --verify`, `--managed`, `--disable-here` and `--enable-here` never show it.
 
-The cache is `~/.agent-strace/update.json`, beside the telemetry config (the directory of `AGENT_STRACE_TELEMETRY_CONFIG` when that is set), with mode `0600`. It holds the latest version, when it was checked, whether the check is on, and which one-time lines were shown.
+The cache is `~/.agent-strace/update.json`, beside the telemetry config (the directory of `AGENT_STRACE_TELEMETRY_CONFIG` when that is set), with mode `0600`. `AGENT_STRACE_UPDATE_STATE=FILE` uses another file. It holds the latest version, when it was checked, whether the check is on, and which one-time lines were shown.
 
 `labs` is under [Help and labs](#help-and-labs).
 
@@ -2641,6 +2765,17 @@ agent-strace hook [--provider claude|codex|gemini|cursor|copilot|opencode|amp] [
 Internal hook receiver used by the configurations generated by `setup`. It
 reads one provider hook payload as JSON from standard input and appends the
 normalized event to the active session. `--provider` defaults to `claude`.
+
+The hook exits 0 once it reads an event name it knows, also when it cannot
+record the event: it then prints `agent-strace hook error: <reason>` on
+stderr, so a failure to record never fails the agent's tool call. It exits 1
+with no event or an unknown one, and 2 with a `--provider` it does not know.
+
+The session ID is the first 16 characters of the agent's own session ID, and
+`meta.json` keeps the whole ID, when it has at most 256 characters and no
+control character, as `conversation_id`. For Amp it is the whole
+thread ID, since its first 16 characters are only the time the thread was
+created. An OpenCode or Amp payload that names no session is not recorded.
 
 With `--metadata-only`, set [AGENT_STRACE_METADATA_FACTS](#push) in the
 hook process to derive fixed Boolean facts before discarding content.
@@ -2672,7 +2807,8 @@ its value, so such a value beside the deep part was stored as sent: from about
 levels on 3.12 and later. It is now redacted.
 
 `--metadata-only` keeps event types, timing, IDs, tool names, model, reasons,
-token counts, and the key names of tool input, and replaces every other string
+token counts, the digest that links an OpenCode background shell to its
+completion, and the key names of tool input, and replaces every other string
 value (prompts, responses, tool input and output, errors, paths, diffs) with
 `[OMITTED]`. On read/fetch `tool_result` events, `--metadata-only` preserves the
 line counts (`start_line`, `end_line`, `total_lines`), byte count (`bytes`),
@@ -2720,6 +2856,10 @@ session as streamed, and does not count it as a failure. See [`push`](#push).
 Without `--metadata-only`, the hooks send each event and the session metadata
 as recorded, after secret redaction unless it is turned off.
 
+After [`push on --all`](#push), each local hook also queues its session for
+automatic upload, unless `AGENT_TRACE_DIR`, a workspace or `AGENT_STRACE_PUSH=0`
+is set.
+
 `--code-state` on `pre-tool` records the git state of the code as `code_state`
 when the tool call runs a test or check that `review` recognizes. The hook that
 records the result then adds its own `code_state`, with no flag of its own.
@@ -2727,17 +2867,18 @@ records the result then adds its own `code_state`, with no flag of its own.
 
 | Event | Recorded data |
 |---|---|
-| `session-start` | Start the provider-scoped session, or continue it on `resume` or `compact` and keep its metadata. Records `redaction`: `on` or `off`, the secret-redaction mode the hook wrote with, `hook_config`: the hook config files in use, each with `path`, `digest` and `agent_strace`, and `config_inventory`: the setup of a Claude Code, Codex or Copilot CLI session. See [Recorded setup](#recorded-setup). In a git repository, also `working_tree`: see [Recorded working tree](#recorded-working-tree) |
-| `user-prompt` | User prompt text and available provider metadata |
-| `pre-tool` | Tool name and input before execution, plus `agent_id` and `agent_type` when a Codex subagent made the call |
-| `post-tool` | Successful tool result and duration when it can be linked to the call, `read` metadata (`path`/`url`, `start_line`, `end_line`, `total_lines`, `bytes`, `summary`, and `sha256`, which is omitted for sensitive paths or redacted content) on file reads (`Read`, `read_file`, `file_read`, `view`, `open_file`, and their `mcp__<server>__` forms) and web fetches, plus `agent_id` and `agent_type` when a Codex subagent made the call |
+| `session-start` | Start the provider-scoped session, or continue it on `resume` or `compact` and keep its metadata. Records `redaction`: `on` or `off`, the secret-redaction mode the hook wrote with, `hook_config`: the hook config files in use, each with `path`, `digest` and `agent_strace` (not for Amp), and `config_inventory`: the setup of a Claude Code, Codex or Copilot CLI session. See [Recorded setup](#recorded-setup). In a git repository, also `working_tree`: see [Recorded working tree](#recorded-working-tree). It also stores the session's [tickets](#list) in `meta.json` |
+| `user-prompt` | User prompt text and available provider metadata. The session's first prompt adds the [ticket IDs](#list) it names to `meta.json` |
+| `pre-tool` | Tool name and input before execution, plus `agent_id` and `agent_type` when a Claude Code or Codex subagent made the call |
+| `post-tool` | Successful tool result and duration when it can be linked to the call, `read` metadata (`path`/`url`, `start_line`, `end_line`, `total_lines`, `bytes`, `summary`, and `sha256`, which is omitted for sensitive paths or redacted content) on file reads (`Read`, `read_file`, `file_read`, `view`, `open_file`, and their `mcp__<server>__` forms) and web fetches, plus `agent_id` and `agent_type` when a Claude Code or Codex subagent made the call. For Codex, Gemini CLI, Cursor and Copilot CLI, an output object with `error`, `success: false` or a non-zero `exit_code` is recorded as an error event instead. For Amp, the command's `exit_code` when the plugin sends a whole number, else `background_shell: true` on a `shell_command` or `mac_shell` result |
 | `post-tool-failure` | Failed tool result as an error event |
+| `shell-completion` | OpenCode only: the end of a background shell as a `shell_completion` event with `opencode_shell_ref`, `completed_at`, `status`, `exit_code` and `interrupted`, linked to the call that launched it. No output is stored. See [OpenCode](setup.md#opencode) |
 | `file-write` | Provider-reported file edit |
 | `stop` | Assistant response or provider stop metadata |
-| `subagent-start` | Subagent start in the parent session: agent type and name, plus the child session ID for GitHub Copilot CLI or the agent ID for Codex |
+| `subagent-start` | Subagent start in the parent session: agent type and name, plus the child session ID and `child_link`, which says whether the child's `meta.json` was linked, for GitHub Copilot CLI and OpenCode, or the agent ID for Codex |
 | `subagent-stop` | Subagent stop in the parent session, with the same fields and the stop reason when the provider sends one. For Codex, also the subagent's final message as `text` and its `agent_transcript_path`, both redacted |
 | `session-end` | Finish the active session and clear its hook state. Records `duration_ms`, the time since `started_at` in `meta.json`, and stores it as `total_duration_ms`. When `started_at` is not a usable time, or is later than the end, the session still ends, `session_end` has no `duration_ms`, and `total_duration_ms` is 0. A repeated `session-end` for a session that already ended, and was not resumed since, records nothing and keeps the first end time. In a git repository, also records [`working_tree`](#recorded-working-tree) |
-| `post-model-request` | Codex only: one `llm_response` per model request with the model, status, error, turn ID and token usage, plus `agent_id` and `agent_type` for a subagent's request |
+| `post-model-request` | Codex and OpenCode: one `llm_response` per model request with the model, status, error, turn ID and token usage, plus `agent_id` and `agent_type` for a Codex subagent's request. OpenCode's also has `model_provider`, `message_id`, `finish` and `cost_usd` |
 
 #### Recorded setup
 
@@ -2806,7 +2947,11 @@ latest start as `inventory_digest`.
 - Codex settings are TOML, which Python 3.10 cannot read. There, `unread`
   names them.
 - Codex does not tell hooks its version, so it is read from the first line of
-  the session's transcript, and is `unknown` on a resume.
+  the session's transcript, and is `unknown`, with the reason
+  `not_reported_on_resume`, on a resume or compact.
+- Claude Code's version is read from `AI_AGENT`, else `CLAUDE_CODE_VERSION`,
+  and Copilot CLI's from `COPILOT_CLI_BINARY_VERSION`. A reported version also
+  fills `attribution.agent_version` in `meta.json`.
 
 For Codex, the local `session-end` hook may check the active rollout for an
 [assertion's original line number](security.md#codex-assertion-locations).
@@ -2887,6 +3032,7 @@ compare it with the file events.
 
 | Key | Contents |
 |---|---|
+| `version` | `1`. It changes when the format of the record changes |
 | `head` | The first 12 digits of the `HEAD` commit |
 | `changes` | What differs from `HEAD`, untracked files included, with git's line counts. An untracked or binary file has no counts, and a deleted one has `deleted`. Paths are relative to the root of the repository |
 | `tree_digest` | The first 32 hex digits of a SHA-256 of `changes` and of the content IDs of those files, so an edit that keeps the counts changes it. A file on the [sensitive list](#audit) has no content ID |
@@ -2894,7 +3040,8 @@ compare it with the file events.
 | `root` | The real path of the repository, only when the session's directory was reached through a symlink |
 | `since_start` | Only at the end: the files whose content is not what it was at the start. It has no counts for a file that was already changed at the start, or when `HEAD` moved. `links` names the tracked symlinks that lead to the file, so an edit through one counts |
 | `state_digest` | The first 32 hex digits of a SHA-256 of the state file described below, as the start wrote it and as the end read it. When the two differ, something else changed the file and the session is not compared: `health` shows `state changed` |
-| `unavailable` | In place of the others, why there is no state: a [code state reason](setup.md#code-state-around-checks), such as `timeout` or `unsupported` |
+| `duration_ms` | How long the capture took, in milliseconds |
+| `unavailable` | In place of `head`, `changes` and `tree_digest`, why there is no state: a [code state reason](setup.md#code-state-around-checks), such as `timeout` or `unsupported` |
 
 - A file that was changed before the session and not touched since is not in
   `since_start`.
@@ -2949,23 +3096,51 @@ agent-strace pr-comment [SESSION_ID] [--dry-run] [--platform github|gitlab]
 ```
 Post a structured session summary to the current branch's open pull request or
 merge request. The comment includes duration, estimated cost, model, status,
-tool calls, files read and changed, lint findings, errors, redundant reads, and
-replay commands. An embedded marker makes repeated runs update the existing
-comment.
+tool calls, files read and changed, phases and test runs, context resets,
+lint findings, errors, redundant reads, and replay commands. An embedded
+marker makes repeated runs update the existing comment.
+
+```
+$ agent-strace pr-comment --dry-run
+<!-- agent-trace-pr-comment -->
+## agent-trace session summary
+
+| | |
+|---|---|
+| **Session** | `11111111-2222-33` |
+| **Duration** | 1.5 s |
+| **Cost** | not captured: no model or token usage recorded |
+| **Tool calls** | 2 |
+| **Model** | not captured |
+| **Status** | completed |
+
+### What the agent did
+- Read 0 files, modified 1
+- Modified: `app.py`
+- Phases: implement → verify (1 test run)
+
+### Flags
+- ✅ No redundant reads
+- ✅ No lint violations
+- ✅ No errors
+...
+```
 
 With `--review`, the comment leads with the check result and why, then the
 evidence headline, each linked session with its source (agent-trace session,
 review note, or Entire checkpoint) and how it was linked, and the five
-findings. The session table, file activity, flags, and replay commands follow
-in a collapsed **Session details** block, where the Cost and Model rows are
+findings. Collapsed blocks follow, as in the [GitHub Action](review.md#github-action)
+comment: where each finding comes from, what failed, gaps in the recording,
+the turns at a glance, and where the time went. The session table, file
+activity, flags, and replay commands come last, in a collapsed **Session details** block, where the Cost and Model rows are
 left out when no linked session captured them. Every linked session is
 summarized. Without `--review`, the layout is unchanged.
 
 Without a session, `pr-comment` exits 1 with `No agent-trace sessions found`.
-With `--review` and no named session, it still renders: the comment says no
+With `--review` and no linked session, it still renders: the comment says no
 agent-trace session was linked, shows the five findings as the review reports
-them (all `inconclusive`, low), and lists external evidence from `--commits`
-and `--otel-logs`. It has no session table, file activity, flags, or replay
+them (all `inconclusive`, low), and lists external evidence from `--commits`,
+`--otel-logs` and `--agent-trace-records`. It has no session table, file activity, flags, or replay
 commands. This covers a Copilot cloud agent pull request, whose job leaves no
 session in the repository. Errors include [failed model requests](production.md#session-error-counts); for a session recorded by an earlier version,
 the comment shows the larger of the stored count and the count from its
@@ -2979,25 +3154,27 @@ the same evidence as the reviewability Scope finding: file and edit tool events
 plus the files shell commands read or wrote. A text editor `view` counts as a
 read, not a modified file. Paths are shown relative to the session's working
 directory (`/tmp` and `/private/tmp` are the same directory on macOS); paths
-outside it keep only their last three components.
+outside it keep only their last three components, and a path under a home
+directory keeps what follows the home directory. The user name and email
+addresses in a path are masked.
 
 | Flag | Description |
 |---|---|
-| `SESSION_ID` | Explicit session ID or prefix; otherwise use sessions attributed to the current branch |
-| `--dry-run` | Render locally without resolving a PR or making a network request |
+| `SESSION_ID` | Explicit session ID or prefix. Otherwise the sessions attributed to the current branch; when none is, the session that started closest to the head commit, else the latest session. With `--review`, sessions are linked as [`review`](#review) links them. |
+| `--dry-run` | Print the comment instead of posting it. It neither looks up the pull request nor posts. It still reads GitHub with `--ci-checks`, and in a GitHub merge queue job it reads the pull request the queue branch tests. |
 | `--platform github\|gitlab` | Review platform (default: `github`) |
 | `--repo OWNER/REPO` | Override the repository/project inferred from CI or the git remote |
 | `--pr NUMBER` | Override the PR/MR number inferred from CI or the current branch |
 | `--api-url URL` | GitHub Enterprise or self-hosted GitLab API base URL |
-| `--share-url URL` | Optional HTML replay URL; `{session_id}` is replaced for each session |
+| `--share-url URL` | Optional HTML replay URL; `{session_id}` is replaced for each session. Default: `AGENT_STRACE_REPLAY_URL`. A URL that is not http or https with a host is left out. |
 | `--review` | Lead the comment with the [reviewability](review.md) check result and findings, move the session summary into a collapsed block, and exit 1 when the threshold fails |
-| `--fail-on STATUSES` | With `--review`: statuses that fail. See [`review`](#review). |
-| `--min-confidence low\|medium\|high` | With `--review`: lowest confidence that can fail |
-| `--findings NAMES` | With `--review`: findings the threshold applies to |
-| `--config FILE` | With `--review`: config file with a `review` block |
+| `--fail-on STATUSES` | With `--review`: statuses that fail (default: `missing`). See [`review`](#review). |
+| `--min-confidence low\|medium\|high` | With `--review`: lowest confidence that can fail (default: `medium`) |
+| `--findings NAMES` | With `--review`: findings the threshold applies to (default: all) |
+| `--config FILE` | With `--review`: config file with a `review` block (default: `.agent-strace.yaml` if present) |
 | `--evidence-packet FILE` | With `--review`: list the evidence packet. See [`review`](#review). |
 | `--cognitive-debt FILE` | With `--review`: add the cognitive debt result from a schema v1 JSON report |
-| `--cognitive-debt-mode report\|check` | With `--review`: `check` fails unless the cognitive debt result is a pass |
+| `--cognitive-debt-mode report\|check` | With `--review`: `check` fails unless the cognitive debt result is a pass (default: `report`) |
 | `--artifact-url URL` | With `--review`: https URL of the uploaded artifact |
 | `--commits RANGE` | With `--review`: add external evidence from commit trailers. See [`review`](#review). Ignored without `--review`. |
 | `--otel-logs FILE` | With `--review`: add external evidence from a Claude Code OpenTelemetry export. Ignored without `--review`. |
@@ -3005,7 +3182,7 @@ outside it keep only their last three components.
 | `--from-note` | With `--review` and no session linked: read the findings from the [review note](review.md#review-notes) on the head commit. The comment says they were reported by the author's machine. Exits 2 without `--review`. |
 | `--entire` | With `--review`, when no session is linked by name, by branch or by the pull request's changed files: read the findings from the Entire checkpoints that `Entire-Checkpoint` trailers in `--commits` name, as [`review --entire`](#entire-checkpoints-in-review) does. The comment says the findings read the Entire checkpoints named in the pull request's commits, which the author reports, and quotes no transcript text. When no checkpoint can be read, the comment is the one without `--entire`, which with `--from-note` reads the review note. Needs `--review` and `--commits`. Exits 2 otherwise, and for an invalid or unreadable `--commits` range or one of more than 500 commits, as `review --entire` does. |
 | `--strict-links` | With `--review`: refuse sessions linked only weakly, as [`review --strict-links`](#review) does. The comment lists them as refused and summarizes only the sessions kept. Exits 2 without `--review`. |
-| `--ci-checks` | With `--review`: also read the GitHub check runs and commit statuses on the head commit, as [`review --ci-checks`](#review) does. Exits 2 without `--review`. |
+| `--ci-checks` | With `--review`: also read the GitHub check runs and commit statuses on the head commit, as [`review --ci-checks`](#review) does. Needs `GITHUB_TOKEN` or `GH_TOKEN` with `checks: read` and `statuses: read`. Exits 2 without `--review`. |
 | `--coverage FILE` | With `--review`: list the changed source files the coverage report shows with zero executed lines, as [`review --coverage`](#review) does. Exits 2 without `--review`. |
 | `--disclosure off\|report\|check` | With `--review`: the [disclosure check](review.md#disclosure). See [`review`](#review). |
 | `--pr-body FILE` | With `--review` and the disclosure check: the PR description to match. See [`review`](#review). |
@@ -3014,12 +3191,48 @@ With `--review`, the comment is still posted or updated when the check fails.
 The exit code then follows the threshold and the cognitive debt and disclosure
 checks.
 
+On success `pr-comment` prints `Created agent-trace comment on PR #N.` or
+`Updated agent-trace comment on PR #N.` (`MR` on GitLab). It exits 1 when the
+comment is not posted: no token, no valid repository, no open pull or merge
+request for the branch, or a failed API request, each printed as
+`pr-comment: REASON`. It also exits 1 with `Session not found: ID`. With
+`--review`, exit 1 can also be a posted comment whose check failed; the
+success line tells the two apart. It exits 2 for a flag used without
+`--review` that needs it, an invalid threshold, a missing `--config` or
+unreadable `--pr-body` file, an artifact URL that is not https, or an
+`--entire` range it cannot read. A missing `--evidence-packet`, `--coverage`,
+`--otel-logs` or `--agent-trace-records` file, or a missing `--cognitive-debt` file in
+`report` mode, does not change the exit code; the comment reports it.
+
+With `--review` on GitHub, and without `--repo`, `--pr` or `--api-url`, a
+`change-record.json` written with `review --approvals` and named in
+`AGENT_STRACE_APPROVAL_RECORD` adds an **Approvals on the reviewed head**
+table: minutes to approve, lines and files changed, comments and earlier
+reviews. A record for another repository, pull request or head, or over
+4 MiB, is ignored. The Action sets it with `review-approvals`.
+
 GitHub uses `GITHUB_TOKEN` or `GH_TOKEN`. GitLab requires a writable project or
 personal access token in `GITLAB_TOKEN`, `GITLAB_ACCESS_TOKEN`, or
 `PRIVATE_TOKEN`; GitLab job tokens cannot write merge-request notes. Tokens are
 read only from the environment. A token with a character that is not printable
 ASCII, such as a trailing newline, is refused before any request, and the
 error does not repeat it.
+
+Without `--repo`, the repository is `GITHUB_REPOSITORY` (GitLab:
+`CI_PROJECT_PATH`); on GitHub, then the repository in the `GITHUB_EVENT_PATH`
+event and the `upstream` remote; then `origin`. A GitLab project can be
+nested, as `GROUP/SUBGROUP/PROJECT`. Without `--api-url`, the API is
+`GITHUB_API_URL` (GitLab: `CI_API_V4_URL`), else `https://api.github.com` or
+`https://gitlab.com/api/v4`. Without `--pr`, the number is the pull request
+in the `GITHUB_EVENT_PATH` event (GitLab: `CI_MERGE_REQUEST_IID`). Otherwise
+`pr-comment` asks the API for the open pull or merge request of the current
+branch. On GitHub its head owner is the event's head repository owner, else
+the owner in `GITHUB_HEAD_REPOSITORY`, else the owner of the remote the branch
+tracks, else the repository owner. The branch and head commit come from the
+CI variables in [how sessions are linked](review.md#how-sessions-are-linked),
+else the checked-out branch and `HEAD`. In a GitHub merge queue job, the
+branch is the head branch of the pull request being merged; see
+[merge queues](review.md#merge-queues).
 
 The request that creates or updates the comment does not follow redirects, so
 pass the final API URL. The GETs that find the pull or merge request and list
