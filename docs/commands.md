@@ -3573,9 +3573,14 @@ document with the default `json`, and also with `csv`, `ndjson`, `otlp`,
 `autofa` and `task` refuse the flag. `--anonymize --dry-run` prints the
 counts only and writes nothing. Export reads the rules from
 `--anonymize-config FILE`, else from `.agent-strace/anonymize.yaml` or
-`.agent-strace/anonymize.yml`. A FILE that is missing or cannot be parsed is
-skipped without a message, and the project file, if any, is read instead, so
-check the counts with `--dry-run`. See
+`.agent-strace/anonymize.yml`, as UTF-8 with or without a byte order mark. A
+FILE that is missing, cannot be read, is not UTF-8 or holds no rule with a
+valid pattern stops export with one line, such as `Error: cannot read
+--anonymize-config file rules.yaml: it does not exist`, and exit 1 before
+anything is written. The project file may be absent. When it cannot be read
+or is not UTF-8, export prints one `Warning:`
+line that names it and says its custom rules were not applied, and goes on
+with the built-in rules. See
 [Trace anonymization](security.md#trace-anonymization) for what is replaced
 and the rules file layout.
 
@@ -3685,6 +3690,8 @@ exit 1:
   anonymized JSON only`, or the flag it is not used with.
 - `--anonymize` with `--format aw-session`, `autofa` or `task`: `--anonymize
   is not used with --format task; it writes anonymized JSON only`.
+- `--anonymize-config` without `--anonymize`, which would export the session
+  as recorded: `--anonymize-config requires --anonymize`.
 - `--label` or `--label-from` without `--format autofa`: `--label is used
   only with --format autofa`. Both together: `--label and --label-from cannot
   be used together`.
@@ -5885,14 +5892,16 @@ calls, no API keys. `--since` takes a git date (default: `90 days ago`).
 agent-strace mcp-scan [--session ID] [--since DURATION_OR_DATE] [--watch]
                        [--patterns FILE] [--project-root DIR] [--format text|json]
 ```
-Scan recorded sessions for runtime MCP tool poisoning indicators. Checks include suspicious tool description instructions, description hash drift against earlier sessions, and risky sequences such as credential reads followed by external HTTP calls. It exits 1 when any finding has high severity, and 0 otherwise. Without `--session`, a session whose events cannot be read still counts in `Sessions scanned`, with no finding from it (see [non-object event data](#sessions-with-non-object-event-data) and [unreadable events](#sessions-with-mismatched-or-unreadable-events)). `--watch` prints text whatever `--format` says, and exits 0 when the session's `session_end` event arrives.
+Scan recorded sessions for runtime MCP tool poisoning indicators. Checks include suspicious tool description instructions, description hash drift against earlier sessions, and risky sequences such as credential reads followed by external HTTP calls. It exits 1 when any finding has high severity or a session was not read in full, and 0 otherwise. `--watch` prints text whatever `--format` says, and exits 0 when the session's `session_end` event arrives.
+
+Without `--session`, mcp-scan scans every event it can read, in the sessions it scans and in the earlier sessions it compares tool descriptions with. It leaves out a line of `events.ndjson` that is not an event and an event whose data is not a JSON object. As in `--watch`, event numbers count every event but not a line that is not one. A session that has a mismatched event or cannot be read at all is not scanned and does not count in `Sessions scanned`. The report counts every session it did not read in full on a `Not read in full:` line, then names each one with the reason, such as `line 2 of events.ndjson is not valid JSON`, and never prints `No MCP poisoning indicators detected.` When it found nothing it prints `No MCP poisoning indicators in the events that were read.` JSON lists them in `unreadable` as `session_id` and `reason`, and counts them in `summary.unreadable`. `--session` refuses such a session instead, with one `Error:` line and exit 1 (see [non-object event data](#sessions-with-non-object-event-data) and [unreadable events](#sessions-with-mismatched-or-unreadable-events)).
 
 | Flag | Description |
 |---|---|
 | `--session ID` | Scan one session by ID or prefix |
 | `--since DURATION_OR_DATE` | Scan recent sessions since a duration or ISO date (default: `7d`) |
 | `--watch` | Tail the selected/latest session and alert as new events arrive |
-| `--patterns FILE` | Read extra regex patterns from FILE instead of `~/.agent-strace/mcp-patterns.txt`. The built-in patterns always apply. A missing file adds no pattern, and a line that is not a valid regex is skipped, both without a message |
+| `--patterns FILE` | Read extra regex patterns from FILE instead of `~/.agent-strace/mcp-patterns.txt`. The built-in patterns always apply. A FILE that is missing, cannot be read or is not UTF-8, or a line that is not a valid regex, is refused with one line, such as `invalid --patterns file rules.txt: line 3 is not a valid regular expression (...)`, and exit 1 before the store is read |
 | `--project-root DIR` | Root used to detect writes outside the project (default: `.`) |
 | `--format text\|json` | Output format (default: `text`) |
 
@@ -5905,7 +5914,7 @@ one too, prints
 on stderr and exits 1. That check runs before the store is read. With
 `--session` or `--watch`, `--since` is not read.
 
-Custom patterns are read from `~/.agent-strace/mcp-patterns.txt` by default. Add one case-insensitive regex per line; blank lines and `#` comments are ignored.
+Custom patterns are read from `~/.agent-strace/mcp-patterns.txt` by default. Add one case-insensitive regex per line; blank lines and `#` comments are ignored. The file is UTF-8, with or without a byte order mark. It may be absent. When it cannot be read or is not UTF-8, or a line is not a valid regex, mcp-scan prints one `[mcp-scan] Warning:` line on stderr that names the file and the problem, leaves out that file or line, and scans with the other patterns.
 
 ### `policy`
 ```
@@ -6510,10 +6519,13 @@ the file that `log_path` names. Any other value, such as `silent`, logs
 nothing. A `#` at the start of a line or after a space starts a comment,
 except inside quotes. `retention clean --config FILE` reads FILE instead of
 the project policy, and the `clean` flags override both. A `--config` file
-that does not exist is ignored without a message, and `clean` then deletes by
-the project policy, so run it with `--dry-run` first when you pass a new path.
+that is missing, cannot be read or is not UTF-8 stops `clean`, with or
+without `--dry-run`, before it deletes anything, with one line such as
+`[retention] cannot read --config file policy.yaml: No such file or directory`.
 A policy that
 cannot be used prints one `[retention]` line on stderr and exits 2.
+`--config` is a `clean` flag only: `retention status`, `health` and
+`audit-readiness` read the project policy, and `retention hold` reads none.
 
 The optional `min_age_days` floor (a nonnegative integer, default 0) protects
 younger sessions even if a count or size limit cannot be met. An alternate
@@ -6898,9 +6910,10 @@ keep working on these sessions. The export formats include the data as stored,
 except that `json` and `ndjson` write a NaN or infinite number as `null`.
 `policy backtest` and `policy coverage` keep working too. They list a tool
 call with non-object data as `Tool: ? (malformed data)`, allowed, with no rule
-evaluated. `mcp-scan` without `--session` counts such a session as scanned but
-reports no finding from any of its events, so it can print `No MCP poisoning
-indicators detected.` and exit 0. `mcp-scan --session ID` names the event.
+evaluated. `mcp-scan` without `--session` scans the session's other events,
+names the session and the event under `Not read in full`, and exits 1. See
+[`mcp-scan`](#mcp-scan). `mcp-scan --session ID` refuses the session and names
+the event.
 
 `watch` keeps running when a live event that one of its checks reads has
 non-object data. It skips the checks for that event, prints one line such as
@@ -7300,10 +7313,12 @@ sub-session. The bulk exports above refuse the store, and `audit-readiness`
 lists the session.
 
 `baseline update`, `budget-report`, `curve`, `dashboard --trend`, `inflation`,
-`mcp-scan` without `--session`, `oncall`, `optimize`, `sample`, and
-`team-report` go on without the session's events, as before. `mcp-scan` still
-counts the session as scanned, with no finding from it, and `oncall` lists no
-file from it. `dashboard` shows the session as not priced. Earlier versions stopped
+`oncall`, `optimize`, `sample`, and `team-report` go on without the session's
+events, as before. `oncall` lists no file from it. `mcp-scan` without
+`--session` scans every line it can read, or none of a session with a
+mismatched event, names the session and the reason under `Not read in full`,
+and exits 1. See [`mcp-scan`](#mcp-scan). `dashboard` shows the session as not
+priced. Earlier versions stopped
 `dashboard` with a traceback when a line was not an object or had no
 `event_type`. `watch`, `mcp-scan --watch`, and `skills` skip a line they cannot
 parse.

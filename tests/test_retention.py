@@ -169,10 +169,24 @@ class TestRetentionConfig(unittest.TestCase):
         config = RetentionConfig.from_dict({"max_age_days": 7})
         self.assertEqual(config.max_age_days, 7)
 
-    def test_load_missing_file_returns_defaults(self):
-        config = RetentionConfig.load("/nonexistent/path.yaml")
-        self.assertIsInstance(config, RetentionConfig)
-        self.assertIsNone(config.max_age_days)
+    def test_load_missing_file_is_refused(self):
+        # Before, a missing file gave the project policy, so clean deleted by it.
+        with self.assertRaises(ValueError) as caught:
+            RetentionConfig.load("/nonexistent/path.yaml")
+        self.assertEqual(
+            str(caught.exception),
+            f"cannot read --config file {Path('/nonexistent/path.yaml')}: No such file or directory",
+        )
+
+    def test_load_without_a_path_uses_defaults(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cwd = os.getcwd()
+            os.chdir(tmpdir)
+            try:
+                config = RetentionConfig.load()
+            finally:
+                os.chdir(cwd)
+        self.assertEqual(config, RetentionConfig())
 
     def test_load_from_yaml_file(self):
         with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
@@ -547,6 +561,57 @@ class TestLineBreakInPolicy(unittest.TestCase):
                 "YAML does not allow it\n",
             )
             self.assertEqual(_left(store), kept)
+
+
+class TestNamedConfigMustBeRead(unittest.TestCase):
+    """retention clean --config FILE runs by FILE or not at all."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(tmp.name)
+        # The project policy would delete all but the newest session.
+        Path(".agent-strace.yaml").write_text("retention:\n  max_sessions: 1\n", encoding="utf-8")
+        self.store = TraceStore(str(Path(tmp.name) / "traces"))
+        self.kept = {_add_session(self.store, age_days=age).session_id for age in (3, 2, 1)}
+
+    def clean(self, config, **flags):
+        out, err = io.StringIO(), io.StringIO()
+        args = _clean_args(self.store, retention_command="clean", config=config, **flags)
+        with mock.patch("sys.stderr", err):
+            rc = cmd_retention(args, out=out)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_missing_config_deletes_nothing(self):
+        # Before, clean printed "Deleted: 2 session(s)" by the project policy.
+        for dry_run in (False, True):
+            with self.subTest(dry_run=dry_run):
+                self.assertEqual(self.clean("missing.yaml", dry_run=dry_run), (
+                    2, "", "[retention] cannot read --config file missing.yaml: "
+                    "No such file or directory\n",
+                ))
+                self.assertEqual(_left(self.store), self.kept)
+
+    def test_config_that_cannot_be_read_deletes_nothing(self):
+        Path("latin1.yaml").write_bytes(b"retention:\n  max_sessions: 1 # caf\xe9\n")
+        Path("folder.yaml").mkdir()
+        for name, reason in (("latin1.yaml", "it is not UTF-8 text"), ("folder.yaml", None)):
+            with self.subTest(name=name):
+                rc, out, err = self.clean(name)
+                self.assertEqual((rc, out), (2, ""))
+                self.assertTrue(err.startswith(f"[retention] cannot read --config file {name}: "), err)
+                if reason:
+                    self.assertEqual(err, f"[retention] cannot read --config file {name}: {reason}\n")
+                self.assertEqual(len(err.splitlines()), 1)
+                self.assertEqual(_left(self.store), self.kept)
+
+    def test_readable_config_still_replaces_the_project_policy(self):
+        Path("keep.yaml").write_text("retention:\n  max_sessions: 3\n", encoding="utf-8")
+        rc, out, err = self.clean("keep.yaml")
+        self.assertEqual((rc, err), (0, ""))
+        self.assertIn("Nothing to delete", out)
+        self.assertEqual(_left(self.store), self.kept)
 
 
 class TestOpenSessionsAreKept(unittest.TestCase):

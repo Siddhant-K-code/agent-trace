@@ -451,16 +451,24 @@ rules:
     replacement: "<internal-ip>"
 ```
 
-The first of these files that exists is used. Each `pattern` is a Python
+The first of these files that exists is used, read as UTF-8 with or without
+a byte order mark. Each `pattern` is a Python
 regular expression, read as written: backslashes are not YAML escapes, so
 write `\.` in single quotes, not `"\\."`. A rule without `replacement` uses
 `<REDACTED>`, and a pattern that is not a valid regular expression is
 skipped. With these rules, `ACME Corp staging at 192.168.1.5` is exported as
-`<company> staging at <internal-ip>`. A `--anonymize-config` file that does
-not exist is skipped without a message. The summary lists each custom rule
-that matched, as `custom: <pattern>` or as the rule's `description`, so a
-missing line means that the rule matched nothing or that the file was not
-read. `--anonymize-config` cannot be combined with `--relative-tags`.
+`<company> staging at <internal-ip>`. A `--anonymize-config` file that is
+missing, cannot be read, is not UTF-8 or holds no rule with a valid pattern
+stops the export with one `Error:` line that names it, and exit 1, so export
+never runs with other rules than the ones you named. The project file may be
+absent. When it cannot be read or is not UTF-8, export prints one `Warning:`
+line that names it and says its custom rules were not applied, and exports
+with the built-in rules. The
+summary lists each custom rule that matched, as `custom: <pattern>` or as the
+rule's `description`, so a missing line means that the rule matched nothing
+or that its pattern is not a valid regular expression.
+`--anonymize-config` requires `--anonymize` and cannot be combined with
+`--relative-tags`.
 
 ### Number repeated identifiers
 
@@ -871,7 +879,9 @@ The scanner checks:
 | Description drift | A tool name whose runtime description changed since an earlier session |
 | Behavioural sequence | Credential reads followed by external HTTP, environment dumps followed by external HTTP, mass reads followed by compression, and writes outside the project root |
 
-Add custom regexes to `~/.agent-strace/mcp-patterns.txt`, one pattern per line. The scan is local and deterministic; it does not call a remote reputation service.
+Add custom regexes to `~/.agent-strace/mcp-patterns.txt`, one pattern per line, in UTF-8 with or without a byte order mark. A line that is not a valid regex is left out with a warning. `--patterns FILE` reads another file instead, and refuses one that is missing, cannot be read, is not UTF-8 or holds a line that is not a valid regex. The scan is local and deterministic; it does not call a remote reputation service.
+
+A store scan without `--session` never reports a clean result when it could not read every event: it names each session it did not read in full, with the reason, and exits 1. See [`mcp-scan`](commands.md#mcp-scan).
 
 ---
 

@@ -32,6 +32,7 @@ from typing import Any, Callable, TextIO
 from .attribution import ATTRIBUTION_IDENTITY_FIELDS
 from .capture_settings import config_lines
 from .event_data import without_code_state
+from .inert import inert
 from .models import EventType, TraceEvent, extra_fields, usable_time
 from .redact import redact_data
 from .relative_tags import RelativeTags, TagError
@@ -338,19 +339,71 @@ def _build_builtin_rules(attribution: Any = None) -> list[AnonymizationRule]:
 _PROJECT_RULE_PATHS = (Path(".agent-strace/anonymize.yaml"), Path(".agent-strace/anonymize.yml"))
 
 
-def _load_custom_rules(config_path: str | Path | None = None) -> list[AnonymizationRule]:
-    """Load custom rules from .agent-strace/anonymize.yaml or the given path."""
-    paths = []
-    if config_path:
-        paths.append(Path(config_path))
-    paths.extend(_PROJECT_RULE_PATHS)
+class RulesFileError(ValueError):
+    """The --anonymize-config file cannot be read or holds no usable rule. The message names it."""
 
-    for p in paths:
-        if p.exists():
-            try:
-                return _parse_custom_rules(p.read_text())
-            except Exception:
-                pass
+
+def _read_rules_text(path: Path) -> str:
+    """Return the rules file as text, or raise ValueError saying why it cannot be read.
+
+    The file is read as UTF-8 with or without a byte order mark, whatever
+    the locale's encoding is.
+    """
+    try:
+        return path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        raise ValueError("it does not exist") from None
+    except OSError as exc:
+        raise ValueError(str(exc.strerror or exc)) from None
+    except UnicodeDecodeError:
+        raise ValueError("it is not UTF-8 text") from None
+
+
+def _load_custom_rules(
+    config_path: str | Path | None = None, warn: TextIO | None = None,
+) -> list[AnonymizationRule]:
+    """Return the custom rules from *config_path*, else from the project file.
+
+    A *config_path* that is missing, cannot be read or is not UTF-8, or that
+    holds no rule with a valid pattern, raises RulesFileError, so export
+    never runs with other rules than the ones named. Without one, the first
+    of .agent-strace/anonymize.yaml and
+    .agent-strace/anonymize.yml that exists is read. When it cannot be read
+    or is not UTF-8, one warning line that names it goes to *warn*
+    (default: stderr) and no custom rule is applied.
+    """
+    if config_path is not None:
+        path = Path(config_path)
+        try:
+            text = _read_rules_text(path)
+        except ValueError as exc:
+            raise RulesFileError(
+                f"cannot read --anonymize-config file {inert(str(path))}: {exc}"
+            ) from None
+        rules = _parse_custom_rules(text)
+        if not rules:
+            # A file read without a usable rule would export as if unnamed.
+            raise RulesFileError(
+                f"cannot use --anonymize-config file {inert(str(path))}: "
+                "it holds no rule with a valid pattern"
+            )
+        return rules
+
+    for path in _PROJECT_RULE_PATHS:
+        try:
+            found = path.exists()
+        except OSError:
+            found = True
+        if not found:
+            continue
+        try:
+            text = _read_rules_text(path)
+        except ValueError as exc:
+            (warn or sys.stderr).write(
+                f"Warning: cannot read {path}: {exc}; its custom rules were not applied\n"
+            )
+            return []
+        return _parse_custom_rules(text)
     return []
 
 
@@ -509,14 +562,19 @@ def anonymize_session(
     custom_config: str | Path | None = None,
     *,
     tags: RelativeTags | None = None,
+    custom_rules: list[AnonymizationRule] | None = None,
 ) -> tuple[list[TraceEvent], AnonymizationResult]:
     """Load and anonymize all events for a session.
 
     Returns (anonymized_events, result_summary). Original store is unchanged.
+    *custom_rules*, when given, are used instead of loading the rules file
+    again, so a caller that also calls anonymize_meta reads it once.
     """
     events = store.load_events(session_id)
     attribution = store.load_meta(session_id).attribution
-    rules = _build_builtin_rules(attribution) + _load_custom_rules(custom_config)
+    if custom_rules is None:
+        custom_rules = _load_custom_rules(custom_config)
+    rules = _build_builtin_rules(attribution) + custom_rules
     result = AnonymizationResult()
     anonymized = [anonymize_event(ev, rules, result, tags=tags) for ev in events]
     return anonymized, result
@@ -529,16 +587,20 @@ def anonymize_meta(
     custom_config: str | Path | None = None,
     *,
     tags: RelativeTags | None = None,
+    custom_rules: list[AnonymizationRule] | None = None,
 ) -> dict[str, Any]:
     """Return the session metadata as a dict with every rule applied.
 
     Recorded identity fields are replaced whole, because the export may run
     on another machine where the built-in rules look for other names.
     Replacements are added to *result*. The stored metadata is unchanged.
+    *custom_rules* works as for anonymize_session.
     """
     meta = json.loads(store.load_meta(session_id).to_json())
     attribution = meta.get("attribution")
-    rules = _build_builtin_rules(attribution) + _load_custom_rules(custom_config)
+    if custom_rules is None:
+        custom_rules = _load_custom_rules(custom_config)
+    rules = _build_builtin_rules(attribution) + custom_rules
     markers: dict[str, str] = {}
     if isinstance(attribution, dict):
         for key in ATTRIBUTION_IDENTITY_FIELDS:
@@ -596,14 +658,22 @@ def cmd_anonymize_export(args, out: TextIO = sys.stdout) -> int:
             sys.stderr.write(f"Session not found: {session_id}\n")
             return 1
 
-    custom_config = getattr(args, "anonymize_config", None)
     dry_run = getattr(args, "dry_run", False)
 
     paths = getattr(args, "relative_tags", None)
     try:
         tags = RelativeTags(paths[0]) if paths is not None else None
-        anonymized_events, result = anonymize_session(store, session_id, custom_config, tags=tags)
-        anonymized_meta = anonymize_meta(store, session_id, result, custom_config, tags=tags)
+        # Read once, so a warning about the project file prints once.
+        custom_rules = _load_custom_rules(getattr(args, "anonymize_config", None))
+        anonymized_events, result = anonymize_session(
+            store, session_id, tags=tags, custom_rules=custom_rules,
+        )
+        anonymized_meta = anonymize_meta(
+            store, session_id, result, tags=tags, custom_rules=custom_rules,
+        )
+    except RulesFileError as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 1
     except TagError as exc:
         sys.stderr.write(f"Error: {exc}\n")
         return 1
