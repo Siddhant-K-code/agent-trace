@@ -1677,7 +1677,9 @@ on. `review` and `pr-comment --review`:
   the pull request cannot be read, stderr says so and sessions are linked by
   [the files it changes](#the-prs-changed-files), never by the queue branch.
   The queue branch cannot confirm a recorded branch, so a session recorded on
-  any branch is then `file_overlap_unverified`.
+  any branch is then `file_overlap_unverified`. `pr-comment --dry-run` sends
+  no request, so it links sessions the same way, and stderr says the head
+  branch was not read in a dry run.
 - without `--commits`, read the changed files from the event's
   `merge_group.base_sha...head_sha`: this pull request's changes, not those of
   the pull requests ahead of it in the queue. Both commits must be in the

@@ -20,6 +20,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import sys
 import tempfile
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Sequence
@@ -266,6 +267,8 @@ class _Reader:
         self.why_not = why_not
         self.header = "gpgsig-sha256" if _object_format(cwd) == "sha256" else "gpgsig"
         self.cache: dict[str, _Read] = {}
+        # Commits that GitHub was not asked about, for the reason in why_not.
+        self.not_asked = 0
 
     def read(self, sha: str) -> _Read:
         if sha not in self.cache:
@@ -278,6 +281,7 @@ class _Reader:
             if self.github is not None:
                 return _read_github(sha, self.github, local)
             if self.why_not:
+                self.not_asked += 1
                 return _Read(
                     local.result, local.key_id, local.fingerprint,
                     reason=f"{local.reason} ({self.why_not})",
@@ -341,19 +345,37 @@ def check_signatures(
     cwd: str | None = None,
     *,
     opener: Callable[..., Any] | None = None,
+    offline: bool = False,
+    prog: str = "review",
 ) -> tuple[CheckpointSignature, ...]:
     """Return each checkpoint's signature state, compared with the head commit's key.
 
     The head commit is picked as ``--ci-checks`` picks it: the pull request's
     head in a pull request job, else the end of *rev_range*, else ``HEAD``.
     In a GitHub Actions job, a signature git cannot check here is checked
-    with GitHub's commits API.
+    with GitHub's commits API. With *offline*, as in a dry run, GitHub is
+    not asked: the reason says so, and a line on stderr too.
     """
     ids = list(dict.fromkeys(checkpoint_ids))
     if not ids:
         return ()
     github, why_not = _github_from_env(opener)
+    skipped = offline and github is not None
+    if skipped:
+        github, why_not = None, "GitHub is not asked in a dry run"
     reader = _Reader(cwd, github, why_not)
+    signatures = _check(ids, rev_range, cwd, reader)
+    if skipped and reader.not_asked:
+        sys.stderr.write(
+            f"{prog}: checkpoint signatures that git cannot check here are not checked "
+            "with GitHub in a dry run\n"
+        )
+    return signatures
+
+
+def _check(
+    ids: list[str], rev_range: str, cwd: str | None, reader: _Reader,
+) -> tuple[CheckpointSignature, ...]:
     head: _Read | None = None
     head_commit: str | None = None
     head_error = ""

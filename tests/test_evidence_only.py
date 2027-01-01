@@ -270,6 +270,7 @@ class TestEvidenceOnlyPush(PushCase):
         self.store.append_events(SID, events)
         path = self.events_path(SID)
         path.write_bytes(b"\n" + path.read_bytes())
+        self.save_login("http://127.0.0.1:9")
         before = self.local_files()
         with no_network(), mock.patch("agent_trace.evidence_only.secrets.token_hex", return_value="a" * 32):
             plain = self.run_push(*FLAG, "--dry-run", "--show")
@@ -292,6 +293,7 @@ class TestEvidenceOnlyPush(PushCase):
         events[4].redacted = True
         events[-1].event_type = EventType.ERROR
         self.store.append_events(SID, events)
+        self.save_login("http://127.0.0.1:9")
         with no_network():
             code, out, review = self.run_push(*FLAG, "--dry-run", "--explain")
         self.assertEqual(code, 0)
@@ -311,6 +313,7 @@ class TestEvidenceOnlyPush(PushCase):
     def test_explain_without_checks_gives_a_next_step(self):
         self.make_session(SID)
         self.store.append_events(SID, [edit(), ending()])
+        self.save_login("http://127.0.0.1:9")
         with no_network():
             code, _, review = self.run_push(*FLAG, "--dry-run", "--explain")
         self.assertEqual(code, 0)
@@ -388,13 +391,20 @@ class TestEvidenceOnlyPush(PushCase):
     def test_local_preview_needs_no_key_and_never_ignores_partial_line(self):
         self.record()
         with no_network():
-            self.assertEqual(self.run_push(*FLAG, "--dry-run")[0], 0)
-            self.assertNotEqual(self.run_push(*FLAG)[0], 0)
+            # The preview is printed without a key, and says the upload would stop.
+            code, out, err = self.run_push(*FLAG, "--dry-run")
+            self.assertEqual(code, 0, err)
+            self.assertIn("An upload would stop: not logged in: this machine has no saved key.", out)
+            self.assertIn("Dry run: one evidence summary, zero events.", out)
+            self.assertEqual(self.run_push(*FLAG)[0], 1)
             with self.events_path(SID).open("ab") as f:
                 f.write(b'{"private-pending"')
             code, out, err = self.run_push(*FLAG, "--dry-run", "--show")
             self.assertNotEqual(code, 0)
             self.assertNotIn("private-pending", out + err)
+            # The preview names the login stop, then says what it found itself.
+            self.assertIn("An upload would stop: not logged in", out)
+            self.assertIn("Error: cannot summarize this recording", err)
 
     def test_respect_project_and_global_gates(self):
         self.record()
@@ -409,6 +419,45 @@ class TestEvidenceOnlyPush(PushCase):
             login["auto_push"] = {"id": "a" * 32, "since": 100}
             self.push_json.write_text(json.dumps(login))
             self.assertIn("automatic", self.run_push(*FLAG)[2])
+
+    def test_a_preview_says_what_stops_the_upload(self):
+        self.record()
+        not_enabled = "the recorded project is not enabled for this collector"
+        auto = "automatic metadata uploads are enabled separately, stop them with agent-strace push off --all"
+        with no_network():
+            for choices in ({}, {self.project: {"upload": False}}):
+                with self.subTest(choices=choices):
+                    self.save_login("http://127.0.0.1:9", projects=choices)
+                    code, _, err = self.run_push(*FLAG)
+                    self.assertEqual((code, err), (1, f"Error: {not_enabled}.\n"))
+                    code, out, _ = self.run_push(*FLAG, "--dry-run")
+                    self.assertEqual(code, 0)
+                    self.assertIn(f"An upload would stop: {not_enabled}.\n", out)
+                    self.assertIn("Dry run: one evidence summary, zero events.", out)
+            self.save_login("http://127.0.0.1:9")
+            with mock.patch.dict(os.environ, AGENT_STRACE_PUSH="0"):
+                self.assertEqual(self.run_push(*FLAG, "--dry-run"), self.run_push(*FLAG))
+                self.assertEqual(self.run_push(*FLAG)[2], "Error: uploads disabled by AGENT_STRACE_PUSH.\n")
+            login = json.loads(self.push_json.read_text())
+            login["auto_push"] = {"id": "a" * 32, "since": 100}
+            self.push_json.write_text(json.dumps(login))
+            self.assertEqual(self.run_push(*FLAG)[2], f"Error: {auto}.\n")
+            code, out, _ = self.run_push(*FLAG, "--dry-run")
+            self.assertEqual(code, 0)
+            self.assertIn(f"An upload would stop: {auto}.\n", out)
+            # The recorded project names another collector: a plain preview
+            # says which, and --explain prints fixed text.
+            self.save_login("http://127.0.0.1:9")
+            Path(self.project).mkdir(parents=True)
+            (Path(self.project) / ".agent-strace.yaml").write_text(
+                "push:\n  endpoint: https://private-collector.example\n", encoding="utf-8")
+            code, _, err = self.run_push(*FLAG)
+            self.assertEqual(code, push.EXIT_USAGE)
+            self.assertIn(f"project {self.project} is configured for another collector", err)
+            self.assertEqual(self.run_push(*FLAG, "--dry-run"), (code, "", err))
+            code, out, err = self.run_push(*FLAG, "--dry-run", "--explain")
+            self.assertEqual((code, out), (push.EXIT_USAGE, ""))
+            self.assertEqual(err, "Error: the recorded project's configuration does not allow this upload.\n")
 
     def test_no_abbreviation_discovery_ordinary_modes_or_github_lookup(self):
         with no_network(), contextlib.redirect_stderr(io.StringIO()):
