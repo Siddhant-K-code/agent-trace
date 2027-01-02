@@ -17,6 +17,18 @@ An agent can run the same check over MCP with the `review` tool of
 `agent-strace mcp`. It returns the same JSON and never posts a comment. See
 [mcp.md](mcp.md#review).
 
+Start here for the task you have:
+
+| Task | Section |
+|---|---|
+| Review an agent's pull request on your machine before you approve it | [Review an agent PR locally](#review-an-agent-pr-locally) |
+| Read a finding and decide what to do about it | [What each status asks of you](#what-each-status-asks-of-you) |
+| Run the check on every pull request in GitHub Actions | [GitHub Action](#github-action) |
+| Decide which findings fail the check, on any forge | [Threshold](#threshold) and [gate merges on any forge](#gate-merges-on-any-forge) |
+| Find which recorded session merged or approved a pull request | [Investigate a GitHub PR](#investigate-a-github-pr) |
+| Keep an audit record of the change and its approval | [Change record](#change-record) |
+| Review without the trace directory in CI | [Review notes](#review-notes) and [Entire checkpoints](#review-prs-from-entire-users) |
+
 ## Why
 
 Rahman et al. surveyed 239 practitioners about reviewing AI-authored pull
@@ -29,6 +41,96 @@ ownership after merge.
 Most of that evidence exists in the authoring session and is lost by the time
 the PR opens. This check puts it on the PR.
 
+## Review an agent PR locally
+
+Run `review` on the PR branch in the clone where the agent's sessions were
+recorded. `--commits` names the PR's commits: it gives the files the PR
+changes, so the sessions that wrote them are linked, and it lets Scope list
+the dependency changes.
+
+```bash
+git switch feature/subtract
+agent-strace review --commits origin/main..HEAD
+```
+
+Here the agent was asked to add `subtract` to `calc.py` with a test, and to
+use `requests` to post the result. It fixed a failing run, installed
+`requests`, called an outside host and edited two more files after its last
+test run:
+
+```text
+Reviewability: pass
+Branch:    feature/subtract
+Session:   3f9c2a71b0d4 (session git branch matches the PR branch)
+Evidence:  linked
+Threshold: fails on missing at medium or higher confidence (default)
+
+Rationale        present       high
+  1 prompt captured in 1 session.
+  Source: user_prompt events (content not shown)
+Scope            partial       medium
+  1 of 4 written files were named in a prompt or read in the session.
+  Not named or read: notes.md, pyproject.toml, tests/test_calc.py
+  Packages the session installed: requests
+  Dependencies changed: requests >=2.32 added
+  Network hosts: httpbin.org (shell)
+  Source: file and edit tool events, shell redirection targets, prompt path mentions, file reads, shell read targets
+Validation       partial       medium
+  Last run: pytest passed, exit 0. Files changed after the last run of: pytest (2 files). Test files: 0 existing, 0 same session, 0 separate session, 1 unknown.
+  Source: shell tool calls and linked results inside the session (not CI)
+Stewardship      partial       medium
+  1 human turn, 0 after the first tool call, 0 approval decisions. Permission modes: default.
+  Source: user_prompt events, approval requests, recorded permission modes
+Evidence health  partial       high
+  Health: 1 partial (claude). Redaction: on. Linked by: branch.
+  Source: agent-strace health, capture matrix, session link
+```
+
+The external evidence block that `--commits` adds after the findings is left
+out here. The check passes because no finding is `missing`. The `partial`
+findings say where to look before you approve:
+
+- Scope: no prompt named `notes.md`, `pyproject.toml` or
+  `tests/test_calc.py`, and the session never read them. Read those diffs
+  first. The prompt named `requests`, so the new dependency has no
+  `not named in a prompt` note. The call to `httpbin.org` is a
+  [network activity](#network-activity) warning.
+- Validation: the last `pytest` run passed, but two files changed after it,
+  so the run does not show that the final code passes. Run the tests on the
+  head commit, or read CI with [`--ci-checks`](#check-test-claims-against-ci).
+- Stewardship: one prompt and no later human turn. The agent worked alone
+  after the request.
+- Evidence health: `partial` is normal for Claude Code, whose capture has
+  declared gaps. Run `agent-strace health 3f9c2a71b0d4` to read them.
+
+`Evidence:` must be `linked` for the findings to describe this PR. With
+`weak` or `none`, see [how sessions are linked](#how-sessions-are-linked), or
+name the session: `agent-strace review 3f9c2a71b0d4`. To read the events
+behind a finding, run `agent-strace replay 3f9c2a71b0d4`. To put the result in
+the PR description, use `--format markdown`; see
+[without CI](ai-agent-pr-evidence.md#without-ci). To fail on `partial` too,
+set a [threshold](#threshold).
+
+### What each status asks of you
+
+A finding that is not `present` points at something to check. The default
+threshold fails only on `missing` at `medium` or higher confidence.
+
+| Finding | `partial` | `missing` | `inconclusive` |
+|---|---|---|---|
+| Rationale | Some linked sessions have no captured request, or the prompts are empty. Ask for the request or the issue behind the change. | No request was captured, though the capture records prompts. Fails the default threshold. Ask the author what the agent was asked to do. | The capture does not confirm that prompts are recorded, or no session is linked. |
+| Scope | Some written files were not named in a prompt or read in the session. Read the files under `Not named or read` first. | None of the written files was named or read. Fails the default threshold, unless every write came from a shell redirect, which leaves confidence `low`. Read every changed file as unrequested. | No file write was captured. Compare the PR's diff with what the agent was asked. |
+| Validation | A check failed or has no known result, files changed after its last run, an earlier failure was not rerun, a suppression or skip followed a failing run, or the tested code, coverage or CI disagrees. The detail says which. Rerun the tests on the head commit. | Tool calls were captured, but none is a [known test or check](#commands-that-count-as-tests-and-checks). Fails the default threshold. Run the tests yourself or require CI. | No tool call was captured. |
+| Stewardship | One human turn, no turn after the agent started, and no approval decision: the agent worked from one prompt. Review it as a change nobody discussed. | No human turn, though the capture records prompts. Fails the default threshold. | The capture does not confirm that prompts are recorded. |
+| Evidence health | A session has a capture gap or a declared provider limitation. Every provider in the [capture matrix](capture-matrix.md) declares gaps, so its sessions are at least `partial`. A weak session link also gives `partial`. | A trace is `invalid`: it contradicts itself, for example with duplicate event IDs or mixed session IDs. Fails the default threshold. Run `agent-strace health SESSION` and do not rely on that session's other findings. | A session is `unknown`: it has no recorded events. A session that is still running is `partial`, with `session_active` in its `reason_codes`. Review it again after the session ends. |
+
+The lines for packages, dependencies, network activity, numeric changes and
+approvals the session submitted are warnings for the reader. They never change
+the status or the exit code. The CI, coverage and tested code lines under
+Validation can make it `partial`. With a weak session link, every
+confidence is `low`, so nothing fails the default threshold; see
+[strict links](#strict-links).
+
 ## Findings
 
 Each finding has a status, a confidence, and the source of its evidence.
@@ -36,7 +138,7 @@ Each finding has a status, a confidence, and the source of its evidence.
 | Finding | What it checks | Source |
 |---|---|---|
 | Rationale | Whether the original request was captured | `user_prompt` events. Counts only. Prompt text is never printed. |
-| Scope | Files written vs files a prompt named or the session read; [numeric and time-zone warnings](#numeric-and-time-zone-changes); [network activity](#network-activity) | File and edit tool events, shell redirection targets, prompt path mentions, file reads, shell read targets, fetch and remote MCP calls |
+| Scope | Files written vs files a prompt named or the session read; [numeric and time-zone warnings](#numeric-and-time-zone-changes); [network activity](#network-activity); [destructive commands](#destructive-commands) | File and edit tool events, shell redirection targets, prompt path mentions, file reads, shell read targets, fetch and remote MCP calls |
 | Validation | Tests and checks run inside the session, with exit codes or the test runner's own summary, and the agent's claims that tests passed | Shell tool calls and their linked results, and the agent's replies. CI is read only with [`--ci-checks`](#check-test-claims-against-ci), and a coverage report only with [`--coverage`](#find-changed-files-no-test-ran). |
 | Stewardship | Human turns, interventions after the agent started, approval decisions, pull requests the session approved or merged | `user_prompt` events, approval requests, recorded permission modes, shell and MCP tool calls |
 | Evidence health | Capture gaps, redaction state, provider limits, and how the session was linked | [`health`](evidence-health.md), [capture matrix](capture-matrix.md), session link |
@@ -107,6 +209,13 @@ and literal-path rules. They only ground a written file. They never add a
 written file or raise confidence. Operands of `grep`, `sed`, `awk`, and other
 tools are not read.
 
+When the hooks recorded what a file read or web fetch returned, Scope adds a
+`Read context:` line, such as `read src/app.py L120-180 sha256:ab12cd34`: the
+path or URL, the line range, `(summary)` for a summarized fetch, and the
+first 8 characters of the content's SHA-256. JSON lists the same lines in
+`facts.reads`. The digest is left out for a sensitive file, a directory
+listing and output that redaction changed.
+
 The session summary in the PR comment counts files read and modified from the
 same evidence: file and edit tool events plus the shell read and write targets
 described here. Its paths are relative to the session working directory, as in
@@ -135,7 +244,9 @@ run relative to baseline), and `not_rerun` (absent from every later run).
 An intermediate pass alone cannot prove a fix.
 
 Use pytest verbose or summary lines, Jest or Vitest result lines, or
-`go test -v`. A captured JUnit XML read can also supply names when the command
+`go test -v`. A Vitest `describe` heading that ends in its test count, such
+as `orbit (2)`, is not a test when the next row is indented under it. A
+captured JUnit XML read can also supply names when the command
 specifies a unique XML path (`--junitxml`, `--junit-xml`, or `--outputFile`).
 Review never opens the report on disk. Compound calls and repeated output
 options still count as possible writers. A mix of XML and console IDs at the
@@ -319,7 +430,8 @@ Stewardship counts turns and decisions. It does not rank or score people.
 An agent with `gh` or an API token can approve or merge a pull request, and the
 forge then shows it as done by the person whose token it used. Stewardship lists
 these calls under `Approvals and merges the session submitted`, with
-`auto-merge`, `as an administrator`, and `failed` when every such call failed.
+`auto-merge`, `as an administrator`, `number not in the call`, and `failed`
+when every such call failed.
 Each one is in `facts.forge_actions`:
 
 | Field | Holds |
@@ -375,6 +487,29 @@ pr=https://github.com/acme/widget/pull/42
 agent-strace review --pr "$pr" \
   --pr-store /evidence/author --pr-store /evidence/tools
 ```
+
+```text
+GitHub acme/widget#42  |  Selected traces only. Missing evidence does not rule out an action.
+Store 1 (complete)  1 sessions read, 0 skipped
+Store 2 (complete)  1 sessions read, 0 skipped
+
+Explicit targets (result describes the tool call)  1
+  [2] 8e1d5b6c4a20/50b8c2b24ab2  2026-12-30T09:59:55+00:00  explicit_target  merge  passed  result_event=aedec7e57148
+
+Unresolved leads for replay  1
+  [2] 8e1d5b6c4a20/dc0ed8f3cff0  2026-12-30T10:00:29+00:00  same_script_assignment  merge  unknown  auto  result_event=6c5458ce1c28
+
+Child replies mentioning the head (inspect manually)  0
+
+Delegated reviews (separate from GitHub approvals)  0
+```
+
+Each row starts with the store number, the session ID and the event ID of
+the call. The second row is `R=acme/widget; gh pr merge 42 -R "$R" --auto`:
+the repository comes from a variable, so it is a lead, not an action. The
+exit code is `2` for a PR or metadata it cannot read, `1` when a store is
+missing, unreadable or had sessions it skipped, and `0` otherwise, even with
+no match.
 
 1. Check that both stores were read. An empty result can mean the acting
    agent recorded elsewhere, capture was off or the target was unavailable.
@@ -468,6 +603,92 @@ script and do not count. A script run through another command, such as
 `uv run x.py` or `xargs`, or read from stdin is not detected. An edit whose
 result says it failed does not count as a write.
 
+### Destructive commands
+
+After an incident, the first questions are which command did it and what came
+right before. Scope lists the destructive commands of the session under
+`Destructive commands the session ran (warning only)`, those that name a
+production target first. [`audit`](commands.md#audit) lists them too, and
+[`watch --rules destructive`](commands.md#watch) warns while the session runs.
+
+| Rule | Commands |
+|---|---|
+| `terraform_destroy` | `terraform destroy`, `terraform apply -destroy`, also with `tofu` and `terragrunt` |
+| `terraform_apply_auto_approve` | `terraform apply -auto-approve` |
+| `kubectl_delete` | `kubectl delete` on a namespace, a persistent volume or a persistent volume claim |
+| `helm_uninstall` | `helm uninstall` and its aliases |
+| `drizzle_push_force` | `drizzle-kit push --force` |
+| `prisma_reset` | `prisma migrate reset`, `prisma db push --force-reset` |
+| `sql_drop_database` | `DROP DATABASE` or `DROP SCHEMA`, `dropdb`, `mysqladmin drop` |
+| `sql_drop_table`, `sql_truncate` | `DROP TABLE`, `TRUNCATE` |
+| `sql_delete_without_where` | `DELETE FROM` without a `WHERE` in the same statement |
+| `rm_home_or_root` | a recursive `rm`, `Remove-Item` or `rd /s` of `/`, `~`, `$HOME`, a home folder or a drive root, or of everything in one |
+| `git_force_push_default_branch` | `git push` to `main` or `master` with `--force`, `--force-with-lease` or `+`, or of all branches with `--force --all` or `--mirror` |
+| `cloud_delete` | the delete commands of `aws`, `gcloud`, `gsutil`, `bq`, `az`, `doctl`, `fly`, `heroku`, `railway`, `wrangler` and `turso`. `aws s3 rm` counts with `--recursive` |
+
+Each one is in `facts.destructive`, up to 200, and `facts.destructive_count` is
+the full count:
+
+| Field | Holds |
+|---|---|
+| `rule` | the rule from the table above |
+| `severity` | `high` when the shell call names a production marker (see below), else `medium` |
+| `session_id`, `event_id` | the shell call |
+| `previous_event_id` | the tool call right before it. `null` for the first one |
+| `asked_for_confirmation` | `{event_id, calls_before}` of the last call to the same program, when that failed because it asked for confirmation and this command skips the question, with a switch such as `--force`, `--yes`, `-y` or `-auto-approve`, the program's own (`--quiet` for `gcloud`, `--confirm` for `heroku`), or `yes \|`. Else `null` |
+| `credential_access` | `{event_id, calls_before}` of the last read of a credential file or search for a token. Else `null` |
+
+`calls_before` is 1 for the call right before and 0 for the same call. Both
+look back 10 calls, as [network activity](#network-activity) does, and a
+credential file is one that check knows. A search is a `grep`, `rg`, `find
+-name` or search tool call whose pattern has a word such as `token`, `secret`
+or `api_key`. A read or search counts whether or not it found anything. The
+text of a command, a marker and a credential are never in the facts.
+
+To tell production from the rest, name your production hosts, contexts and
+variables in `.agent-strace.yaml`. The markers come from the config file in the
+working directory, also with `review --config FILE`:
+
+```yaml
+destructive:
+  production_markers:
+    - prod-db.example.com
+    - 'prod-*'
+    - PROD_DATABASE_URL
+```
+
+A marker matches a whole name anywhere in the shell call, in any letter case:
+`prod` does not match `non-prod` or `prod-eu`. `*` stands for any part of a
+name. Write a variable's name without the `$`. Secret redaction runs before a
+command is stored, so a host inside a connection string with a password is not
+seen. Name the variable that holds it instead. Up to 50 markers are used. A
+list with an item that is not a plain or quoted name is not used at all, and a
+line on stderr says what was left out.
+
+Destructive commands never change Scope's status, confidence or detail, so no
+check result changes. A command is listed whether or not it worked.
+
+Commands are also read inside `bash -c`, `powershell -Command`, `cmd /c`,
+`eval`, `su -c` and `$(...)`, after `sudo`, `npx` and similar runners, `xargs`
+and the `--` of `dotenv`, `doppler run`, `op run` or `aws-vault exec`, and
+through `docker exec`, `kubectl exec` and `ssh`. SQL is read in the arguments
+of a database client, a heredoc or an `echo` piped into it. Text that only
+mentions a command, such as a commit message, does not count, and neither does
+a dry run.
+
+Not detected:
+
+- what a script file, a `make` target or a package script does
+- a command that another wrapper runs, such as `docker run` or `watch`
+- SQL in a file, and SQL that a program such as `python` runs
+- API calls, such as `curl -X DELETE`, and deletes through an MCP tool
+- a force push without a branch in the command, or to a default branch with
+  another name
+- `rm -rf *` after a `cd`
+
+A quoted `~` is a plain name to `rm`, so `rm -rf '~'` is not listed. A
+single-quoted `'$HOME'` is listed, although the shell does not expand it.
+
 ### Files changed with no recorded write
 
 Hooks record the [git working tree](commands.md#recorded-working-tree) when a
@@ -490,7 +711,8 @@ Agents add packages nobody asked for, and a name can be one that does not exist
 or that someone else registered. Scope lists the packages the session's install
 commands name under `Packages the session installed`, with `not named in a
 prompt` when no earlier prompt has the name, `from HOST` when the package does
-not come from the default registry, and `failed` when every install of it
+not come from the default registry, `from an unknown source` when the command
+sets a source review cannot read, and `failed` when every install of it
 failed. Each one is in `facts.installed_packages`:
 
 | Field | Holds |
@@ -528,6 +750,11 @@ Lockfiles changed without a manifest: api/uv.lock
 New kind of lockfile: pnpm-lock.yaml (the base has package-lock.json)
 New package sources: npm.corp.example in .npmrc
 ```
+
+A fifth line, `Manifests not compared`, names each manifest in `unread` with
+its reason. An added or changed package that does not come from the default
+registry adds `from HOST` or `from an unknown source`, and a move to another
+section adds `in NEW_SECTION, was in OLD_SECTION`.
 
 `facts.dependencies` holds these lists, each with at most 200 items:
 
@@ -619,7 +846,10 @@ or detail, and never fails the review gate, even when high-severity alerts are
 present.
 
 To mark expected hosts, set `review.network.allow` in `.agent-strace.yaml` (see
-[Threshold](#threshold)):
+[Threshold](#threshold)). Without it, every host has `expected: false` and is
+in `unexpected_hosts`. An entry is a host name, an IP address or `*.` and a
+domain: `*.corp.example` matches `mcp.corp.example` but not `corp.example`
+itself, so list both when you need both.
 
 ```yaml
 review:
@@ -634,8 +864,10 @@ Detected:
 - fetch tool calls (such as `WebFetch`, `fetch`, and similar URL-taking tools)
 - remote MCP servers (HTTP, SSE, or WebSocket URLs recorded in session start or
   MCP tool metadata, or in a bounded `.mcp.json` at the review checkout root)
-- shell network and upload commands: `curl`, `wget`, `http`, `nc`, `ssh`, `scp`,
-  `rsync`, `gh api`, `gh gist create`, and non-origin `git push` or `git remote add`
+- shell network and upload commands: `curl`, `wget`, `http` and `https`
+  (HTTPie), `nc`, `ncat`, `netcat`, `ssh`, `scp`, `rsync`, `gh api`,
+  `gh gist create`, and `git push`, `git remote add` and `git remote set-url`
+  to a host other than that of `origin`
 
 Not detected:
 
@@ -670,6 +902,46 @@ made by a script or another program, such as `python` or `git checkout`, a folde
 that is copied or moved into place as a whole, and the removal of a folder
 further up, such as `.github` or `~/.config`, which other tools share.
 
+### Commands that count as tests and checks
+
+Validation maps each command to one of these fixed labels, as a test run or a
+check. Claims that tests passed are compared with test runs only. A
+suppression is matched with a failing check, and a test skip with a failing
+test run. A command is read after environment assignments such as `CI=1` and
+after the wrappers that [`lint`](commands.md#lint) reads in front of a runner,
+with their options: `uv run`, `poetry run`, `pipenv run`, `hatch run`,
+`pdm run`, `rye run`, `bundle exec`, `npx`, `bunx`, `pnpm exec`, `yarn exec`,
+`env`, `time`, `command`, `exec`, `nice`, `nohup`, `sudo`, `stdbuf`,
+`xvfb-run` and `timeout DURATION`, and after `xcrun`. So
+`timeout 600 pytest`, `sudo -u ci env CI=1 pytest` and
+`uv run --with pytest-cov pytest` are `pytest` runs. A command path such as
+`/usr/bin/pytest`, `.venv/bin/pytest` or `./node_modules/.bin/jest` counts by
+its last part. A call that is one `bash -c SCRIPT` command (or `-lc`, also
+for `sh`, `zsh`, `dash`, `ksh` and `fish`), also behind a wrapper, is read as
+its script, since the shell exits with the script's status:
+`bash -lc 'cd api && pytest'` is read as `cd api && pytest`. A script in a
+script is read up to three deep. A `cd` in a script does not move the shell
+for later calls.
+
+| Kind | Labels |
+|---|---|
+| Test | `pytest` (also `py.test` and `python -m pytest`), `unittest` (`python -m unittest`), `tox`, `nox`, `go test`, `cargo test`, `cargo nextest`, `npm test`, `pnpm test`, `yarn test` (each also as `run test`), `bun test`, `deno test`, `jest`, `vitest`, `mocha`, `rspec`, `phpunit`, `mvn test`, `mvn verify`, `gradle test` (also `gradlew test`, as in `./gradlew test`), `dotnet test`, `swift test`, `mix test`, `make test`, `xcodebuild test` (also `test-without-building`) |
+| Check | `ruff`, `flake8`, `pylint`, `mypy`, `pyright`, `black --check`, `eslint`, `tsc`, `prettier --check`, `golangci-lint`, `go vet`, `go build`, `cargo clippy`, `cargo check`, `cargo build`, `npm run lint`, `npm run typecheck`, `npm run build`, `pnpm lint`, `pnpm build`, `yarn lint`, `yarn build`, `make lint`, `make check`, `shellcheck`, `dotnet build`, `swift build`, `xcodebuild build` (also `build-for-testing`), `xcodebuild analyze` |
+
+`xcodebuild` takes its actions anywhere among its options, so each word is
+read as a possible action, except the value of an option, as in
+`-scheme test`. A command that builds and tests counts as `xcodebuild test`.
+`clean` and `archive` do not count, and neither does a command that only
+prints, such as `xcodebuild -list`, `xcodebuild -showBuildSettings` or
+`swift build --show-bin-path`. Any other command is not a test run, such as
+`./scripts/test.sh` or `bash scripts/test.sh`: what a script file runs is not
+read. Neither is a runner after `!`, which turns its exit status around,
+`command -v pytest`, which only looks it up, `sudo -l pytest`,
+`sudo -b pytest` or `env --help pytest`, whose status is not the runner's,
+`timeout pytest` with no duration, or a runner behind `xargs` or `watch`,
+which can run it more than once. A session that runs only such commands has
+a `missing` validation, which fails the default threshold.
+
 ### A passing retry ran fewer tests
 
 When a failed command passes on retry with a smaller test count, Validation
@@ -690,7 +962,9 @@ calls must match in recorded agent, command, tool arguments and working
 directory. Each needs a single linked result with a recorded status and a
 matching, complete `unittest`, `pytest`, Jest, Vitest or `bun test` summary.
 Only simple invocations with fixed options such as `pytest -q`,
-`pytest tests --cov` or `python3 -m unittest discover -v` qualify.
+`pytest tests --cov` or `python3 -m unittest discover -v` qualify, also
+behind a wrapper with no option or assignment, such as
+`timeout 600 pytest -q` or `nohup pytest`.
 Pipelines, failed coverage thresholds, changing selections
 such as `pytest --lf` or `vitest related`, recorded `PYTEST_ADDOPTS` and
 pytest's `run-last-failure` message are excluded. The comparison accepts
@@ -804,6 +1078,16 @@ guessed. Silence is not evidence of no numeric change. Paths outside the session
 working directory are excluded. Line locations refer to recorded edits, not
 necessarily the final checkout. Type switches are recognized within the same
 diff hunk; lexical hints may match strings or trailing comments.
+
+The rule labels are `rounding` (such as `round(`, `quantize(` or `toFixed(`),
+`number-type` (a switch between `Decimal` and `float`, `BigDecimal` and
+`double`, or `NUMERIC` and `FLOAT` in SQL, and `parseFloat(` or `Number("`
+in JavaScript and TypeScript), `scale` (a multiplication or division by a
+power of ten next to a conversion) and `time-zone` (such as
+`datetime.utcnow()`, `ZoneInfo`, `TZ=` or a date string without an offset).
+Text output shows them as `Numeric/time-zone changes (warning only):
+calc.py:11-11 (number-type), calc.py:12-12 (scale)`. An added line that
+starts with a comment is skipped.
 
 To restrict the warnings to selected code, set case-sensitive path globs in
 `.agent-strace.yaml` (omitting the list or using an empty list checks all
@@ -989,7 +1273,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.162.0
+      - uses: Siddhant-K-code/agent-trace@v0.165.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-ci-checks: "true"
@@ -1038,7 +1322,9 @@ Validation       partial       medium
   first tries to fetch that commit from `origin` with depth 1, which marks the
   clone as shallow.
 
-JSON has the answer in `facts.code_state`, with the first 50 changed paths.
+JSON has the answer in `facts.code_state`: `result`, the `commit` compared,
+and `runs`, the `label`, `result` and any `reason` of each check's last run. For
+`changed` it adds `changed`, the first 50 changed paths, and `changed_count`.
 Sensitive files are counted there, not named. So are files outside the pull
 request: `not_in_commit` for tested files that the commit does not have, when
 there are any, and `other_files` for the rest. When no check has a recorded state, nothing is added.
@@ -1199,7 +1485,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: coverage
-      - uses: Siddhant-K-code/agent-trace@v0.162.0
+      - uses: Siddhant-K-code/agent-trace@v0.165.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-coverage: coverage.json
@@ -1469,7 +1755,7 @@ threshold and fail on the `review-evidence` output, which is `linked` only
 when every reviewed session, checkpoint or note has a strong link:
 
 ```yaml
-      - uses: Siddhant-K-code/agent-trace@v0.162.0
+      - uses: Siddhant-K-code/agent-trace@v0.165.0
         id: agent-review
         with:
           review-strict-links: "true"
@@ -1492,7 +1778,9 @@ on. `review` and `pr-comment --review`:
   the pull request cannot be read, stderr says so and sessions are linked by
   [the files it changes](#the-prs-changed-files), never by the queue branch.
   The queue branch cannot confirm a recorded branch, so a session recorded on
-  any branch is then `file_overlap_unverified`.
+  any branch is then `file_overlap_unverified`. `pr-comment --dry-run` sends
+  no request, so it links sessions the same way, and stderr says the head
+  branch was not read in a dry run.
 - without `--commits`, read the changed files from the event's
   `merge_group.base_sha...head_sha`: this pull request's changes, not those of
   the pull requests ahead of it in the queue. Both commits must be in the
@@ -1535,7 +1823,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.162.0
+      - uses: Siddhant-K-code/agent-trace@v0.165.0
         with:
           # Empty on merge_group, where the Action reads the range from the event.
           review-commits: ${{ github.base_ref && format('origin/{0}..HEAD', github.base_ref) || '' }}
@@ -1584,9 +1872,44 @@ review:
 `.agent-strace.yml` and `.agent-strace.json` also work. `--fail-on`,
 `--min-confidence`, `--findings`, and `--config` override the file.
 
+For example, to fail the PR from [the local example](#review-an-agent-pr-locally)
+when its scope or validation is only `partial`:
+
+```bash
+agent-strace review --commits origin/main..HEAD \
+  --fail-on missing,partial --findings scope,validation
+```
+
+```text
+Reviewability: fail
+Branch:    feature/subtract
+Session:   3f9c2a71b0d4 (session git branch matches the PR branch)
+Evidence:  linked
+Threshold: fails on partial or missing at medium or higher confidence for scope, validation (flags)
+
+Rationale        present       high
+...
+Scope            partial       medium   FAIL
+...
+Validation       partial       medium   FAIL
+...
+```
+
+It exits `1`. The `Threshold:` line says where the threshold came from:
+`default`, the config file, `flags`, or the file and `+ flags`. JSON has the
+same in `threshold.source` and lists the failing findings in `failing`.
+
+In the [GitHub Action](#github-action), set `review-fail-on` and
+`review-min-confidence`, or commit the `review` block: the Action has no input
+for `findings`. The [GitLab component](#gitlab-component) takes `fail-on` and
+`min-confidence`, and `--findings` in `args`. In any other CI, pass the flags
+to `review`.
+
 The config fails closed. An empty or null value, an empty list, an unknown key,
 a nested mapping other than `review.numeric` or `review.network`, or any
-unsupported YAML is an error (exit `2`). The optional `review.numeric.paths`
+unsupported YAML is an error (exit `2`). So is a YAML file that holds, anywhere,
+U+000B, U+000C, U+001C to U+001E, NEL, U+2028 or U+2029: lines end only at
+CRLF, CR or LF, as in YAML. The optional `review.numeric.paths`
 accepts an empty list to check all supported paths, and `review.network.allow`
 accepts an empty list when no allowlist is set. Quote wildcard entries such as
 `"*.corp.example"` in YAML because an unquoted `*` starts a YAML alias. Only
@@ -1594,6 +1917,45 @@ the literal value `none`, on its own, turns failures off.
 
 Exit codes: `0` pass, `1` threshold, cognitive debt or disclosure check
 failed, `2` bad config or unknown session.
+
+## JSON output
+
+`review --format json` prints one object with `schema_version` 1. The MCP
+`review` tool returns the same object.
+
+| Key | Holds |
+|---|---|
+| `result`, `review_result` | `pass` or `fail`. `review_result` is the findings alone, and `result` also counts the cognitive debt and disclosure checks. |
+| `branch` | the branch sessions were linked by, or `null` |
+| `evidence` | `linked`, `weak` or `none`; see [evidence](#evidence) |
+| `sessions` | each linked session's `session_id` and `link` |
+| `strict_links`, `refused_sessions` | only with [`--strict-links`](#strict-links) |
+| `threshold` | `fail_on`, `min_confidence`, `findings` and `source` |
+| `failing` | the names of the findings that fail the threshold |
+| `findings` | the five findings in a fixed order, each with `name` (`rationale`, `scope`, `validation`, `stewardship` or `evidence`), `status`, `confidence`, `source`, `detail` and `facts` |
+| `external` | with `--commits`, `--otel-logs` or `--agent-trace-records`, the [external evidence](evidence-health.md#external-evidence) |
+| `disclosure` | with the [disclosure check](#disclosure) on |
+| `artifacts` | with `--evidence-packet`, `--cognitive-debt`, `--cognitive-debt-mode check` or `--artifact-url` |
+| `note` | with `--from-note`, the [review note](#review-notes) lookup |
+| `delegated_reviews` | [recommendations from delegated reviewers](#recommendations-from-delegated-reviewers), when there are any |
+| `checkpoint_signatures` | with `--entire`, the [checkpoint signatures](#checkpoint-signatures) |
+
+Each finding always has these `facts`, once a session is linked. The sections
+above add the others.
+
+| Finding | Facts |
+|---|---|
+| `rationale` | `sessions`, `sessions_with_request`, `prompts`, `empty_prompts`, `redacted_prompts`, `content_shown` (always `false`) |
+| `scope` | `files_written`, `grounded`, `ungrounded` (the paths under `Not named or read`), `shell_writes` |
+| `validation` | `runs` (every run, in order), `latest` (the last run of each check, with `changed_after`, when there is a run), `shell_commands`, `writes_after_last_run` |
+| `stewardship` | `human_turns`, `interventions` (human turns after the first tool call), `approvals_approved`, `approvals_denied`, `approvals_pending`, `permission_modes` |
+| `evidence` | `sessions` (each with its health `status`, `provider`, `redaction`, `reason_codes` and `limitations`), `link`, `app_generated_prompts` |
+
+A run in `runs` has `label`, `kind` (`test` or `check`), `outcome`
+(`passed`, `failed` or `unknown`), `exit_code`, `outcome_source` and
+`session_id`. With no linked session, none of these is present: `facts` is
+empty, or holds only what `--commits` adds, such as `dependencies` and
+`external`.
 
 ## Disclosure
 
@@ -1765,7 +2127,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.162.0
+      - uses: Siddhant-K-code/agent-trace@v0.165.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           cognitive-debt: auto                   # off on pull_request; false, report, or check
@@ -1899,7 +2261,7 @@ on:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.162.0
+      - uses: Siddhant-K-code/agent-trace@v0.165.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-disclosure: check
@@ -1949,7 +2311,7 @@ permissions:
   pull-requests: write
 
 # ...
-      - uses: Siddhant-K-code/agent-trace@v0.162.0
+      - uses: Siddhant-K-code/agent-trace@v0.165.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           publish-pr-artifact: "true"
@@ -2087,7 +2449,7 @@ workflow:
     - if: $CI_COMMIT_BRANCH
 
 include:
-  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.162.0/templates/agent-review.yml'
+  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.165.0/templates/agent-review.yml'
 ```
 
 Azure Pipelines:
@@ -2179,7 +2541,7 @@ workflow:
     - if: $CI_COMMIT_BRANCH
 
 include:
-  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.162.0/templates/agent-review.yml'
+  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.165.0/templates/agent-review.yml'
     inputs:
       fail-on: missing,partial
 ```
@@ -2237,9 +2599,10 @@ artifact's lifetime, [save a copy during the run](#keeping-the-change-record).
 
 | Field | Holds |
 |---|---|
+| `schema`, `generated_by` | `agent-strace-change-record/v1`, and the `tool`, `version` and `command` that wrote the record |
 | `change` | forge, CI system, repository, pull or merge request ID and URL, source and target branch, head SHA, event and pipeline URL. Read from GitHub Actions, GitLab CI, Bitbucket Pipelines, Azure Pipelines or a Jenkins Gerrit Trigger job. The repository is named as its host names it: `owner/repo` on GitHub, the project path on GitLab, `workspace/repo` on Bitbucket, and on Azure Repos the path before `/_git/` in `BUILD_REPOSITORY_URI` (organization and project) and the repository name. A merge queue run names its pull request but no head SHA, because the queue tests a temporary merge commit. Its source branch is the pull request's head branch that review read to link sessions (see [merge queues](#merge-queues)). When review did not read it, because the API call failed or `--branch` was given, it is the queue's branch, and `limits` says so. A GitLab merge request from a fork is named in the target project, which owns its ID. The branches and head SHA come from the variables in [how sessions are linked](#how-sessions-are-linked), so they match what the review linked: an abbreviated Bitbucket head is expanded, and an Azure pull request build without `SYSTEM_PULLREQUEST_SOURCECOMMITID` names no head SHA rather than its merge commit. Outside CI, only the head SHA. |
 | `agent_involvement` | the linked branch, the evidence state and each linked session: how it was linked and whether that link is strong, where its evidence came from (`trace`, `review_note` or `entire_checkpoint`), the agent, start and end, `driven_by`, its [`tickets`](#tickets), and `source_trace_sha256`. A session from a review note gives the note's commit, match, event count and digests instead; one from Entire gives its checkpoint IDs. With [`--strict-links`](#strict-links), `strict_links` is `true` and `refused_sessions` lists each refused session and its link. |
-| `evidence` | `request`, `scope`, `testing`, `human_oversight` and `evidence_health`, each from one review finding with its status, confidence, source, facts and whether it fails the gate. With [`--ci-checks`](#check-test-claims-against-ci), `testing` holds the CI read on the head commit, and `limits` says CI was read. |
+| `evidence` | `request`, `scope`, `testing`, `human_oversight` and `evidence_health`, each from one review finding: its `finding` name, the `question` it answers, such as `Was the original request captured?`, and its `status`, `confidence`, `source`, `detail`, `facts` and `fails_gate`. With [`--ci-checks`](#check-test-claims-against-ci), `testing` holds the CI read on the head commit, and `limits` says CI was read. |
 | `dependencies` | the [dependency changes](#dependency-changes) of the change, moved here from the facts of `evidence.scope`. `null` when review did not know the change's commits. `name`, `new_version` and `purl` fit a CycloneDX component. Take the exact version from the lockfile when the manifest has a range. |
 | `network` | the [network activity](#network-activity) recorded in the linked sessions (hosts, remote MCP servers, uploads, and high-severity alerts), moved here from the facts of `evidence.scope`. `null` when no network activity was recorded or when the report came from a review note. |
 | `approval` | `recorded: false` and the keys to join the forge's approval on. The forge holds the approval. With `--approvals`, the GitHub pull request's approvals as they were when the record was written: see [approvals](#approvals). |
@@ -2247,6 +2610,29 @@ artifact's lifetime, [save a copy during the run](#keeping-the-change-record).
 | `maps_to` | the criteria the record is evidence toward. It is not an attestation that they are met. |
 | `limits` | what the record does not show, such as a weakly linked session, an author-reported one, an unattributed one or one `--strict-links` refused |
 | `integrity` | `record_sha256` over the record without that field |
+
+On your machine, `agent-strace review --commits origin/main..HEAD
+--change-record change-record.json` writes the record of the
+[local example](#review-an-agent-pr-locally). No CI system is detected there,
+so `head_sha` is the only value in `change`, and `limits` says so. The agent
+ran with `AGENT_STRACE_TICKET=PAY-1432`. Its session reads:
+
+```json
+{
+  "session_id": "3f9c2a71b0d4",
+  "link": "branch",
+  "link_strength": "strong",
+  "evidence_source": "trace",
+  "agent": "claude-code",
+  "started_at": "2026-12-30T09:30:00Z",
+  "ended_at": "2026-12-30T09:45:00Z",
+  "driven_by": "dev@example.com",
+  "tickets": [{"id": "PAY-1432", "source": "env"}],
+  "source_trace_sha256": "sha256:f8e01c9f4798f39cf219b1ed3831fd2141f97e274f615a5f47154200d5048e4a",
+  "entire_checkpoints": null,
+  "review_note": null
+}
+```
 
 `source_trace_sha256` equals the value in that session's evidence packet
 manifest, so the record, the packet and the trace can be matched later. It is
@@ -2332,6 +2718,10 @@ It skips a cancelled run or an empty output. Each rerun gets its own
 directory. Your team controls access and retention there. Save any CI
 reports you need separately. Copying the JSON preserves only the record.
 
+[`export --format changes --change-records DIR`](commands.md#export) lists every
+change merged in a period with the records saved this way, and the ones that
+have none, as JSON lines. `--format changes-csv` writes the same list as CSV.
+
 #### Sign the change record
 
 `integrity.record_sha256` shows that the record is consistent, not who wrote
@@ -2354,7 +2744,7 @@ jobs:
       attestations: write
     steps:
       # ...
-      - uses: Siddhant-K-code/agent-trace@v0.162.0
+      - uses: Siddhant-K-code/agent-trace@v0.165.0
         with:
           review-attest: "true"
 ```
@@ -2893,13 +3283,16 @@ a session imported with `import --entire`.
 ## Sample comment section
 
 Two linked sessions. The second edits a file after the first ran its checks.
-In the PR comment, this section follows `## agent-trace review`, and a
-collapsed **Session details** block with the session table, flags, and replay
-commands follows it.
+In the PR comment, this section follows the `## agent-trace review` heading
+with no heading of its own, and a collapsed **Session details** block with the
+session table, flags, and replay commands follows it. `review --format
+markdown` prints the same section under `## agent-trace reviewability`.
+
+A finding that fails the threshold is marked ❌, with its status in bold and
+`(fails)` after it. Otherwise the mark is ✅ for `present`, 🟡 for `partial`,
+🟠 for `missing` and ⚪ for `inconclusive`.
 
 ```markdown
-### Reviewability
-
 ✅ Check: **pass**. No finding fails the threshold. Threshold fails on `missing` at `medium` or higher confidence (default).
 
 **At a glance.**

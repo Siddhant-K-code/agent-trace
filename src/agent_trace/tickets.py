@@ -30,7 +30,7 @@ import json
 import os
 import re
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -84,7 +84,7 @@ def load_patterns(root: str | Path) -> list[str]:
     if config is None:
         return []
     name, text, is_json = config
-    value = json_section(text, "tickets").get("patterns") if is_json else _yaml_patterns(text)
+    value = json_section(text, "tickets").get("patterns") if is_json else yaml_string_list(text, "tickets", "patterns")
     if value is None:
         return []
     items = [value] if isinstance(value, str) else value
@@ -102,15 +102,15 @@ def load_patterns(root: str | Path) -> list[str]:
     return patterns[:MAX_PATTERNS]
 
 
-def _yaml_patterns(text: str) -> object:
-    """Return ``patterns`` of the ``tickets`` block: None, a string or a list.
+def yaml_string_list(text: str, section: str, key: str) -> object:
+    """Return *key* of the top-level *section* block: None, a string or a list.
 
     False stands for a value in a form this reader does not know.
     """
     value: object = None
     lead: str | None = None
     inside = False
-    for indent, body in yaml_section_lines(text, "tickets"):
+    for indent, body in yaml_section_lines(text, section):
         if lead is None:
             lead = indent
         # The items of a list may have the same indent as its key.
@@ -123,7 +123,7 @@ def _yaml_patterns(text: str) -> object:
             value.append(item)
             continue
         pair = yaml_pair(body) if indent == lead else None
-        inside = pair is not None and pair[0] == "patterns"
+        inside = pair is not None and pair[0] == key
         if pair is not None and inside:
             value = _yaml_value(pair[1])
     return value
@@ -169,12 +169,26 @@ def find_tickets(
 
     *text* can also be several texts. Each is searched on its own.
     """
+    found = _search(patterns, [item for item in ([text] if isinstance(text, str) else text) if item], source)
+    return _tickets(found["ids"], source, f"tickets.patterns: {source}") if found else []
+
+
+def find_ticket_ids(patterns: list[str], texts: Sequence[str], source: str) -> list[list[str]] | None:
+    """Return the ticket IDs *patterns* find in each of *texts*, or None if they could not be searched."""
+    found = _search(patterns, texts, source)
+    if found is None:
+        return None
+    usable = {t["id"] for t in _tickets(found["ids"], source, f"tickets.patterns: {source}")}
+    return [[ticket_id for ticket_id in ids if ticket_id in usable] for ids in found["texts"]]
+
+
+def _search(patterns: list[str], texts: Sequence[str], source: str) -> dict[str, Any] | None:
+    """Return what ticket_match.py writes for *texts*, or None with a line on stderr."""
     # Imported here: hooks load this module for each prompt, few look for IDs.
     import subprocess
 
-    texts = [item for item in ([text] if isinstance(text, str) else text) if item]
     if not texts:
-        return []
+        return {"ids": [], "texts": []}
     request = json.dumps({"patterns": patterns, "texts": texts}).encode("ascii")
     try:
         result = subprocess.run(
@@ -182,16 +196,17 @@ def find_tickets(
             input=request, capture_output=True, timeout=MATCH_TIMEOUT, check=True,
         )
         found = json.loads(result.stdout)
-        ids, errors = found["ids"], found["errors"]
+        errors = found["errors"]
+        found = {"ids": found["ids"], "texts": found["texts"]}
     except subprocess.TimeoutExpired:
         _warn(f"tickets.patterns: stopped looking in the {source} after {MATCH_TIMEOUT:g} seconds")
-        return []
+        return None
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         _warn(f"tickets.patterns: could not look in the {source}")
-        return []
+        return None
     for number, problem in errors:
         _warn(f"tickets.patterns: pattern {number} is not a valid regular expression: {problem}")
-    return _tickets(ids, source, f"tickets.patterns: {source}")
+    return found
 
 
 def _tickets(ids: Iterable[str], source: str, where: str) -> list[dict[str, str]]:

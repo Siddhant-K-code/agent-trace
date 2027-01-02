@@ -6,6 +6,7 @@ import os
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import quote, unquote
@@ -653,6 +654,114 @@ class TestParseCustomRules(unittest.TestCase):
             [("foo", "<foo>"), ("bar", "<bar>")],
         )
 
+    def test_line_break_yaml_does_not_have_keeps_the_later_rules(self):
+        # str.splitlines() ended the line at each of these, so "end:" became a
+        # top-level key that ended the rules list and the secret rule was lost.
+        for code in (0x0B, 0x0C, 0x1C, 0x1D, 0x1E, 0x85, 0x2028, 0x2029):
+            with self.subTest(character=f"U+{code:04X}"):
+                yaml = (
+                    "rules:\n"
+                    "  - pattern: 'acme-[0-9]+'\n"
+                    f"    description: customer IDs{chr(code)}end:\n"
+                    "  - pattern: 'secret-[a-z]+'\n"
+                    "    replacement: '<SECRET>'\n"
+                )
+                rules = _parse_custom_rules(yaml)
+                self.assertEqual(
+                    [(r.pattern.pattern, r.replacement) for r in rules],
+                    [("acme-[0-9]+", "<REDACTED>"), ("secret-[a-z]+", "<SECRET>")],
+                )
+
+    def test_byte_order_mark_before_rules_keeps_them(self):
+        # The mark made "rules:" read as another top-level key, so every
+        # custom rule was dropped.
+        yaml = chr(0xFEFF) + "rules:\r\n  - pattern: 'acme-[0-9]+'\r\n    replacement: '<ACME>'\r\n"
+        self.assertEqual(
+            [(r.pattern.pattern, r.replacement) for r in _parse_custom_rules(yaml)],
+            [("acme-[0-9]+", "<ACME>")],
+        )
+
+    def test_crlf_cr_and_lf_each_end_a_line(self):
+        for end in ("\r\n", "\r", "\n"):
+            with self.subTest(end=repr(end)):
+                yaml = end.join(("rules:", "  - pattern: 'foo'", "    replacement: '<foo>'",
+                                 "settings:", "  pattern: ignored", ""))
+                self.assertEqual(
+                    [(r.pattern.pattern, r.replacement) for r in _parse_custom_rules(yaml)],
+                    [("foo", "<foo>")],
+                )
+
+    def rule(self, value: str, key: str = "pattern") -> AnonymizationRule:
+        """Return the one rule of a file whose *key* is *value*, as written."""
+        text = f"rules:\n  - pattern: {value}\n" if key == "pattern" else (
+            f"rules:\n  - pattern: 'x'\n    {key}: {value}\n"
+        )
+        [rule] = _parse_custom_rules(text)
+        return rule
+
+    def test_every_pattern_that_matched_before_matches_the_same(self):
+        # main read a value as v.strip().strip('"').strip("'"). Each of these
+        # matched with it; each replaces the same text now. The double-quoted
+        # ones with \\ are the case a YAML decode would change: a file that
+        # matches a backslash writes it as \\ inside double quotes.
+        cases = (
+            (r'"192\.168\.\d+\.\d+"', ["ip 192.168.1.5", "192x168"]),
+            (r"'192\.168\.\d+\.\d+'", ["ip 192.168.1.5"]),
+            (r"192\.168\.\d+\.\d+", ["ip 192.168.1.5"]),
+            (r'"\bacme\b"', ["acme acmes"]),
+            (r"'\bacme\b'", ["acme acmes"]),
+            ('"ACME Corp"', ["ACME Corp staging"]),
+            ("'ACME Corp'", ["ACME Corp staging"]),
+            ("ACME Corp", ["ACME Corp staging"]),
+            (r'"tab\tsep"', ["tab\tsep"]),
+            (r'"caf\u00e9"', ["caf\u00e9 bar"]),
+            (r'"C:\\Users\\[^\\]+"', ["C:\\Users\\alice\\app"]),
+            (r'"\\\\server\\share"', ["\\\\server\\share"]),
+            (r'"D:\\temp"', ["D:\\temp", "D:\temp"]),
+            (r"'C:\\Users'", ["C:\\Users"]),
+            (r'"192\\.168"', ["192\\.168", "192.168"]),
+            (r'"a\"b"', ['say a"b', "a\\b"]),
+            (r'"a\\\"b"', ['a\\"b']),
+            ("\"it's\"", ["it's"]),
+            ("'it's'", ["it's"]),
+            ("\"'quoted'\"", ["'quoted' and quoted"]),
+            ("'\"quoted\"'", ['"quoted"']),
+            ("''x''", ["x"]),
+            ("'''x'''", ["x"]),
+            # Not one quoted string, so read as before: an unescaped quote
+            # inside double quotes, and a lone quote inside single quotes.
+            ('""x""', ["x", '"x"']),
+            ("'a''b'c'", ["a''b'c", "a'b'c"]),
+            ('"acme" # note', ['acme" # note']),
+            ('"x" "y"', ['x" "y']),
+        )
+        for value, texts in cases:
+            with self.subTest(value=value):
+                before = re.compile(value.strip().strip('"').strip("'"))
+                now = self.rule(value).pattern
+                self.assertTrue(any(before.search(text) for text in texts))
+                for text in texts:
+                    self.assertEqual(now.sub("<X>", text), before.sub("<X>", text))
+
+    def test_quoted_values_read_as_yaml_reads_them(self):
+        # main kept \" and '' as written: a pattern that ends with \" was not
+        # a valid regular expression, and '' matched two quotes.
+        self.assertEqual(self.rule(r'"\"quoted\""').pattern.pattern, '"quoted"')
+        self.assertEqual(self.rule(r'"a\"b"').pattern.pattern, 'a"b')
+        self.assertEqual(self.rule("'O''Brien'").pattern.pattern, "O'Brien")
+        self.assertEqual(self.rule(r'"<a \"b\">"', "replacement").replacement, '<a "b">')
+        self.assertEqual(self.rule("'<O''Brien>'", "replacement").replacement, "<O'Brien>")
+        self.assertEqual(self.rule(r'"say \"hi\""', "description").description, 'say "hi"')
+
+    def test_backslashes_in_double_quotes_are_read_as_written(self):
+        # YAML reads "\\" as one backslash. Files that work today write a
+        # regular expression verbatim, so \\ stays two backslashes: single
+        # quotes, as the docs recommend, are read the same by YAML and here.
+        self.assertEqual(self.rule(r'"192\\.168\\.\d+"').pattern.pattern, r"192\\.168\\.\d+")
+        self.assertEqual(self.rule(r'"\\"').pattern.pattern, r"\\")
+        self.assertEqual(self.rule(r"'192\.168\.\d+\.\d+'").pattern.pattern, r"192\.168\.\d+\.\d+")
+        self.assertEqual(self.rule(r'"\\g<0>"', "replacement").replacement, r"\\g<0>")
+
     def test_rules_only_file_parses_all_fields(self):
         yaml = (
             "# custom rules\n"
@@ -1053,6 +1162,143 @@ class TestAnonymizeCLIFlag(unittest.TestCase):
             sys.stdout = old_stdout
             sys.stderr = old_stderr
         self.assertIn("--anonymize", output)
+
+
+# ---------------------------------------------------------------------------
+# Rules files: a named file must be read, and the project file may be absent
+# ---------------------------------------------------------------------------
+
+_PROJECT_RULES = Path(".agent-strace/anonymize.yaml")
+_E_ACUTE = chr(0xE9)
+
+
+class TestRulesFiles(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from agent_trace import cli
+        cls.cli = cli
+        cls.parser = cli.build_parser()
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(tmp.name)
+        self.store = TraceStore(Path(tmp.name) / "store", redact=False)
+        self.meta = _add_session(self.store, [
+            {"tool_name": "Bash", "arguments": {"command": f"echo ACME Corp caf{_E_ACUTE}"}},
+        ])
+
+    def export(self, *flags):
+        """Run export --anonymize and return its exit code, stdout and stderr."""
+        args = self.parser.parse_args([
+            "--trace-dir", str(self.store.base_dir), "export", self.meta.session_id,
+            "--anonymize", *flags,
+        ])
+        out, err = io.StringIO(), io.StringIO()
+        # The anonymizer's default output stream is bound at import time.
+        with redirect_stdout(out), redirect_stderr(err), patch.object(
+            self.cli, "cmd_anonymize_export", lambda args: cmd_anonymize_export(args, out),
+        ):
+            code = self.cli.cmd_export(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def write_project_rules(self, data: bytes) -> None:
+        _PROJECT_RULES.parent.mkdir(exist_ok=True)
+        _PROJECT_RULES.write_bytes(data)
+
+    def test_missing_named_file_is_refused_in_every_format(self):
+        # Before, export used the project file or the built-in rules alone
+        # and exited 0, without a word.
+        self.write_project_rules(b"rules:\n  - pattern: 'ACME Corp'\n    replacement: '<company>'\n")
+        refusal = "Error: cannot read --anonymize-config file missing.yaml: it does not exist\n"
+        for flags in (("--dry-run",), (), ("--format", "ocsf"), ("--format", "atif")):
+            with self.subTest(flags=flags):
+                output = Path("anon.out")
+                code, out, err = self.export(
+                    "--anonymize-config", "missing.yaml", "--output", str(output), *flags,
+                )
+                self.assertEqual((code, out, err), (1, "", refusal))
+                self.assertFalse(output.exists())
+
+    def test_named_file_that_is_not_utf8_is_refused(self):
+        Path("latin1.yaml").write_bytes(b"rules:\n  - pattern: 'caf\xe9'\n")
+        self.assertEqual(self.export("--anonymize-config", "latin1.yaml", "--dry-run"), (
+            1, "", "Error: cannot read --anonymize-config file latin1.yaml: it is not UTF-8 text\n",
+        ))
+
+    def test_named_file_without_a_usable_rule_is_refused(self):
+        # Before, a typo such as "rule:", or only invalid patterns, exported
+        # with the built-in rules alone.
+        for name, text in (
+            ("typo.yaml", "rule:\n  - pattern: 'ACME Corp'\n"),
+            ("invalid.yaml", "rules:\n  - pattern: 'ACME[ Corp'\n"),
+        ):
+            with self.subTest(name=name):
+                Path(name).write_text(text, encoding="utf-8")
+                self.assertEqual(self.export("--anonymize-config", name, "--output", "anon.out"), (
+                    1, "", f"Error: cannot use --anonymize-config file {name}: "
+                    "it holds no rule with a valid pattern\n",
+                ))
+                self.assertFalse(Path("anon.out").exists())
+
+    def test_named_file_without_anonymize_is_refused(self):
+        # Before, export wrote the session as recorded, not anonymized.
+        Path("rules.yaml").write_text("rules:\n  - pattern: 'ACME Corp'\n", encoding="utf-8")
+        args = self.parser.parse_args([
+            "--trace-dir", str(self.store.base_dir), "export", self.meta.session_id,
+            "--anonymize-config", "rules.yaml", "--output", "out.json",
+        ])
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = self.cli.cmd_export(args)
+        self.assertEqual(
+            (code, out.getvalue(), err.getvalue()),
+            (1, "", "--anonymize-config requires --anonymize\n"),
+        )
+        self.assertFalse(Path("out.json").exists())
+
+    def test_project_file_that_is_not_utf8_warns_once(self):
+        # Before, the project rules were dropped without a message.
+        self.write_project_rules(b"rules:\n  - pattern: 'caf\xe9'\n    replacement: '<cafe>'\n")
+        warning = (
+            f"Warning: cannot read {_PROJECT_RULES}: it is not UTF-8 text; "
+            "its custom rules were not applied\n"
+        )
+        for flags in (("--dry-run",), ("--format", "ocsf", "--output", "anon.ocsf")):
+            with self.subTest(flags=flags):
+                code, out, err = self.export(*flags)
+                self.assertEqual(code, 0)
+                # Once, though the events and the metadata are anonymized apart.
+                self.assertTrue(err.startswith(warning), err)
+                self.assertEqual(err.count("Warning:"), 1)
+                self.assertNotIn("custom:", out)
+
+    def test_absent_project_file_does_not_warn(self):
+        code, out, err = self.export("--dry-run")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("Anonymizing session", out)
+
+    def test_rules_are_utf8_with_or_without_a_bom_whatever_the_locale(self):
+        # read_text() used the locale's encoding, the ANSI code page on
+        # Windows before Python 3.15, and kept a byte order mark.
+        rules = f"rules:\n  - pattern: 'caf{_E_ACUTE}'\n    replacement: '<cafe>'\n"
+        locale = patch("io.text_encoding", lambda encoding, *args: encoding or "cp1252")
+        for encoding in ("utf-8", "utf-8-sig"):
+            with self.subTest(encoding=encoding):
+                Path("rules.yaml").write_bytes(rules.encode(encoding))
+                with locale:
+                    code, out, err = self.export("--anonymize-config", "rules.yaml", "--dry-run")
+                self.assertEqual((code, err), (0, ""))
+                self.assertIn(f"  1 custom: caf{_E_ACUTE}\n", out)
+
+    def test_named_file_is_read_before_the_project_file(self):
+        self.write_project_rules(b"rules:\n  - pattern: 'ACME Corp'\n    replacement: '<company>'\n")
+        Path("rules.yaml").write_text("rules:\n  - pattern: 'echo'\n", encoding="utf-8")
+        code, out, err = self.export("--anonymize-config", "rules.yaml", "--dry-run")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("  1 custom: echo\n", out)
+        self.assertNotIn("ACME", out)
 
 
 if __name__ == "__main__":

@@ -31,7 +31,7 @@ from .html_view import (
 )
 from .event_data import app_generated_prompt
 from .models import SessionMeta, TraceEvent
-from .pr_comment import _duration, _safe_code_text
+from .pr_comment import _code_span, _duration
 from .session_outcome import tool_result_status
 from .session_paths import is_shell_call
 
@@ -70,14 +70,17 @@ class _Session:
 
 
 def _code(text: object) -> str:
-    # A `|` ends a table cell even inside a code span; GFM unescapes `\|` there.
-    escaped = _safe_code_text(text).replace("|", "\\|")
-    return f"`{escaped}`"
+    return _code_span(text)
+
+
+def _code_cell(text: object) -> str:
+    """A code span for a table cell, where a `|` would end the cell."""
+    return _code_span(text, table=True)
 
 
 def _step_name(step: Step) -> str:
     fixed = _FIXED_NAMES.get(step.kind)
-    return fixed if fixed else _code(step.name)
+    return fixed if fixed else _code_cell(step.name)
 
 
 def _usable(events: Sequence[TraceEvent]) -> bool:
@@ -202,7 +205,7 @@ def _failures(sessions: list[_Session]) -> list[str]:
             result = "**Still failing**"
         cells = [_step_name(step)]
         if many:
-            cells.append(_code(session.session_id))
+            cells.append(_code_cell(session.session_id))
         cells.extend([
             _turn_number(session.view, step),
             session.clock(step.start, seconds=True),
@@ -272,7 +275,7 @@ def _cell(text: str) -> str:
 
 def _mix(steps: Sequence[Step], limit: int = 3) -> str:
     counts = Counter(step.name for step in steps)
-    return ", ".join(f"{_code(name)} {count}" for name, count in counts.most_common(limit))
+    return ", ".join(f"{_code_cell(name)} {count}" for name, count in counts.most_common(limit))
 
 
 def _glance(sessions: list[_Session]) -> list[str]:
@@ -343,7 +346,7 @@ def _time(sessions: list[_Session]) -> list[str]:
         "|---|" + ("---|" if many else "") + "---:|---:|",
     ])
     for session, step in slow:
-        cells = [_step_name(step)] + ([_code(session.session_id)] if many else [])
+        cells = [_step_name(step)] + ([_code_cell(session.session_id)] if many else [])
         cells.extend([_turn_number(session.view, step), fmt_duration(step.duration)])
         body.append("| " + " | ".join(cells) + " |")
     counts = Counter(step.name for step in calls)

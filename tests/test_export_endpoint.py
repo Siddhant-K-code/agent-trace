@@ -31,6 +31,7 @@ from unittest.mock import MagicMock, patch
 import agent_trace
 from agent_trace import http_post, otlp, watch
 from agent_trace.otlp_proto import PROTOCOL_ENV_VARS, encode_trace_request
+from agent_trace.anonymize import cmd_anonymize_export
 from agent_trace.cli import build_parser, cmd_export
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.store import TraceStore
@@ -1378,6 +1379,43 @@ class TestExportAnonymizeRefusal(_CollectorCase):
         self.assertEqual(code, 0, err)
         with open(out, encoding="utf-8") as f:
             self.assertEqual(json.load(f)["meta"]["session_id"], self.session_id)
+        self.assertEqual(self.collector.received(), [])
+
+    def test_formats_it_cannot_write_refuse_it_before_anything_is_written(self):
+        # main wrote the anonymized JSON document for csv, ndjson, otlp,
+        # otlp-genai, temporal and eu-ai-act, to --output or to
+        # session-<id>-anon.json, whatever --format asked for.
+        out = os.path.join(self.cwd, "anon.out")
+        needs = {"task": ("--commits", "HEAD~1..HEAD")}
+        for fmt in (
+            "csv", "ndjson", "otlp", "otlp-genai", "temporal", "eu-ai-act",
+            "aw-session", "autofa", "task", "changes", "changes-csv",
+        ):
+            line = f"--anonymize is not used with --format {fmt}; use --format json, ocsf or atif"
+            with self.subTest(format=fmt):
+                for flags in ((), ("--dry-run",), ("--output", out), ("--dry-run", "--output", out)):
+                    with self.subTest(flags=flags):
+                        self.assertRefused(["--format", fmt, *needs.get(fmt, ()), "--anonymize", *flags], line)
+                        self.assertEqual(os.listdir(self.cwd), [])
+
+    def test_formats_it_writes_still_take_it(self):
+        summary = io.StringIO()
+        # The anonymizer's default output stream is bound at import time.
+        anonymizer = patch(
+            "agent_trace.cli.cmd_anonymize_export", lambda args: cmd_anonymize_export(args, summary),
+        )
+        for fmt, written in (("json", "anon.json"), ("ocsf", "anon.ocsf"), ("atif", "anon.atif.jsonl")):
+            with self.subTest(format=fmt), anonymizer:
+                out = os.path.join(self.cwd, written)
+                code, _, err = self.export("--format", fmt, "--anonymize", "--output", out)
+                self.assertEqual(code, 0, err)
+                self.assertTrue(os.path.getsize(out))
+                summary.seek(0)
+                summary.truncate()
+                code, _, err = self.export("--format", fmt, "--anonymize", "--dry-run")
+                self.assertEqual((code, err), (0, ""))
+                self.assertTrue(summary.getvalue().startswith("Anonymizing session "))
+        self.assertEqual(sorted(os.listdir(self.cwd)), ["anon.atif.jsonl", "anon.json", "anon.ocsf"])
         self.assertEqual(self.collector.received(), [])
 
 

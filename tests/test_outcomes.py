@@ -79,7 +79,10 @@ class OutcomesCase(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(text.encode("utf-8"))
         self.git("add", "-A")
-        self.git("commit", "-q", "-m", message, when=when)
+        # From a file: Linux takes no argument over 128 KB, and one test has a longer message.
+        message_file = self.root / "message.txt"
+        message_file.write_bytes(message.encode("utf-8"))
+        self.git("commit", "-q", "-F", str(message_file), when=when)
         return self.git("rev-parse", "HEAD")
 
     def session(self, *writes, start=START, cwd=None):
@@ -316,6 +319,45 @@ class TestWhoseChange(OutcomesCase):
             "days_after_merge": 1.0, "lines": 1, "by_session": True,
         }])
 
+    def test_a_fix_of_its_own_line_next_to_a_line_someone_else_adds(self):
+        self.session(
+            ("app.py", {"content": _text(LINES)}, 1),
+            ("app.py", {"old_string": LINES[1], "new_string": "    amount = 1"}, DAY),
+        )
+        self.commit("feat: total (#7)", START + 60, {"app.py": _text(LINES)})
+        # Someone else adds the line below in the same commit, so git gives both one hunk.
+        self.commit("fix: start at one (#9)", START + DAY + 60, {
+            "app.py": _text([LINES[0], "    amount = 1", "    log.debug('start')", *LINES[2:]]),
+        })
+        found = self.outcome()
+        self.assertOutcome(found, "untouched", 5)
+        self.assertEqual([(change["lines"], change["by_session"]) for change in found.changes], [(1, True)])
+
+    def test_a_blank_line_in_the_sessions_own_change(self):
+        self.session(
+            ("app.py", {"content": _text(LINES)}, 1),
+            ("app.py", {"old_string": LINES[1], "new_string": "    amount = 1\n"}, DAY),
+        )
+        self.commit("feat: total (#7)", START + 60, {"app.py": _text(LINES)})
+        self.commit("fix: start at one (#9)", START + DAY + 60, {
+            "app.py": _text([LINES[0], "    amount = 1", "", *LINES[2:]]),
+        })
+        self.assertEqual(
+            [(change["lines"], change["by_session"]) for change in self.outcome().changes], [(1, True)],
+        )
+
+    def test_someone_elses_fix_that_puts_in_a_line_the_session_has_elsewhere(self):
+        self.session(
+            ("app.py", {"content": _text(LINES)}, 1),
+            # On a branch that never merges.
+            ("app.py", {"old_string": LINES[1], "new_string": "    amount = 2"}, DAY),
+        )
+        self.commit("feat: total (#7)", START + 60, {"app.py": _text(LINES)})
+        self.commit("fix: return early (#9)", START + 2 * DAY, {"app.py": self.changed(1, LINES[4])})
+        found = self.outcome()
+        self.assertOutcome(found, "fixed", 5, 1, 1)
+        self.assertEqual([(change["lines"], change["by_session"]) for change in found.changes], [(1, False)])
+
     def test_the_session_and_someone_else_change_lines_in_one_commit(self):
         self.session(
             ("app.py", {"content": _text(LINES)}, 1),
@@ -330,6 +372,18 @@ class TestWhoseChange(OutcomesCase):
         self.assertEqual(
             [(change["lines"], change["by_session"]) for change in found.changes], [(1, False), (1, True)],
         )
+
+    def test_someone_elses_fix_of_a_line_the_session_edited_again(self):
+        self.session(
+            ("app.py", {"content": _text(LINES)}, 1),
+            # A day after the merge the session tries another start, on a branch that never merges.
+            ("app.py", {"old_string": LINES[1], "new_string": "    amount = 2"}, DAY),
+        )
+        self.commit("feat: total (#7)", START + 60, {"app.py": _text(LINES)})
+        self.commit("fix: start at one (#9)", START + 2 * DAY, {"app.py": self.changed(1, "    amount = 1")})
+        found = self.outcome()
+        self.assertOutcome(found, "fixed", 5, 1, 1)
+        self.assertEqual([(change["lines"], change["by_session"]) for change in found.changes], [(1, False)])
 
     def test_a_session_that_reverts_its_own_work(self):
         self.session(
@@ -489,6 +543,97 @@ class TestLinking(OutcomesCase):
 
     def test_a_merge_subject_someone_wrote_is_wording(self):
         self.assertEqual(self.merge("fix: start at one"), "fixed")
+
+    def test_merge_subjects_that_git_and_the_forges_write(self):
+        for message, expected in (
+            ("Merge branch 'bugfix/zero' into 'main'\n\nImprove total", "rewritten"),
+            ("Merge branches 'bugfix/zero' and 'x'\n\nImprove total", "rewritten"),
+            ("Merge remote-tracking branch 'origin/bugfix/zero'\n\nImprove total", "rewritten"),
+            ("Merge tag 'fix-zero'\n\nImprove total", "rewritten"),
+            ("Merge pull request #12 in PROJ/app from bugfix/zero to main\n\nImprove total", "rewritten"),
+            ("Merged in bugfix/zero (pull request #12)\n\nImprove total", "rewritten"),
+            ("Merge fix for the zero case", "fixed"),
+        ):
+            with self.subTest(message=message):
+                self.setUp()
+                self.assertEqual(self.merge(message), expected)
+
+    def test_more_merge_subjects(self):
+        for message, expected in (
+            ("Merge pull request 'Improve total' (#12) from bugfix/zero into main", "rewritten"),
+            ("Merge pull request 'Fix the zero case' (#12) from x into main", "fixed"),
+            ("Merge tags 'hotfix-1' and 'hotfix-2'", "rewritten"),
+            ("Merge commit 'origin/hotfix~1'", "rewritten"),
+            ("Merge tag handling fix", "fixed"),
+            ("Merged in the zero fix", "fixed"),
+        ):
+            with self.subTest(message=message):
+                self.setUp()
+                self.assertEqual(self.merge(message), expected)
+
+    def test_the_subject_bitbucket_gives_a_squash(self):
+        for message, expected in (
+            ("Merged in bugfix/zero (pull request #12)\n\nImprove total", "rewritten"),
+            ("Merged in x (pull request #12)\n\nFix the zero case", "fixed"),
+            ("Merged in the zero fix", "fixed"),
+        ):
+            with self.subTest(message=message):
+                self.setUp()
+                self.write()
+                self.commit("feat: total (#7)", START + 60, {"app.py": _text(LINES)})
+                # One parent: Bitbucket writes the same subject for a squash as for a merge.
+                self.commit(message, START + DAY, {"app.py": self.changed(1, "    amount = 1")})
+                self.assertEqual(self.outcome().outcome, expected)
+
+    def inner_merge(self, message):
+        """Return the outcome when a merge inside the pull request changes the file."""
+        self.write()
+        self.commit("feat: total (#7)", START + 60, {"app.py": _text(LINES)})
+        self.git("checkout", "-q", "-b", "x")
+        self.commit("Add notes", START + 100, {"notes.md": "x\n"})
+        self.git("checkout", "-q", "main")
+        self.commit("Add a guide", START + 200, {"guide.md": "x\n"})
+        self.git("checkout", "-q", "x")
+        # The merge itself changes the file, as one that resolves a conflict does.
+        self.git("merge", "-q", "--no-ff", "--no-commit", "main")
+        self.commit(message, START + 300, {"app.py": self.changed(1, "    amount = 1")})
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "x", "-m", "Merge pull request #9 from o/x", when=START + DAY)
+        return self.outcome().outcome
+
+    def test_a_branch_name_in_a_merge_inside_the_pull_request(self):
+        for message, expected in (
+            ("Merge branch 'main' into bugfix/zero", "rewritten"),
+            ("Merge pull request 'Improve total' (#8) from bugfix/zero into x", "rewritten"),
+            ("Merge main, fix the total", "fixed"),
+        ):
+            with self.subTest(message=message):
+                self.setUp()
+                self.assertEqual(self.inner_merge(message), expected)
+
+    def test_the_title_below_a_merge_inside_the_pull_request(self):
+        for message, expected in (
+            ("Merge pull request #8 from o/x\n\nFix the zero case", "fixed"),
+            ("Merge branch 'x' into 'develop'\n\nFix the zero case\n\nSee merge request g/p!8", "fixed"),
+            ("Merge pull request #8 from o/bugfix-zero\n\nImprove total", "rewritten"),
+        ):
+            with self.subTest(message=message):
+                self.setUp()
+                self.assertEqual(self.inner_merge(message), expected)
+
+    def test_a_long_subject_inside_the_pull_request_takes_linear_time(self):
+        self.write()
+        self.commit("feat: total (#7)", START + 60, {"app.py": _text(LINES)})
+        self.git("checkout", "-q", "-b", "x")
+        # Messages are untrusted, and a search for Gitea's subject at every place in this one is quadratic.
+        self.commit("Merge pull request 'a' (#1) from " * 16000, START + 100, {
+            "app.py": self.changed(1, "    amount = 1"),
+        })
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "x", "-m", "Merge pull request #9 from o/x", when=START + DAY)
+        started = time.perf_counter()
+        self.assertEqual(self.outcome().outcome, "rewritten")
+        self.assertLess(time.perf_counter() - started, 2.0)
 
     def test_a_rebase_merge_in_two_commits(self):
         self.write()
@@ -921,7 +1066,7 @@ class TestHunks(unittest.TestCase):
         hunks = [_Hunk(0, 0, 1, ("new",)), _Hunk(3, 2, 4, ("x",)), _Hunk(6, 0, 7, ("y", "z"))]
         lines = list(enumerate("abcdefg", 1))
         self.assertEqual(
-            _move(lines, hunks), ([(2, "a"), (3, "b"), (5, "e"), (6, "f"), (9, "g")], ["c", "d"]),
+            _move(lines, hunks), ([(2, "a"), (3, "b"), (5, "e"), (6, "f"), (9, "g")], [("c", ("x",)), ("d", ("x",))]),
         )
         self.assertEqual(_move([], hunks), ([], []))
 

@@ -1653,7 +1653,7 @@ def build_cognitive_debt_report(
 
 def _fmt_date(ts: float) -> str:
     import datetime
-    return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+    return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%d")
 
 
 def _fmt_score(score: float | None) -> str:

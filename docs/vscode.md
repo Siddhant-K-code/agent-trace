@@ -11,11 +11,11 @@ The **agent-strace** extension shows live session activity without leaving the e
 
 | Feature | Description |
 |---|---|
-| Status bar | Live cost, tool call count, and active tool name. Click to open the event stream. |
+| Status bar | Live cost, tool call count, and active tool name. Click to open the evidence review. |
 | Gutter annotations | Blue border on files the agent read, amber on files it modified. Inline label shows read/write counts. |
 | Evidence review | Ordered local evidence with capture identity, evidence health, gaps, raw fields, annotations, relationships, and reviewer filters. |
 | Pause button | Stops the agent mid-session via SIGSTOP. Requires `agent-strace watch --agent-pid PID` running in a terminal. |
-| Watchdog status bar | Polls the active session for cost and tool count; updates every 5 seconds (configurable). |
+| Watchdog status bar | Elapsed time against a timeout and cost against a budget, redrawn every 5 seconds (configurable). It reads them from `watchdog_timeout_seconds` (or `max_duration_seconds`) and `watchdog_budget_dollars` (or `max_cost_dollars`) in the session's `meta.json`. `agent-strace` does not write these fields, so the item stays hidden. |
 | Post-mortem viewer | Auto-opens when a session is killed by the watchdog. Shows kill reason, cost at death, and a copyable recovery context. |
 | Session browser | Explorer sidebar tree listing all sessions. Select one to open its evidence review. |
 
@@ -27,7 +27,7 @@ The **agent-strace** extension shows live session activity without leaving the e
 # 1. Install agent-strace
 pip install agent-strace
 
-# 2. Add hooks to Claude Code (one-time)
+# 2. Print the Claude Code hooks and add them to ~/.claude/settings.json (one-time)
 agent-strace setup
 
 # 3. Open your project in VS Code / Cursor
@@ -36,7 +36,7 @@ agent-strace setup
 # 4. Start Claude Code. The status bar item appears immediately.
 ```
 
-The extension activates automatically when a `.agent-traces/` directory exists in the workspace root. No configuration required.
+The extension activates automatically when a `.agent-traces/` directory exists in the workspace root. No configuration required. For other agents, or hooks for every agent at once, see [Setup](setup.md).
 
 ---
 
@@ -46,14 +46,14 @@ All commands are available from the Command Palette (`Cmd/Ctrl+Shift+P`):
 
 | Command | Description |
 |---|---|
-| `agent-trace: Open Live Stream` | Open the live session window |
-| `agent-trace: Open Post-Mortem` | View the watchdog post-mortem for the latest killed session |
+| `agent-trace: Open Live Stream` | Open a window that reads server-sent events from `<agentTrace.collectorEndpoint>/events/stream`. Without an endpoint it asks you to set one. `agent-strace server` does not serve that path, so the window shows no events from it |
+| `agent-trace: View Post-Mortem` | Open the watchdog post-mortem of a session. From the Command Palette it asks for the session ID. In the session browser it is an inline action on a session that has one |
 | `agent-trace: Refresh Session Browser` | Reload the session list in the Explorer sidebar |
-| `agent-trace: Reveal Session` | Jump to a session in the browser |
+| `agent-trace: Reveal Session in Browser` | Reload the session browser. It does not select a session |
 | `agent-trace: Pause Agent` | Send SIGSTOP to the agent process (requires `watch --agent-pid` running) |
 | `agent-trace: Resume Agent` | Send SIGCONT to resume a paused agent (requires `watch` running) |
 | `agent-trace: Open Evidence Review` | Open the review panel for the active or selected session |
-| `agent-trace: Clear Decorations` | Remove all gutter annotations from the editor |
+| `agent-trace: Clear File Decorations` | Remove all gutter annotations from the editor |
 | `agent-trace: Enable Product Telemetry` | Enable anonymous extension usage telemetry |
 | `agent-trace: Disable Product Telemetry` | Opt out and delete the extension's anonymous ID |
 
@@ -67,7 +67,7 @@ The pause button requires `agent-strace watch` running in a separate terminal, w
 # In a separate terminal, start the watcher with the agent's PID
 agent-strace watch --agent-pid "$(pgrep -n claude)"
 
-# Then use the Pause button in the event stream panel,
+# Then use the Pause button in the Agent Trace Review panel,
 # or run: agent-trace: Pause Agent from the command palette
 ```
 
@@ -123,8 +123,8 @@ All settings are under `agentTrace.*` in VS Code settings:
 | Setting | Default | Description |
 |---|---|---|
 | `agentTrace.traceDir` | `.agent-traces` | Path to trace directory, relative to workspace root |
-| `agentTrace.collectorEndpoint` | `""` | Remote collector URL (leave empty for local mode) |
-| `agentTrace.watchdogPollIntervalSeconds` | `5` | How often (in seconds) the status bar polls for cost/tool updates |
+| `agentTrace.collectorEndpoint` | `""` | Collector URL for **Open Live Stream** only. Everything else reads the local trace directory |
+| `agentTrace.watchdogPollIntervalSeconds` | `5` | How often (in seconds) the watchdog status bar redraws elapsed time and cost |
 | `agentTrace.sessionBrowserRefreshInterval` | `5` | How often (in seconds) the session browser refreshes |
 | `agentTrace.showGutterAnnotations` | `true` | Show gutter icons on files the agent read or modified |
 | `agentTrace.showInlineText` | `true` | Show inline read/write counts at the top of agent-touched files |
@@ -153,7 +153,7 @@ PostHog person profiles and GeoIP enrichment are disabled. See
 
 ## Post-mortem viewer
 
-When `agent-strace watch` kills a session, a `watchdog-postmortem.json` is written to the session directory. The extension detects this file and offers to open the post-mortem viewer automatically.
+When `agent-strace watch` kills a session, a `watchdog-postmortem.json` is written to the session directory. The extension detects the new file and opens the post-mortem viewer. It does not open a file that was already there when the extension started; use **View Post-Mortem** for that one.
 
 The viewer shows:
 - Kill reason (timeout, budget, rule)

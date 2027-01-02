@@ -4,7 +4,7 @@ Three ways to capture agent sessions. Pick the one that matches your agent.
 
 For [Amp](amp.md), use the project plugin example to record threads and check one Python test run before a push, or connect the MCP server to read existing traces.
 
-To upgrade later, run `agent-strace update`: it shows what changed and upgrades through uv, pipx or pip, whichever installed it ([update](commands.md#update)).
+To upgrade later, run `agent-strace update`: it shows what changed and upgrades through uv, pipx or pip, whichever installed it ([update](commands.md#update)). See [Upgrade, move or remove](#upgrade-move-or-remove) for the agents that need a step after an upgrade, and for removing the hooks.
 
 ---
 
@@ -13,7 +13,7 @@ To upgrade later, run `agent-strace update`: it shows what changed and upgrades 
 To install capture once per machine for every developer, with metadata-only
 defaults, see [Platform-team install](platform-install.md).
 
-Captures only the lifecycle events each CLI exposes through its hooks, so coverage differs by provider. For example, GitHub Copilot CLI hooks carry no response text, and Claude Code hooks report no token usage. The [capture matrix](capture-matrix.md) lists what Claude Code, Codex, Copilot CLI and the OpenCode plugin capture, their known gaps and the provider version each entry was verified with. Gemini CLI and Cursor (now Grok Build) are not in the matrix; Cursor coverage depends on the native events Grok Build emits.
+Captures only the lifecycle events each CLI exposes through its hooks, so coverage differs by provider. For example, GitHub Copilot CLI hooks carry no response text, and Claude Code hooks report no token usage. The [capture matrix](capture-matrix.md) lists what Claude Code, Codex, Copilot CLI, Copilot cloud agent and the OpenCode plugin capture, their known gaps and the provider version each entry was verified with. Gemini CLI, Cursor (now Grok Build) and the Amp plugin are not in the matrix, so `health` assesses no provider limitations for them ([Agents without an entry](capture-matrix.md#agents-without-an-entry)); Cursor coverage depends on the native events Grok Build emits.
 
 Claude Code users can install the
 [native agent-trace plugin](claude-code-plugin.md) instead of copying hook
@@ -83,13 +83,21 @@ To keep traces somewhere else, set `AGENT_TRACE_DIR` (a relative path resolves a
 
 Traces can contain prompts and tool output, so `.agent-traces/` writes its own `.gitignore` and stays out of git by default. To commit a trace deliberately, use `git add -f`.
 
-Anonymous product telemetry is separate from traces and sends nothing until its one-time notice has been shown. Claude Code, Codex, and Gemini CLI hooks show that notice once, inside the agent's UI at session start; Cursor and GitHub Copilot CLI hooks cannot show it. See [When sending starts](telemetry.md#when-sending-starts).
+Anonymous product telemetry is separate from traces and sends nothing until its one-time notice has been shown. Claude Code, Codex, and Gemini CLI hooks show that notice once, inside the agent's UI at session start; Cursor and GitHub Copilot CLI hooks cannot show it, and the OpenCode and Amp plugins do not. See [When sending starts](telemetry.md#when-sending-starts).
 
 ```bash
 agent-strace list     # list sessions; Tools counts hook tool calls, LLM stays 0 for hooks
 agent-strace replay   # replay the latest
 agent-strace explain  # plain-English summary
 ```
+
+Besides the events, a session start records the setup the session began with, and the start and end both record the git working tree:
+
+- `hook_config`: the hook config files in use, with digests, so `health` can say when they changed since the previous session. Amp sessions have none.
+- `config_inventory`: for Claude Code, Codex and Copilot CLI, the instruction files, skills, plugins and MCP servers, as digests. See [Recorded setup](commands.md#recorded-setup).
+- `working_tree`: in a git repository, the files that differ from `HEAD`, so `health`, `explain` and `review` can list a file that a shell command changed with no file event. Git stops after 1 second at the start and 0.8 seconds at the end. It is not recorded with `--metadata-only` or when `AGENT_STRACE_ENDPOINT` is set. Set `AGENT_STRACE_WORKING_TREE=0` in the agent's environment to turn it off. See [Recorded working tree](commands.md#recorded-working-tree).
+
+No file content is stored. To give sessions ticket IDs, set `AGENT_STRACE_TICKET` or add ticket patterns; see [`list`](commands.md#list). The [trace schema](trace-schema.md#fields-the-hooks-add) lists the other fields the hooks add.
 
 ### Upload sessions across repositories
 
@@ -130,7 +138,7 @@ and the exact fields sent.
 
 ### Global setup
 
-`agent-strace setup --global` writes user-level hooks for every agent at once, so each repository you work in is recorded without its own setup. The hooks record only inside git repositories, into that repository's `.agent-traces/`.
+`agent-strace setup --global` writes user-level hooks for every agent at once, so each repository you work in is recorded without its own setup. The hooks record only inside git repositories, into `.agent-traces/` in the agent's working directory, as other hooks do. An agent started in a subdirectory of the repository writes there, not at the repository root, so run `list`, `health` and `review` from the same directory.
 
 **Save any custom Codex hooks first.** Global setup replaces the user-level `hooks.json` file unless the agent-trace Codex plugin is enabled.
 
@@ -213,6 +221,8 @@ agent-strace setup --cli codex --code-state    # or another agent
 agent-strace setup --global --code-state       # every agent
 ```
 
+The agent-trace plugins for Claude Code, Codex and Copilot CLI do not record code state. Where a Codex or Copilot CLI plugin registers the hooks, setup leaves them as they are and says it did not apply `--code-state`.
+
 When a shell call runs a test or check that `review` recognizes, such as `pytest`, `npm test` or `ruff`, the hook before the call records `code_state` on the `tool_call`:
 
 ```json
@@ -244,7 +254,7 @@ When there is no state to record, `unavailable` holds the reason in place of `ba
 | `timeout` | The capture took longer than 1 second. Git is stopped and the check runs as usual |
 | `not_a_repository` | The check ran outside a git repository |
 | `too_many_files` | More than 1,000 files differ from `base` |
-| `unsupported` | The repository has no commit, has submodules, is a sparse checkout, sets `core.worktree`, has files marked assume-unchanged, or names a command in its own git config that the capture would run, such as a clean filter, or turns on a hook from your config that it would run; the index or another file that the capture copies from `.git` is not a regular file, or they are larger than 256 MB together; git is older than 2.26; the check runs in the background; its directory is missing or not certain, as in `cd $DIR && pytest`; it names a path in another repository, as in `go test -C ../other`; the same command swaps the code and back, as in `git stash && pytest && git stash pop`; or the agent is OpenCode, whose hooks can run after the check starts |
+| `unsupported` | The repository has no commit, has submodules, is a sparse checkout, sets `core.worktree`, has files marked assume-unchanged, or names a command in its own git config that the capture would run, such as a clean filter, or turns on a hook from your config that it would run; the index or another file that the capture copies from `.git` is not a regular file, or they are larger than 256 MB together; git is older than 2.26; the check runs in the background; its directory is missing or not certain, as in `cd $DIR && pytest`; it names a path in another repository, as in `go test -C ../other` or `env -C ../other pytest`; the same command swaps the code and back, as in `git stash && pytest && git stash pop`; or the agent is OpenCode, whose hooks can run after the check starts |
 | `git_error` | Git is missing or failed |
 
 Each check pays for two captures, so the agent waits up to about 2 seconds longer. `duration_ms` shows the time each one took.
@@ -382,7 +392,7 @@ Needs review: SubagentStart, SubagentStop, SessionEnd, PostModelRequest
 
 Setup also prints the JSON shown below.
 
-If `$CODEX_HOME/config.toml` enables the [agent-trace Codex plugin](codex-plugin.md), setup does not write `hooks.json`. The plugin already registers these hooks, and Codex would record every event twice. Setup names the plugin and prints the `codex plugin remove` command to run if you want manual hooks instead. While the plugin is enabled, setup does not apply `--redact` or `--no-redact` to Codex and says so. To use either flag, remove the plugin first. `--cli all` does the same. See [Duplicate hook avoidance](codex-plugin.md#duplicate-hook-avoidance).
+If `$CODEX_HOME/config.toml` enables the [agent-trace Codex plugin](codex-plugin.md), setup does not write `hooks.json`. The plugin already registers these hooks, and Codex would record every event twice. Setup names the plugin and prints the `codex plugin remove` command to run if you want manual hooks instead. While the plugin is enabled, setup does not apply `--redact`, `--no-redact` or `--code-state` to Codex and says so, as in `Did not apply --code-state to Codex. The plugin hooks do not record code state.` To use one of these flags, remove the plugin first. `--cli all` does the same. See [Duplicate hook avoidance](codex-plugin.md#duplicate-hook-avoidance).
 
 As in Codex, a set `CODEX_HOME` must name an existing directory, and `~` in its value is not expanded. Otherwise setup fails and writes nothing. Setup creates `~/.codex` when it is missing. Codex does not read `CODEX_CONFIG_DIR`, so setup ignores it and prints a note when it names another directory. Older agent-strace versions wrote `hooks.json` there, where Codex never loads it. You can delete that stale file.
 
@@ -501,12 +511,12 @@ The generated `hooks.json` registers `SessionStart`, `BeforeAgent`, `BeforeTool`
 ```json
 {
   "hooks": {
-    "BeforeTool": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "agent-strace hook --provider gemini pre-tool" }] }],
-    "AfterTool": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "agent-strace hook --provider gemini post-tool" }] }],
-    "BeforeAgent": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "agent-strace hook --provider gemini user-prompt" }] }],
-    "AfterAgent": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "agent-strace hook --provider gemini stop" }] }],
-    "SessionStart": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "agent-strace hook --provider gemini session-start" }] }],
-    "SessionEnd": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "agent-strace hook --provider gemini session-end" }] }]
+    "SessionStart": [{ "matcher": "*", "hooks": [{ "name": "agent-strace-session-start", "type": "command", "command": "agent-strace hook --provider gemini session-start", "timeout": 5000 }] }],
+    "BeforeAgent": [{ "matcher": "*", "hooks": [{ "name": "agent-strace-user-prompt", "type": "command", "command": "agent-strace hook --provider gemini user-prompt", "timeout": 5000 }] }],
+    "BeforeTool": [{ "matcher": "*", "hooks": [{ "name": "agent-strace-tool-call", "type": "command", "command": "agent-strace hook --provider gemini pre-tool", "timeout": 5000 }] }],
+    "AfterTool": [{ "matcher": "*", "hooks": [{ "name": "agent-strace-tool-result", "type": "command", "command": "agent-strace hook --provider gemini post-tool", "timeout": 5000 }] }],
+    "AfterAgent": [{ "matcher": "*", "hooks": [{ "name": "agent-strace-assistant-response", "type": "command", "command": "agent-strace hook --provider gemini stop", "timeout": 5000 }] }],
+    "SessionEnd": [{ "matcher": "*", "hooks": [{ "name": "agent-strace-session-end", "type": "command", "command": "agent-strace hook --provider gemini session-end", "timeout": 5000 }] }]
   }
 }
 ```
@@ -523,6 +533,8 @@ Cursor is now [Grok Build](https://docs.grok.com/build/). The Grok Build desktop
 .cursor/
 └── hooks.json
 ```
+
+When `.cursor/hooks.json` already exists, `setup --cli cursor` and `--cli all` merge into it, as `setup --global` does with `~/.cursor/hooks.json`. They keep its other keys and every hook that does not run `agent-strace hook`, and replace the agent-strace hooks already there. Before the first change, setup copies the file to `.cursor/hooks.json.agent-strace.bak` and prints `Backed up the existing Cursor (Grok Build) hooks file: PATH`. Later runs keep that copy, so it holds the file as it was before the first setup run that changed it. Restore it with `cp .cursor/hooks.json.agent-strace.bak .cursor/hooks.json`, in `$CURSOR_CONFIG_DIR` when that is set. A file that is not valid JSON, or whose `hooks` value has the wrong shape, stops setup with exit 1, and nothing is written for any agent. Earlier versions replaced the whole file with no backup.
 
 Set `CURSOR_CONFIG_DIR` to write the file somewhere else. The generated config registers Cursor-native prompt, shell, file-edit, assistant-response, session-start, and session-end command hooks:
 
@@ -583,7 +595,7 @@ See [Copilot CLI plugin](copilot-plugin.md) for verification and usage. Alternat
     └── agent-strace.json
 ```
 
-Use one of the two. If the plugin is installed and enabled under `$COPILOT_HOME/installed-plugins` or `~/.copilot/installed-plugins`, `agent-strace setup --cli copilot` (and `--cli all`) does not write `hooks/agent-strace.json`, because Copilot CLI would run both and record every event twice. It prints the plugin path and, if `hooks/agent-strace.json` already exists, the command to remove it. To switch to user-level hooks, run `copilot plugin uninstall agent-strace`, then run `agent-strace setup --cli copilot` again. While the plugin is installed, setup does not apply `--redact` or `--no-redact` to Copilot CLI and says so. To use either flag, uninstall the plugin first.
+Use one of the two. If the plugin is installed and enabled under `$COPILOT_HOME/installed-plugins` or `~/.copilot/installed-plugins`, `agent-strace setup --cli copilot` (and `--cli all`) does not write `hooks/agent-strace.json`, because Copilot CLI would run both and record every event twice. It prints the plugin path and, if `hooks/agent-strace.json` already exists, the command to remove it. To switch to user-level hooks, run `copilot plugin uninstall agent-strace`, then run `agent-strace setup --cli copilot` again. While the plugin is installed, setup does not apply `--redact`, `--no-redact` or `--code-state` to Copilot CLI and says so. The plugin hooks record no code state. To use one of these flags, uninstall the plugin first.
 
 Set `COPILOT_HOME` to install into a different Copilot config directory. The generated config registers Copilot lifecycle hooks using the native event names:
 
@@ -828,6 +840,58 @@ Sessions are per thread and do not nest. Calling `start_session()` while the thr
 
 ---
 
+## Upgrade, move or remove
+
+### Upgrade
+
+```bash
+agent-strace update           # show what changed, then upgrade
+agent-strace update --check   # report only; exits 1 when a newer release exists
+```
+
+`update` upgrades with uv, pipx or pip, whichever installed agent-strace. Interactive commands also end with one line on stderr when a newer release is out. Turn that notice off with `agent-strace update --disable-check` or `AGENT_STRACE_NO_UPDATE_CHECK=1`. See [`update`](commands.md#update) and [New version notice](commands.md#new-version-notice).
+
+The hooks run `agent-strace` from `PATH`, so most of them use the new version at once. These need one more step:
+
+| Install | After upgrading |
+|---|---|
+| Codex hooks | Run `agent-strace setup --cli codex --verify`, [add any missing hooks](#upgrading-codex-hooks), then trust new or changed commands |
+| Copilot CLI hooks | Re-run `agent-strace setup --cli copilot` if your hooks file has no `subagentStart` and `subagentStop` |
+| OpenCode plugin | Re-run `agent-strace setup --cli opencode` and restart OpenCode. The plugin is a copy of the one this version ships |
+| A plugin | Update the [Claude Code](claude-code-plugin.md#update) or [Codex](codex-plugin.md#update) plugin, or the Copilot CLI plugin |
+| `setup --managed` | Install the new version at the same path, then run `setup --managed --verify` for each agent |
+
+Then record a short session and run `agent-strace health`, or `setup --cli claude|codex --verify --live`.
+
+### Move to another machine
+
+- Install agent-strace and run `setup` for each agent again. Hooks, plugins and Codex hook approvals belong to one machine.
+- Traces stay in each repository's `.agent-traces/`, which git ignores, so a new clone has none. Copy the directories you need, or [push](#upload-sessions-across-repositories) them to a collector first.
+- Copy `~/.config/agent-trace/settings.json` if it turns [global hooks off](#turning-global-hooks-off) for some repositories or folders. `setup --disable-here` is in each clone's git config and does not move.
+- Sign the new machine in with `agent-strace login`. On the old machine, `agent-strace logout` removes its key, and the collector accepts that key until it is revoked there. See [`logout`](commands.md#logout).
+
+### Remove the hooks
+
+Uninstalling agent-strace leaves the hooks in place, and each hook then fails because it cannot run `agent-strace`. Copilot CLI denies a tool call whose `preToolUse` hook fails (see [Platform-team install](platform-install.md#github-copilot-cli-policy-hooks)). Remove the hooks first:
+
+| Installed with | Remove |
+|---|---|
+| `agent-strace setup` (Claude Code) | Delete the `agent-strace hook` entries from `~/.claude/settings.json`. After `--global`, `settings.json.agent-strace.bak` holds the file from before the first change |
+| Claude Code plugin | `claude plugin uninstall agent-strace@agent-trace --scope user`. See [Uninstall](claude-code-plugin.md#uninstall) |
+| `setup --cli codex` | Restore `hooks.json.agent-strace.bak`, or delete `hooks.json` when setup made no backup. See [Hook file and backup](#hook-file-and-backup) |
+| Codex plugin | `codex plugin remove agent-strace@agent-trace`. See [Uninstall](codex-plugin.md#uninstall) |
+| `setup --cli gemini` | Delete `~/.gemini/extensions/agent-strace` |
+| `setup --cli cursor` | Delete the `agent-strace hook` entries from `.cursor/hooks.json`, and from `~/.cursor/hooks.json` after `--global` |
+| `setup --cli copilot` | `rm ~/.copilot/hooks/agent-strace.json` |
+| Copilot CLI plugin | `copilot plugin uninstall agent-strace` |
+| `setup --cli copilot-cloud` | Delete `.github/hooks/agent-strace.json` and `.github/hooks/agent-strace-cloud.sh` from the default branch |
+| `setup --cli opencode` | Delete `~/.config/opencode/plugins/agent-trace.js` |
+| `setup --managed` | Delete the policy or managed settings file as root. See [Platform-team install](platform-install.md#3-install-the-file-as-root) |
+
+Use the directory the agent reads when `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_CLI_HOME`, `CURSOR_CONFIG_DIR`, `COPILOT_HOME` or `OPENCODE_CONFIG_DIR` is set. To stop global hooks in one repository only, run `agent-strace setup --disable-here` there. Removing the hooks keeps the recorded sessions; delete `.agent-traces/` to remove them too.
+
+---
+
 ## Security-sensitive repos
 
 For repos that handle secrets, attestation logic, or cryptographic material:
@@ -837,6 +901,6 @@ cd your-sensitive-repo
 agent-strace setup
 ```
 
-Secret redaction is enabled by default for all capture paths. It redacts API keys, tokens, credentials, private keys, basic-auth URLs, and connection strings before they hit disk. Detected patterns include OpenAI (`sk-*`, `sk-proj-*`, `sk-svcacct-*`, `sk-admin-*`, `sk-None-*`), GitHub (`ghp_*`, `gho_*`, `ghu_*`, `ghs_*`, `ghr_*`, `github_pat_*`), AWS (`AKIA*`, `ASIA*` and AWS credential key names), Anthropic (`sk-ant-*`), Slack (`xoxb-*`, `xoxp-*`, `xoxa-*`, `xoxr-*`, `xoxs-*`, `xapp-*`, `xwfp-*`, `xoxe.xapp-*`, `xoxe-*`), Stripe (`sk_live_*`, `sk_test_*`, `rk_live_*`, `rk_test_*`, `sk_org_*`, `whsec_*`), Google API keys (`AIza*`), GitLab (`glpat-*`, `glptt-*`, `gldt-*`, `glrt-*`, `glcbt-*` and the other token prefixes GitLab documents), npm (`npm_*`), Hugging Face (`hf_*`), PyPI (`pypi-*`), HashiCorp Vault (`hvs.*`, `hvb.*`, `hvr.*`), Docker Hub (`dckr_pat_*`, `dckr_oat_*`), SendGrid (`SG.*.*`), JWTs, Bearer tokens, and any value under keys like `password`, `secret`, `token`, `api_key`, or `authorization`.
+Secret redaction is enabled by default for all capture paths. It redacts API keys, tokens, credentials, private keys, basic-auth URLs, and connection strings before they hit disk. It finds provider tokens by their documented prefixes (OpenAI, Anthropic, GitHub, GitLab, AWS access key IDs, Slack, Stripe, Google and others), JWTs and Bearer tokens, sensitive URL parameters, `-H` header values and `NAME=value` assignments, lowercase hex strings of 40 or more characters, and any value under keys like `password`, `secret`, `token`, `api_key`, or `authorization`. The patterns are heuristic and miss some shapes: an AWS secret key written as `aws_secret_access_key = ...` in an INI credentials file, with spaces around `=`, is kept. [Secret redaction](security.md#secret-redaction) lists every pattern and what it does not match.
 
 See [security.md](security.md) for the full security guide.

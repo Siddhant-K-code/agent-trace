@@ -53,7 +53,9 @@ as one coordinated migration.
 
 Use stable opaque customer identifiers rather than names, emails, or other
 personal data. Tenant IDs must be strings, 256 characters or fewer, and cannot
-contain control characters.
+contain control characters. White space at either end is trimmed before the
+check, so `"  customer-acme  "` is stored as `customer-acme` and an ID of only
+white space is refused.
 
 ## Scoped queries and cost attribution
 
@@ -172,6 +174,15 @@ authenticated gateway that derives organization scope from server-side key
 metadata. Never accept an organization ID supplied by the client as the
 authorization decision. Within an authorized organization, `tenant_id` can be
 used as the customer-level tag.
+
+Hooks that stream to a collector and [`push`](commands.md#push) send the
+session's `tenant_id` with the session and each event. The collector keeps the
+first tag: a `POST /sessions` update that changes or clears it gets 409, and an
+event with another tenant is refused as `tenant_mismatch` (see the
+[collector contract](collector-contract.md#post-sessions)). `push` sends
+nothing of a session whose `tenant_id` a collector may refuse. Run
+`agent-strace tenant report` and the other `tenant` commands against the
+collector's storage directory with `--trace-dir`.
 
 OTLP and live `--stream-otlp` exports attach `tenant_id` to every generated
 span and the OTLP resource. `export --format otlp`, `otlp-genai` and `temporal`

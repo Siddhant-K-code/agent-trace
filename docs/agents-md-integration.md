@@ -6,19 +6,22 @@
 
 `AGENTS.md` is an open format with no required fields. See [agents.md](https://agents.md/) for the format and the list of agents that read it.
 
+Use this page to see when `AGENTS.md` changed, whether agent behavior moved after a change, and which sessions broke its rules. To test whether a run read `AGENTS.md` and then acted on it, see [instruction compliance](instruction-compliance.md).
+
 ---
 
 ## How agent-strace reads AGENTS.md
 
-agent-strace does not record an `AGENTS.md` hash when a session starts. It reads `AGENTS.md` only when you run one of these commands:
+A hooked Claude Code, Codex or Copilot CLI session records the digest of `AGENTS.md` when it starts, in `config_inventory` (see [Recorded setup](commands.md#recorded-setup)). That lists what was present, not what the agent loaded. agent-strace reads `AGENTS.md` for analysis only when you run one of these commands:
 
 | Command | What it does with `AGENTS.md` |
 |---|---|
 | `agent-strace config-watch snapshot` | Records SHA-256 hashes of `AGENTS.md` and the other tracked config files. `config-watch check` exits 1 if any of them changed since the last snapshot; `config-watch affected` lists sessions that ran after a change |
 | `agent-strace context-score` | Groups sessions by `AGENTS.md` version (from `config-watch` snapshots) and compares cost, tool calls, lint findings and scope violations per version |
-| `agent-strace postmortem --agents-md AGENTS.md` | Flags shell commands that contradict a "use X, not Y", "never use Y" or "do not use Y" line |
+| `agent-strace postmortem --agents-md AGENTS.md` | Flags shell commands that contradict a "use X, not Y", "never use Y", "do not use Y" or "don't use Y" line |
 | `agent-strace optimize --target AGENTS.md` | Proposes additions to `AGENTS.md` from trace failures |
 | `agent-strace freshness` | Reads file globs listed as `-` or `*` bullets under a scope heading (a line ending in `:` that mentions scope, files, include or watch). It reads `CLAUDE.md` at the repository's top level, then `AGENTS.md` there if `CLAUDE.md` lists none |
+| `agent-strace skills eval CASES --from-traces DIR` | For cases that list `AGENTS.md` under `instructions`, reports whether each run read it and made the expected file, tool or test actions after it. See [instruction compliance](instruction-compliance.md) |
 
 agent-strace does not parse tool permissions, path constraints or model hints from `AGENTS.md`. To enforce tool and path rules, write a JSON scope policy and check sessions with `agent-strace audit` (see [Checking sessions against rules](#checking-sessions-against-rules)).
 
@@ -171,7 +174,7 @@ capture and analyse agent sessions.
 - Run `agent-strace drift --since 7d` to check for behavioral regression
 - Run `agent-strace retention clean --max-age-days 30` periodically to free disk space
 
-Do not delete `.agent-traces/` manually — use `agent-strace retention clean`.
+Do not delete `.agent-traces/` manually. Use `agent-strace retention clean`.
 ```
 
 ---
@@ -180,7 +183,7 @@ Do not delete `.agent-traces/` manually — use `agent-strace retention clean`.
 
 `drift` does not compare sessions with `AGENTS.md`. Two commands check what an agent did against rules:
 
-- `postmortem --agents-md` reads `AGENTS.md` and flags shell commands that contradict a "use X, not Y", "never use Y" or "do not use Y" line. It is a heuristic for one session and only reports matches, under "AGENTS.md violations".
+- `postmortem --agents-md` reads `AGENTS.md` and flags shell commands that contradict a "use X, not Y", "never use Y", "do not use Y" or "don't use Y" line. It is a heuristic for one session and only reports matches, under "AGENTS.md violations".
 - `audit` checks one session against a JSON scope policy (file read and write, command and network allow/deny lists), not against `AGENTS.md`. It exits 1 if any tool call is denied.
 
 ```bash

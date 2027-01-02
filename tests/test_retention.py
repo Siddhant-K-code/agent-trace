@@ -25,6 +25,7 @@ from agent_trace.retention import (
     compute_sessions_to_delete,
     delete_sessions,
     get_retention_status,
+    cmd_retention,
     cmd_retention_status,
     cmd_retention_clean,
 )
@@ -110,6 +111,39 @@ class TestParseSimpleYaml(unittest.TestCase):
             {"log_path": "logs/#retention.log"},
         )
 
+    def test_line_break_yaml_does_not_have_is_refused(self):
+        # str.splitlines() also ends a line at each of these, so the limit in
+        # the comment was read: max_sessions: 1, which YAML reads as a comment.
+        for code in (0x0B, 0x0C, 0x1C, 0x1D, 0x1E, 0x85, 0x2028, 0x2029):
+            why = ("YAML does not allow it" if code < 0x20
+                   else "YAML 1.1 ends a line at it and YAML 1.2 does not")
+            for text in (
+                f"retention:\n  max_age_days: 30 # x{chr(code)}  max_sessions: 1\n",
+                f"retention:\n{chr(code)}max_sessions: 1\n",
+            ):
+                with self.subTest(character=f"U+{code:04X}", text=text):
+                    with self.assertRaises(ValueError) as caught:
+                        _parse_simple_yaml(text)
+                    self.assertEqual(
+                        str(caught.exception),
+                        f"line 2: remove the U+{code:04X} character; {why}",
+                    )
+
+    def test_byte_order_mark_before_the_first_key(self):
+        # The mark made the first key read as U+FEFF then retention, so
+        # from_dict found no retention block and the floor was 0.
+        text = chr(0xFEFF) + "retention:\r\n  min_age_days: 7\r\n"
+        self.assertEqual(_parse_simple_yaml(text), {"retention": {"min_age_days": 7}})
+        self.assertEqual(RetentionConfig.from_dict(_parse_simple_yaml(text)).min_age_days, 7)
+
+    def test_crlf_cr_and_lf_each_end_a_line(self):
+        for end in ("\r\n", "\r", "\n"):
+            with self.subTest(end=repr(end)):
+                text = end.join(("retention:", "  max_age_days: 30 # x", "  max_sessions: 5", ""))
+                self.assertEqual(_parse_simple_yaml(text), {"retention": {
+                    "max_age_days": 30, "max_sessions": 5,
+                }})
+
 
 # ---------------------------------------------------------------------------
 # RetentionConfig
@@ -135,10 +169,24 @@ class TestRetentionConfig(unittest.TestCase):
         config = RetentionConfig.from_dict({"max_age_days": 7})
         self.assertEqual(config.max_age_days, 7)
 
-    def test_load_missing_file_returns_defaults(self):
-        config = RetentionConfig.load("/nonexistent/path.yaml")
-        self.assertIsInstance(config, RetentionConfig)
-        self.assertIsNone(config.max_age_days)
+    def test_load_missing_file_is_refused(self):
+        # Before, a missing file gave the project policy, so clean deleted by it.
+        with self.assertRaises(ValueError) as caught:
+            RetentionConfig.load("/nonexistent/path.yaml")
+        self.assertEqual(
+            str(caught.exception),
+            f"cannot read --config file {Path('/nonexistent/path.yaml')}: No such file or directory",
+        )
+
+    def test_load_without_a_path_uses_defaults(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cwd = os.getcwd()
+            os.chdir(tmpdir)
+            try:
+                config = RetentionConfig.load()
+            finally:
+                os.chdir(cwd)
+        self.assertEqual(config, RetentionConfig())
 
     def test_load_from_yaml_file(self):
         with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
@@ -490,6 +538,175 @@ def _clean_args(store: TraceStore, **overrides) -> object:
     for key, value in overrides.items():
         setattr(args, key, value)
     return args
+
+
+class TestLineBreakInPolicy(unittest.TestCase):
+    def test_clean_refuses_the_policy_and_deletes_nothing(self):
+        # Before, the form feed ended the comment's line, so max_sessions: 1
+        # applied and clean deleted all but the newest session.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = TraceStore(str(Path(tmpdir) / "traces"))
+            kept = {_add_session(store, age_days=age).session_id for age in (3, 2, 1)}
+            policy = Path(tmpdir) / "policy.yaml"
+            policy.write_bytes(b"retention:\n  max_age_days: 30 # x\x0c  max_sessions: 1\n")
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch("sys.stderr", err):
+                rc = cmd_retention(_clean_args(store, retention_command="clean",
+                                               config=str(policy)), out=out)
+            self.assertEqual(rc, 2)
+            self.assertEqual(out.getvalue(), "")
+            self.assertEqual(
+                err.getvalue(),
+                f"[retention] {policy}: line 2: remove the U+000C character; "
+                "YAML does not allow it\n",
+            )
+            self.assertEqual(_left(store), kept)
+
+
+class TestNamedConfigMustBeRead(unittest.TestCase):
+    """retention clean --config FILE runs by FILE or not at all."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(tmp.name)
+        # The project policy would delete all but the newest session.
+        Path(".agent-strace.yaml").write_text("retention:\n  max_sessions: 1\n", encoding="utf-8")
+        self.store = TraceStore(str(Path(tmp.name) / "traces"))
+        self.kept = {_add_session(self.store, age_days=age).session_id for age in (3, 2, 1)}
+
+    def clean(self, config, **flags):
+        out, err = io.StringIO(), io.StringIO()
+        args = _clean_args(self.store, retention_command="clean", config=config, **flags)
+        with mock.patch("sys.stderr", err):
+            rc = cmd_retention(args, out=out)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_missing_config_deletes_nothing(self):
+        # Before, clean printed "Deleted: 2 session(s)" by the project policy.
+        for dry_run in (False, True):
+            with self.subTest(dry_run=dry_run):
+                self.assertEqual(self.clean("missing.yaml", dry_run=dry_run), (
+                    2, "", "[retention] cannot read --config file missing.yaml: "
+                    "No such file or directory\n",
+                ))
+                self.assertEqual(_left(self.store), self.kept)
+
+    def test_config_that_cannot_be_read_deletes_nothing(self):
+        Path("latin1.yaml").write_bytes(b"retention:\n  max_sessions: 1 # caf\xe9\n")
+        Path("folder.yaml").mkdir()
+        for name, reason in (("latin1.yaml", "it is not UTF-8 text"), ("folder.yaml", None)):
+            with self.subTest(name=name):
+                rc, out, err = self.clean(name)
+                self.assertEqual((rc, out), (2, ""))
+                self.assertTrue(err.startswith(f"[retention] cannot read --config file {name}: "), err)
+                if reason:
+                    self.assertEqual(err, f"[retention] cannot read --config file {name}: {reason}\n")
+                self.assertEqual(len(err.splitlines()), 1)
+                self.assertEqual(_left(self.store), self.kept)
+
+    def test_readable_config_still_replaces_the_project_policy(self):
+        Path("keep.yaml").write_text("retention:\n  max_sessions: 3\n", encoding="utf-8")
+        rc, out, err = self.clean("keep.yaml")
+        self.assertEqual((rc, err), (0, ""))
+        self.assertIn("Nothing to delete", out)
+        self.assertEqual(_left(self.store), self.kept)
+
+
+# Each limit that is not a number, or is out of range, with the one line it
+# gives. A value that was not a number stopped status and clean with a
+# TypeError traceback, exit 1; a 400-digit age with an OverflowError; and a
+# negative count or size selected every closed session.
+_BAD_LIMITS = (
+    ("max_sessions: abc", "max_sessions must be a nonnegative integer"),
+    ("max_sessions: 1.5", "max_sessions must be a nonnegative integer"),
+    ("max_sessions: yes", "max_sessions must be a nonnegative integer"),
+    ("max_sessions: -1", "max_sessions must be a nonnegative integer"),
+    ("max_size_mb: abc", "max_size_mb must be a finite nonnegative number"),
+    ("max_size_mb: -0.5", "max_size_mb must be a finite nonnegative number"),
+    ("max_size_mb: nan", "max_size_mb must be a finite nonnegative number"),
+    ("max_size_mb: true", "max_size_mb must be a finite nonnegative number"),
+    ("max_age_days: abc", "max_age_days must be a finite number at least min_age_days"),
+    ("max_age_days: " + "9" * 400, "max_age_days must be a finite number at least min_age_days"),
+)
+
+
+class TestLimitsMustBeNumbers(unittest.TestCase):
+    """A retention limit that is not a usable number gives one [retention] line and exit 2."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(tmp.name)
+        self.store = TraceStore(str(Path(tmp.name) / "traces"))
+        self.kept = {_add_session(self.store, age_days=age).session_id for age in (3, 2, 1)}
+
+    def run_retention(self, command, **flags):
+        out, err = io.StringIO(), io.StringIO()
+        args = _clean_args(self.store, retention_command=command, retention_days=None, **flags)
+        with mock.patch("sys.stderr", err):
+            rc = cmd_retention(args, out=out)
+        return rc, out.getvalue(), err.getvalue()
+
+    def assert_refused(self, result, message):
+        self.assertEqual(result, (2, "", f"[retention] {message}\n"))
+        self.assertEqual(_left(self.store), self.kept)
+
+    def test_config_file(self):
+        for line, message in _BAD_LIMITS:
+            Path("policy.yaml").write_text(f"retention:\n  {line}\n", encoding="utf-8")
+            for dry_run in (True, False):
+                with self.subTest(line=line[:40], dry_run=dry_run):
+                    self.assert_refused(self.run_retention("clean", config="policy.yaml", dry_run=dry_run), message)
+
+    def test_project_policy(self):
+        for line, message in _BAD_LIMITS:
+            Path(".agent-strace.yaml").write_text(f"retention:\n  {line}\n", encoding="utf-8")
+            for command, flags in (("clean", {"dry_run": True}), ("clean", {}), ("status", {})):
+                with self.subTest(line=line[:40], command=command, flags=flags):
+                    self.assert_refused(self.run_retention(command, **flags), message)
+
+    def test_status_checks_the_limits_with_no_sessions(self):
+        self.store, self.kept = TraceStore(str(Path.cwd() / "empty")), set()
+        Path(".agent-strace.yaml").write_text("retention:\n  max_sessions: abc\n", encoding="utf-8")
+        self.assert_refused(self.run_retention("status"), "max_sessions must be a nonnegative integer")
+
+    def test_negative_flags(self):
+        for flags, message in (
+            ({"max_sessions": -1}, "max_sessions must be a nonnegative integer"),
+            ({"max_size_mb": -1.0}, "max_size_mb must be a finite nonnegative number"),
+            ({"max_size_mb": float("inf")}, "max_size_mb must be a finite nonnegative number"),
+        ):
+            with self.subTest(flags=flags):
+                self.assert_refused(self.run_retention("clean", **flags), message)
+
+    def test_usable_limits_still_apply(self):
+        Path("policy.yaml").write_text("retention:\n  max_sessions: 0\n  max_size_mb: 0.5\n", encoding="utf-8")
+        rc, out, err = self.run_retention("clean", config="policy.yaml", dry_run=True)
+        self.assertEqual((rc, err), (0, ""))
+        self.assertTrue(out.startswith("Would delete: 3 session(s)"), out)
+        self.assertEqual(_left(self.store), self.kept)
+
+    def test_a_named_config_replaces_a_bad_project_limit(self):
+        # Only the project floor applies with --config, so its other limits
+        # are not checked.
+        Path(".agent-strace.yaml").write_text("retention:\n  max_sessions: abc\n", encoding="utf-8")
+        Path("keep.yaml").write_text("retention:\n  max_sessions: 3\n", encoding="utf-8")
+        rc, out, err = self.run_retention("clean", config="keep.yaml")
+        self.assertEqual((rc, err), (0, ""))
+        self.assertIn("Nothing to delete", out)
+
+    def test_floor_readers_still_load_the_policy(self):
+        # health and audit-readiness read only min_age_days, so a bad limit
+        # does not stop them.
+        for line in ("max_sessions: abc", "max_size_mb: -1", "max_age_days: " + "9" * 400):
+            with self.subTest(line=line[:40]):
+                Path(".agent-strace.yaml").write_text(
+                    f"retention:\n  min_age_days: 7\n  {line}\n", encoding="utf-8",
+                )
+                self.assertEqual(RetentionConfig.load().min_age_days, 7)
 
 
 class TestOpenSessionsAreKept(unittest.TestCase):

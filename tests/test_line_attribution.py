@@ -601,7 +601,8 @@ class TestReviewScope(unittest.TestCase):
 
     def test_markdown_path_stays_in_its_cell(self):
         markdown = render_markdown(self.report("a|b`c.py"))
-        self.assertIn("`a\\|b&#96;c.py`", markdown)
+        # The path reads as recorded; its pipe cannot end the table cell.
+        self.assertIn("(not graded): ``a\\|b`c.py`` |\n", markdown)
 
 
 class _Cwd(_Repo):

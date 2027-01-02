@@ -306,6 +306,47 @@ class TestThreshold(unittest.TestCase):
         self.assertEqual(threshold.source, ".agent-strace.yaml")
         self.assertFalse(threshold.fails(self._finding("missing", "high", "scope")))
 
+    def test_line_break_yaml_does_not_have_is_refused(self):
+        # str.splitlines() also ends a line at each of these, so the gate read
+        # fail_on: none from the comment and never failed.
+        for code in (0x0B, 0x0C, 0x1C, 0x1D, 0x1E, 0x85, 0x2028, 0x2029):
+            why = ("YAML does not allow it" if code < 0x20
+                   else "YAML 1.1 ends a line at it and YAML 1.2 does not")
+            for text in (
+                f"review:\n  min_confidence: medium # x{chr(code)}  fail_on: none\n",
+                f"budget:\n  weekly: 10 # {chr(code)}\nreview:\n  fail_on: missing\n",
+            ):
+                with self.subTest(character=f"U+{code:04X}", text=text):
+                    Path(".agent-strace.yaml").write_text(text, encoding="utf-8")
+                    with self.assertRaises(ReviewConfigError) as caught:
+                        load_threshold()
+                    self.assertEqual(
+                        str(caught.exception),
+                        f".agent-strace.yaml:2: remove the U+{code:04X} character; {why}",
+                    )
+
+    def test_byte_order_mark_before_the_review_block(self):
+        # Notepad writes the mark. It made the first key read as U+FEFF then
+        # review, so the block was skipped and the default gate applied.
+        for end in (b"\n", b"\r\n"):
+            with self.subTest(end=end):
+                Path(".agent-strace.yaml").write_bytes(
+                    b"\xef\xbb\xbf" + end.join((b"review:", b"  fail_on: none", b""))
+                )
+                threshold = load_threshold()
+                self.assertEqual(threshold.fail_on, ())
+                self.assertEqual(threshold.source, ".agent-strace.yaml")
+                self.assertFalse(threshold.fails(self._finding("missing", "high")))
+
+    def test_crlf_and_cr_end_lines_in_the_review_block(self):
+        for end in (b"\r\n", b"\r", b"\n"):
+            with self.subTest(end=end):
+                Path(".agent-strace.yaml").write_bytes(end.join((
+                    b"review:", b"  fail_on: partial # x", b"  min_confidence: high", b"",
+                )))
+                threshold = load_threshold()
+                self.assertEqual((threshold.fail_on, threshold.min_confidence), (("partial",), "high"))
+
     def test_flags_override_config(self):
         Path(".agent-strace.yaml").write_text("review:\n  fail_on: partial\n")
         threshold = load_threshold(fail_on="inconclusive", min_confidence="low")
@@ -2091,10 +2132,14 @@ class TestCommands(_StoreCase):
         self.assertEqual(code, 2)
         self.assertIn("--ci-checks", err)
         self.assertEqual(urls, [])
-        code, out, _, urls = self._ci_run(["pr-comment", "--dry-run", "--review", "--ci-checks"])
-        self.assertEqual(code, 0)
-        self.assertEqual(len(urls), 2)
-        self.assertIn("Validation is also checked against CI on the head commit.", out)
+        # A dry run sends no request: it says CI was not read, where review reads it.
+        code, out, err, urls = self._ci_run(["pr-comment", "--dry-run", "--review", "--ci-checks"])
+        self.assertEqual((code, urls), (0, []))
+        self.assertEqual(err, "pr-comment: CI checks not read in a dry run\n")
+        self.assertIn("CI could not be read: a dry run sends no request.", out)
+        code, out, _, urls = self._ci_run(["review", "--ci-checks"])
+        self.assertEqual((code, len(urls)), (0, 2))
+        self.assertIn("CI: none on a1b2c3d", out)
 
     def _coverage(self, name: str = "coverage.json", files=None, mtime=None) -> str:
         """Write a coverage.py JSON report, by default with src/auth.py never run."""
@@ -3597,7 +3642,7 @@ class TestArtifacts(_StoreCase):
         report = ReviewReport("b", both, (), Threshold(), artifacts=Artifacts(str(packet)))
         self.assertEqual(report.artifacts.packet_session, legacy)
         self.assertIn(
-            "Covers session `old run \u00fc &amp; 'x'` only (1 of 2 linked sessions).",
+            "Covers session `old run \u00fc & 'x'` only (1 of 2 linked sessions).",
             render_markdown(report))
         self.assertIn(f"Covers session {legacy} only (1 of 2 linked sessions).", _text(report))
         long_id = "a" * 200
@@ -5317,7 +5362,10 @@ class TestNetworkScope(_StoreCase):
         markdown = render_markdown(report)
         row = next(line for line in markdown.splitlines() if line.startswith("| ✅ | Scope |"))
         self.assertEqual(row.replace("\\|", "").count("|"), 6)
-        self.assertNotIn("<img", row)
+        # The host reads as recorded in its code span, which shows no HTML.
+        # Plain text around the spans is escaped.
+        self.assertIn("Network hosts outside allowlist: `bad\\|host<img src=x>\\x1b[31m.example`", row)
+        self.assertEqual(row.count("<img"), 1)
         self.assertNotIn("\x1b", row)
         self.assertNotIn("\\/", row)
         self.assertIn("shell/pipe", row)
@@ -5440,6 +5488,54 @@ class TestNetworkScope(_StoreCase):
         text = out.getvalue()
         self.assertIn("Changed during the session with no recorded write: invoice.py", text)
         self.assertIn("Network hosts: api.example (shell)", text)
+
+
+class TestMarkdownCodeSpans(unittest.TestCase):
+    """The review's Markdown shows recorded text in code spans as it is.
+
+    A code span shows no HTML, entity, link or mention, so its text is not
+    escaped. Text around the spans still has its HTML escaped.
+    """
+
+    def test_an_external_signal_subject_reads_as_recorded(self):
+        from agent_trace.external_evidence import SOURCE_MADE_WITH, ExternalEvidence, ExternalSignal
+
+        signal = ExternalSignal(
+            SOURCE_MADE_WITH, "inconclusive", "medium", "Says <b>hi</b>.", "Tool <2.0> & @team",
+        )
+        report = ReviewReport("b", (), (), Threshold(), external=ExternalEvidence(
+            "main..feature", "", (signal,),
+        ))
+        lines = render_markdown(report).splitlines()
+        self.assertIn(
+            "- Made-with trailer `Tool <2.0> & @team`: inconclusive (medium). Says &lt;b&gt;hi&lt;/b&gt;.",
+            lines,
+        )
+        self.assertTrue(any(line.startswith("**External evidence** (commits `main..feature`).") for line in lines))
+
+    def test_a_subject_with_backticks_keeps_its_span(self):
+        from agent_trace.external_evidence import SOURCE_MADE_WITH, ExternalEvidence, ExternalSignal
+
+        signal = ExternalSignal(SOURCE_MADE_WITH, "inconclusive", "medium", "<i>", "`a` <b>")
+        report = ReviewReport("b", (), (), Threshold(), external=ExternalEvidence("r", "", (signal,)))
+        self.assertIn(
+            "- Made-with trailer `` `a` <b> ``: inconclusive (medium). &lt;i&gt;",
+            render_markdown(report).splitlines(),
+        )
+
+    def test_a_markdown_line_stays_on_one_line(self):
+        from agent_trace.reviewability import _markdown_line
+
+        # A line break could start a block, such as HTML, so it becomes a space.
+        self.assertEqual(_markdown_line("one\n<two> `<c>`"), "one &lt;two&gt; `<c>`")
+
+    def test_linked_sessions_read_as_recorded(self):
+        report = ReviewReport("b", (LinkedSession("run@x<1>|`", "branch"),), (), Threshold())
+        self.assertIn(
+            "- `` run@x<1>|` `` (agent-trace session), linked by `branch`: "
+            "session git branch matches the PR branch",
+            render_markdown(report).splitlines(),
+        )
 
 
 if __name__ == "__main__":

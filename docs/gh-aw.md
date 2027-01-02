@@ -88,6 +88,20 @@ them. A file rebuilt from a raw log, such as Copilot's
 results then stay unpaired (see [Tool calls](#tool-calls)), and their times are
 inferred (see [Times](#times)).
 
+### Review the pull request a run opened
+
+An imported run records no git branch, so name its session when you review
+the pull request it opened. From a checkout of the pull request's branch:
+
+```bash
+agent-strace review <session-id> --commits origin/main..HEAD
+```
+
+The text report then says `(named on the command line)` after the session.
+Without the ID, `review` can only link the session by the files it wrote or by
+time, and either link is reported as `Evidence:  weak`. See
+[How sessions are linked](review.md#how-sessions-are-linked).
+
 ## Grade firewall evidence locally
 
 To check the two firewall grades without saving the run, give the original
@@ -500,7 +514,8 @@ subagent start and stop events, and the session's working directory.
 The file holds the session's prompts, responses, tool inputs and outputs, as
 `export --format json` does. Text was redacted for secrets when it was
 captured, but local paths in tool inputs and outputs remain. `--anonymize`
-writes anonymized JSON only and is refused with `--format aw-session`.
+is refused with `--format aw-session`: it anonymizes only `--format json`,
+`ocsf` and `atif`.
 
 ### What gh-aw's graders return
 

@@ -37,6 +37,7 @@ from agent_trace.eval import runner as eval_runner
 from agent_trace.eval.config import EvalConfig
 from agent_trace.eval.scorers import ScoreResult
 from agent_trace.fileutil import write_atomic
+from agent_trace.global_setup import write_hook_file
 from agent_trace.integrations import _base as integrations_base
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.store import TraceStore, ensure_trace_dir_gitignore
@@ -454,10 +455,12 @@ class TestReadBackFileLineEndings(_LineEndingCase):
                 }
                 (trace_dir / "codex").mkdir(parents=True)
                 with patch.dict(os.environ, env):
+                    cursor_plan = cli._plan_cursor_hooks(args)
+                    write_hook_file(cursor_plan)
                     paths = [
                         cli._write_codex_hooks_config(args)[0],
                         *cli._write_gemini_extension(args),
-                        cli._write_cursor_hooks_config(args),
+                        cursor_plan.path,
                         cli._write_copilot_hooks_config(args),
                     ]
                 for path in paths:

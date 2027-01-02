@@ -377,7 +377,7 @@ def refuse_lines_not_utf8(session_id: str, text: str) -> None:
         _record, problem = _read_event_record(line)
         if problem:
             unreadable.append((line_number, problem))
-    raise UnreadableEventLineError(session_id, _unreadable_lines_reason(unreadable))
+    raise UnreadableEventLineError(session_id, unreadable_lines_reason(unreadable))
 
 
 def _event_lines(text: str) -> Iterator[tuple[int, str]]:
@@ -425,7 +425,8 @@ def _read_event_record(line: str) -> tuple[dict, str]:
     return record, ""
 
 
-def _unreadable_lines_reason(unreadable: list[tuple[int, str]]) -> str:
+def unreadable_lines_reason(unreadable: list[tuple[int, str]]) -> str:
+    """Return the reason UnreadableEventLineError gives for these (line number, phrase) pairs."""
     line_number, problem = unreadable[0]
     reason = f"line {line_number} of events.ndjson {problem}"
     others = len(unreadable) - 1
@@ -2166,6 +2167,7 @@ class TraceStore:
         *,
         validate_tenant_ids: bool = False,
         strict_event_tenants: bool = False,
+        unreadable_lines: list[tuple[int, str]] | None = None,
     ) -> list[TraceEvent]:
         """Read a session's events.
 
@@ -2177,7 +2179,9 @@ class TraceStore:
         this session's metadata. Raises SessionMismatchError when an event
         names another session or another tenant. Otherwise raises
         UnreadableEventLineError when a line is not an event, after reading
-        every line, so a mismatch wins.
+        every line, so a mismatch wins. When ``unreadable_lines`` is a list,
+        each such line is added to it as (line number, phrase) instead, for
+        unreadable_lines_reason(), and the other events are returned.
         """
         session_id = validate_session_argument(session_id)
         f = self._session_file(session_id, "events.ndjson", "event stream")
@@ -2214,9 +2218,11 @@ class TraceStore:
                     session_id, "event tenant does not match session metadata"
                 )
             events.append(event)
-        if unreadable:
+        if unreadable and unreadable_lines is not None:
+            unreadable_lines.extend(unreadable)
+        elif unreadable:
             raise UnreadableEventLineError(
-                session_id, _unreadable_lines_reason(unreadable)
+                session_id, unreadable_lines_reason(unreadable)
             )
         # Session-level tenancy is authoritative and also makes the single
         # pre-watch event of an active session tenant-aware to all readers.

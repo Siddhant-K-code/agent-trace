@@ -58,7 +58,12 @@ from .server import CONTRACT_HEADER, CONTRACT_VERSION, REQUEST_ID_HEADER, reques
 from .store import TraceStore, default_trace_dir
 
 # The notice login shows before the projects step. It is one constant, so
-# the text changes in one place.
+# the text changes in one place. push.json stores no copy, digest or version
+# of it: a saved login is not asked again when the text changes. The data
+# fields it lists are every key the metadata tier keeps as recorded
+# (hooks._METADATA_KEYS and hooks._METADATA_SHAPED_KEYS, less hook_config,
+# which goes by the rule, and capture, the marker); tests/test_push.py
+# compares the two.
 CONSENT_NOTICE = (
     "Run agent-strace push to upload saved sessions of the projects left on to this collector. "
     "Automatic uploads require a separate opt-in. Both send each session's IDs "
@@ -70,8 +75,10 @@ CONSENT_NOTICE = (
     "fields as recorded: mode, provider, source, model, "
     "permission_mode, redaction, tool_name, tool_use_id, turn_id, hook_event, hook_event_name, "
     "stop_reason, reason, status, duration_ms, agent_id, agent_type, agent_name, "
-    "child_session_id, child_link, token_usage, input_tokens, output_tokens and total_tokens. "
-    "Of those, source, reason, stop_reason and status go only as a short label such as "
+    "child_session_id, child_link, token_usage, input_tokens, output_tokens, total_tokens and "
+    "opencode_shell_ref. "
+    "Of those, opencode_shell_ref goes only as an OpenCode shell ID of 24 hex digits, and "
+    "source, reason, stop_reason and status only as a short label such as "
     "end_turn, other text as [OMITTED], and a decision's reason as [OMITTED]; one that holds "
     "an object sends its key names, with "
     "each value by the rule below, and one that holds a list sends it empty. Anywhere else, a "

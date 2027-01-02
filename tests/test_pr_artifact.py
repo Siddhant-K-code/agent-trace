@@ -275,7 +275,16 @@ class TestRenderArtifact(_StoreCase):
         validation = next(f for f in report.findings if f.name == "validation")
         validation.facts["latest"][0]["label"] = "py|test`@x<b>"
         lines = "\n".join(check_lines(report))
-        self.assertIn("`py\\|test&#96;&#64;x&lt;b&gt;`", lines)
+        # The label reads as recorded: a code span shows no HTML or mention.
+        self.assertIn("| ``py\\|test`@x<b>`` | test |", lines)
+
+    def test_the_packet_session_reads_as_recorded(self):
+        # Outside a table a pipe needs no backslash, and a code span shows
+        # an @ as it is.
+        body = render_artifact(
+            self.report(), commit=SHA_A, packet_url="https://example.invalid/a", packet_session="old|run@x",
+        )
+        self.assertIn("in the [evidence packet](https://example.invalid/a) for session `old|run@x`, ", body)
 
     def test_commit_must_be_a_full_sha(self):
         report = self.report()

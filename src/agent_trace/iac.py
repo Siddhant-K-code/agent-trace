@@ -57,6 +57,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from .capture_settings import LineBreakError, strict_config_lines
 from .fileutil import file_lock, write_atomic
 from .http_post import (
     no_redirect_opener,
@@ -78,7 +79,8 @@ DEFAULT_CONFIG = ".agent-strace.yaml"
 # ---------------------------------------------------------------------------
 
 class ConfigError(ValueError):
-    """A config that is not UTF-8, or whose sections are not plain lists of items."""
+    """A config that is not UTF-8, holds a line-breaking character that YAML
+    readers refuse or disagree on, or whose sections are not plain lists of items."""
 
 
 # The sections that ``apply`` and ``config-diff`` read. Other blocks belong to
@@ -87,6 +89,9 @@ _SECTIONS = ("workspaces", "identities", "team_budgets", "rbac")
 
 # ``key: value`` or ``key:``. The key may not start with a YAML indicator.
 _ITEM_KEY_RE = re.compile(r"""([^\s\-?:,\[\]{}#&*!|>'"%@`][^:]*):(?:\s+(.*))?""")
+
+# A quoted value that ends at its closing quote. ``\"`` and ``''`` do not close one.
+_QUOTED_RE = re.compile(r""""(?:[^"\\]|\\.)*"|'(?:[^']|'')*'(?!')""")
 
 
 def _parse_yaml(text: str) -> dict:
@@ -102,8 +107,17 @@ def _parse_yaml(text: str) -> dict:
 
     Any other line in one of ``_SECTIONS`` raises ``ConfigError``, so a line
     that YAML refuses or nests under another key never changes an item. So does
-    a section key in quotes or with a value on its line. Lines in other blocks
-    are skipped.
+    a section key in quotes, with an anchor or a tag, or with a value on its
+    line, and an item value that does not close its quote or uses an anchor, an
+    alias, a tag or ``<<``. A value on the line of any other top-level key must
+    close its quote there too, and so must a top-level key that starts with one.
+    Lines in other blocks are skipped.
+
+    Lines end only at CRLF, CR or LF, as in YAML. A file that holds another
+    character str.splitlines() ends a line at (U+000B, U+000C, U+001C to
+    U+001E, NEL, U+2028 or U+2029) raises ``ConfigError`` naming its line,
+    wherever it is: YAML does not allow the first five, and YAML 1.1 and 1.2
+    readers disagree on whether the last three end a line.
 
     Does NOT support: anchors, multi-line strings, flow style, nested dicts.
     """
@@ -115,8 +129,14 @@ def _parse_yaml(text: str) -> dict:
     # Column of the item's keys, set by its first key.
     key_column: int | None = None
 
-    # Editors such as Notepad write a byte order mark before the first key.
-    for number, raw_line in enumerate(text.removeprefix("\ufeff").splitlines(), start=1):
+    # Editors such as Notepad write a byte order mark before the first key;
+    # strict_config_lines drops it.
+    try:
+        lines = strict_config_lines(text)
+    except LineBreakError as exc:
+        raise ConfigError(str(exc)) from None
+
+    for number, raw_line in enumerate(lines, start=1):
         line = _strip_yaml_comment(raw_line).rstrip()
         if not line:
             continue
@@ -128,15 +148,26 @@ def _parse_yaml(text: str) -> dict:
 
         if column == 0 and not is_dash and not body[0].isspace():
             # Top-level key
-            k, colon, v = line.partition(":")
+            # A quoted key ends at its closing quote, so a ':' inside it is kept.
+            key_end = _QUOTED_RE.match(line) if line[0] in "\"'" else None
+            if line[0] in "\"'" and key_end is None:
+                raise ConfigError(f"line {number}: expected the closing quote at the end of the key")
+            cut = line.find(":", key_end.end() if key_end else 0)
+            k, colon, v = (line[:cut], ":", line[cut + 1:]) if cut >= 0 else (line, "", "")
             if colon:
                 k = k.strip()
                 v = v.strip()
-                name = k.strip("\"'")
+                # YAML also reads ``&anchor rbac:`` and ``!tag rbac:`` as this section.
+                name = re.sub(r"^(?:[&!]\S*\s+)+", "", k).strip("\"'")
                 if name in _SECTIONS and (v or k != name):
                     raise ConfigError(
                         f"line {number}: write '{name}:' alone on its line, without quotes, "
                         "and its items below it as '- key: value'"
+                    )
+                # YAML reads on to the closing quote, past any section key below.
+                if v.startswith(('"', "'")) and not _QUOTED_RE.fullmatch(v):
+                    raise ConfigError(
+                        f"line {number}: expected the closing quote at the end of the value"
                     )
                 result[k] = _coerce(v) if v else []
                 section = k if k in _SECTIONS else ""
@@ -170,7 +201,17 @@ def _parse_yaml(text: str) -> dict:
             raise ConfigError(
                 f"line {number}: this key is not in the column of the item's first key in {section}"
             )
-        item[match[1].strip()] = _coerce((match[2] or "").strip())
+        key = match[1].strip()
+        value = (match[2] or "").strip()
+        if value.startswith(('"', "'")) and not _QUOTED_RE.fullmatch(value):
+            raise ConfigError(
+                f"line {number}: expected the closing quote at the end of the value in {section}"
+            )
+        if key == "<<" or value.startswith(("&", "*", "!")):
+            raise ConfigError(
+                f"line {number}: anchors, aliases, tags and '<<' are not supported in {section}"
+            )
+        item[key] = _coerce(value)
 
     return result
 
@@ -198,8 +239,9 @@ def _coerce(v: str) -> Any:
 def load_config(path: str | Path) -> dict:
     """Load and parse an .agent-strace.yaml file. Returns empty dict if missing.
 
-    Raises ``ConfigError`` when the file is not UTF-8 or a declared section holds
-    a line it cannot read.
+    Raises ``ConfigError`` when the file is not UTF-8, holds a character such as
+    U+000C or U+2028 that str.splitlines() ends a line at and YAML does not, or
+    a declared section holds a line it cannot read.
     """
     p = Path(path)
     if not p.exists():

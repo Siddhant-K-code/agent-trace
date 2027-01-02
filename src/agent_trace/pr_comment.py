@@ -13,6 +13,7 @@ import http.client
 import json
 import os
 import re
+import string
 import subprocess
 import sys
 import urllib.error
@@ -593,14 +594,16 @@ def merge_queue_branch(branch: str) -> str:
 
 
 def merge_queue_head_ref(
-    branch: str, *, opener: Callable[..., Any] | None = None
-) -> str:
+    branch: str, *, opener: Callable[..., Any] | None = None, offline: bool = False,
+) -> str | None:
     """Return the head branch of the pull request a merge queue job tests.
 
     Returns "" when :func:`merge_queue_branch` finds no merge queue branch or
     the job is not a GitHub Actions job. Reads
     ``GET /repos/{GITHUB_REPOSITORY}/pulls/{N}`` with ``GITHUB_TOKEN`` or
     ``GH_TOKEN``. Raises PRCommentError when the pull request cannot be read.
+    With *offline*, as in a dry run, returns None where it would send that
+    request.
     """
 
     number = merge_queue_pull_request(merge_queue_branch(branch))
@@ -610,6 +613,8 @@ def merge_queue_head_ref(
     if not _valid_project(project, "github"):
         raise PRCommentError("GITHUB_REPOSITORY is not an owner/repo name")
     api_url = _validate_api_url(os.environ.get("GITHUB_API_URL", "") or DEFAULT_GITHUB_API_URL)
+    if offline:
+        return None
     token, _ = _platform_token("github")
     data = _request_json(
         "GET", f"{api_url}/repos/{project}/pulls/{number}", token,
@@ -623,7 +628,7 @@ def merge_queue_head_ref(
 
 
 def resolve_merge_queue_branch(
-    branch: str, *, prog: str, opener: Callable[..., Any] | None = None
+    branch: str, *, prog: str, opener: Callable[..., Any] | None = None, offline: bool = False,
 ) -> str:
     """Return the branch to link sessions by in a GitHub merge queue job.
 
@@ -631,19 +636,28 @@ def resolve_merge_queue_branch(
     merged. When that cannot be read, a warning is written and the merge
     queue branch is returned: :func:`reviewability.link_by_changed_files`
     treats it as unknown, so sessions are linked by the files the pull
-    request changes. Outside a merge queue job *branch* is returned.
+    request changes. With *offline*, as in a dry run, the pull request is
+    not read: a line says so and the merge queue branch is returned.
+    Outside a merge queue job *branch* is returned.
     """
 
     queue = merge_queue_branch(branch)
     if not queue:
         return branch
+    number = merge_queue_pull_request(queue)
     try:
-        ref = merge_queue_head_ref(queue, opener=opener)
+        ref = merge_queue_head_ref(queue, opener=opener, offline=offline)
     except PRCommentError as exc:
         sys.stderr.write(
             f"{prog}: cannot read the head branch of pull request "
-            f"#{merge_queue_pull_request(queue)} in the merge queue: {exc}. "
+            f"#{number} in the merge queue: {exc}. "
             "Sessions are linked by the files it changes, not by branch.\n"
+        )
+        return queue
+    if ref is None:
+        sys.stderr.write(
+            f"{prog}: the head branch of pull request #{number} in the merge queue is not "
+            "read in a dry run. Sessions are linked by the files it changes, not by branch.\n"
         )
         return queue
     return ref or queue
@@ -761,14 +775,73 @@ def _safe_text(value: Any) -> str:
     return escaped.replace("@", "&#64;").replace("`", "&#96;")
 
 
-def _safe_code_text(value: Any) -> str:
-    """Escape text that will be wrapped in a single-backtick code span."""
+_BACKTICKS_RE = re.compile(r"`+")
 
-    return (
-        html.escape(inert(_normalise_display_text(value)), quote=False)
-        .replace("@", "&#64;")
-        .replace("`", "&#96;")
-    )
+
+def _code_span(value: Any, *, table: bool = False) -> str:
+    """Return trace-derived text as a Markdown code span that shows it as recorded.
+
+    GitHub and GitLab show the text of a code span as it is: an entity such
+    as ``&gt;`` shows as those characters, and no HTML, link or @-mention
+    is made. So the text is not escaped. It is made inert and kept on one
+    line, as other trace text is. The span's backticks are one more than the
+    longest run of backticks in the text, and a space pads text that starts
+    or ends with a backtick, which CommonMark strips again, so the text
+    cannot end the span. In a table cell a ``|`` ends the cell even inside a
+    code span, so *table* writes it as ``\\|``, which shows as ``|``.
+    """
+
+    text = inert(_normalise_display_text(value))
+    if not text:
+        return "` `"
+    if table:
+        text = text.replace("|", "\\|")
+    fence = "`" * (max((len(run) for run in _BACKTICKS_RE.findall(text)), default=0) + 1)
+    if text.startswith("`") or text.endswith("`"):
+        text = f" {text} "
+    return f"{fence}{text}{fence}"
+
+
+def _outside_code_spans(text: str, escape: Callable[[str], str]) -> str:
+    """Apply *escape* to the parts of one Markdown line that are not code spans.
+
+    Spans are found as CommonMark pairs backtick runs: a run of backticks
+    opens one when a later run of the same length closes it, and otherwise
+    the run is text. Outside a span, a backslash before a backtick makes it
+    text. A link or a GFM autolink can take a backtick before a span does,
+    so the text around the spans must hold no backtick of its own: only
+    spans from _code_span, fixed text, and text escaped by _safe_text.
+    """
+
+    parts: list[str] = []
+    start = index = 0
+    # The position after which no run of that length closes a span.
+    unclosed: dict[int, int] = {}
+    while index < len(text):
+        char = text[index]
+        if char == "\\" and index + 1 < len(text) and text[index + 1] in string.punctuation:
+            index += 2
+            continue
+        if char != "`":
+            index += 1
+            continue
+        end = _BACKTICKS_RE.match(text, index).end()
+        length = end - index
+        closer = None
+        if unclosed.get(length, len(text)) > end:
+            closer = next(
+                (run.end() for run in _BACKTICKS_RE.finditer(text, end) if len(run.group()) == length),
+                None,
+            )
+            if closer is None:
+                unclosed[length] = end
+        if closer is None:
+            index = end
+            continue
+        parts.extend((escape(text[start:index]), text[index:closer]))
+        start = index = closer
+    parts.append(escape(text[start:]))
+    return "".join(parts)
 
 
 def _table_text(value: Any) -> str:
@@ -807,7 +880,7 @@ def _display_path(value: str) -> str:
 
 
 def _format_path_preview(paths: list[str], limit: int = 8) -> str:
-    shown = [f"`{_safe_code_text(_display_path(path))}`" for path in paths[:limit]]
+    shown = [_code_span(_display_path(path)) for path in paths[:limit]]
     if len(paths) > limit:
         shown.append(f"+{len(paths) - limit} more")
     return ", ".join(shown)
@@ -854,7 +927,7 @@ def _session_table(summaries: list[SessionSummary], *, drop_uncaptured: bool = F
         lines = [
             "| | |",
             "|---|---|",
-            f"| **Session** | `{_table_text(summary.session_id)}` |",
+            f"| **Session** | {_code_span(summary.session_id, table=True)} |",
             f"| **Duration** | {_format_duration(summary.duration_seconds)} |",
         ]
         if show_cost:
@@ -882,7 +955,7 @@ def _session_table(summaries: list[SessionSummary], *, drop_uncaptured: bool = F
             _NOT_CAPTURED if summary.cost_usd is None else f"${summary.cost_usd:.4f}"
         )
         cells = [
-            f"`{_table_text(summary.session_id)}`",
+            _code_span(summary.session_id, table=True),
             _format_duration(summary.duration_seconds),
         ]
         if show_cost:
@@ -942,7 +1015,7 @@ def _activity_lines(summaries: list[SessionSummary]) -> list[str]:
     lines.extend(["", "### Flags"])
     if redundant_total:
         detail = ", ".join(
-            f"`{_safe_code_text(_display_path(path))}` read {count}×"
+            f"{_code_span(_display_path(path))} read {count}×"
             for path, count in redundant_files.most_common(3)
         )
         lines.append(
@@ -963,7 +1036,7 @@ def _activity_lines(summaries: list[SessionSummary]) -> list[str]:
     elif not lint_not_run:
         lines.append("- ✅ No lint violations")
     if lint_not_run:
-        names = ", ".join(f"`{_safe_code_text(rule)}`" for rule in lint_not_run)
+        names = ", ".join(_code_span(rule) for rule in lint_not_run)
         lines.append(
             f"- ⚠️ Lint could not run {len(lint_not_run)} "
             f"{_plural(len(lint_not_run), 'rule')}: {names}"
@@ -1449,6 +1522,8 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
     rev_range = getattr(args, "commits", "") or ""
     ci_checks = bool(getattr(args, "ci_checks", False))
     coverage_path = getattr(args, "coverage", "") or ""
+    # A dry run sends no request: each read that needs one is skipped, with a line saying so.
+    dry_run = bool(getattr(args, "dry_run", False))
     review_exit = 0
     lead = None
 
@@ -1489,7 +1564,7 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
 
     branch = current_branch()
     if platform == "github":
-        branch = resolve_merge_queue_branch(branch, prog="pr-comment")
+        branch = resolve_merge_queue_branch(branch, prog="pr-comment", offline=dry_run)
     try:
         review_section = ""
         if review:
@@ -1516,9 +1591,12 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
                 external=external, disclosure=disclosure, use_entire=use_entire,
                 from_note=from_note, rev_range=rev_range, prog="pr-comment",
                 changed_files=changed, strict_links=strict,
-                ci=read_ci(rev_range=rev_range, prog="pr-comment") if ci_checks else None,
+                ci=read_ci(rev_range=rev_range, prog="pr-comment", offline=dry_run) if ci_checks else None,
+                offline=dry_run,
             )
-            report = with_code_state(report, rev_range=rev_range, trace_dir=args.trace_dir)
+            report = with_code_state(
+                report, rev_range=rev_range, trace_dir=args.trace_dir, offline=dry_run, prog="pr-comment",
+            )
             report = with_coverage(
                 report, coverage_from_args(args, prog="pr-comment"), changed
             )
@@ -1563,7 +1641,7 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
         else:
             body = render_review_comment(review_section, lead)
 
-        if getattr(args, "dry_run", False):
+        if dry_run:
             sys.stdout.write(body)
             return review_exit
 

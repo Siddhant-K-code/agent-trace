@@ -25,7 +25,7 @@ The first lines say how many transcripts were read and how many sessions the
 report covers, with the reason for any gap:
 
 ```text
-Read 7 Claude Code session(s) from ~/.claude/projects. No persistent trace store was written; the temporary directory is deleted on exit.
+Read 7 Claude Code session(s) from /home/me/.claude/projects. No persistent trace store was written; the temporary directory is deleted on exit.
 Skills across 2 of 7 sessions since 2026-10-16 (5 started before the window). Availability reflects the filesystem now, not session time.
 ```
 
@@ -63,7 +63,7 @@ no list (for example, no skills were installed then) falls back to skill
 directories on disk now. The first line says how many sessions did each:
 
 ```text
-Read 506 GitHub Copilot session(s) from ~/.copilot/session-state. 479 recorded their available skills; the rest use skill directories on disk now. No persistent trace store was written; the temporary directory is deleted on exit.
+Read 506 GitHub Copilot session(s) from /home/me/.copilot/session-state. 479 recorded their available skills; the rest use skill directories on disk now. No persistent trace store was written; the temporary directory is deleted on exit.
 ```
 
 What each reader counts:
@@ -71,9 +71,9 @@ What each reader counts:
 | | GitHub Copilot | Codex |
 |---|---|---|
 | Available | `<available_skills>` in the system message | `<skills_instructions>` or `world_state` skills list |
-| Model load | `skill` tool call, or a `skill.invoked` event | read of a listed `SKILL.md` (Codex has no load event) |
+| Model load | `skill` tool call, or a `skill.invoked` event | read of a listed `SKILL.md`, or a `skills` `read` call for a packaged skill |
 | User load | typed prompt starts `/name` or mentions `$name` | prompt mentions `$name`, or a `<skill>` block injected for the user |
-| Skipped | session directories with no `events.jsonl` | files whose first record is not `session_meta`; approval review threads |
+| Skipped | session directories with no `events.jsonl`; files with no session records | files whose first record is not `session_meta`; approval review threads |
 
 - Copilot lists skills by name only. A skill's path comes from a
   `skill.invoked` event in any session, when that name always had the same
@@ -135,7 +135,7 @@ task needs it, run [`agent-strace skills eval`](skills-eval.md).
 | Claude Code | `--from-claude` (existing transcripts) or `setup --cli claude` | `Skill` tool call |
 | GitHub Copilot CLI and app | `--from-copilot` (existing logs), `setup --cli copilot`, or the plugin | `skill` tool call |
 | Gemini CLI | `setup --cli gemini` | `activate_skill` tool call |
-| OpenAI Codex | `--from-codex` (existing logs) or `setup --cli codex` | read of a `SKILL.md` |
+| OpenAI Codex | `--from-codex` (existing logs) or `setup --cli codex` | read of a `SKILL.md`, or a packaged skill read (`--from-codex`) |
 | Cursor | `setup --cli cursor` | read of a `SKILL.md` |
 
 For every agent, a recorded prompt that starts with `/name` or mentions
@@ -206,8 +206,9 @@ flowchart TB
 - **Availability is read from today's filesystem.** Older sessions see skills
   added later. Narrow `--since` to reduce this. `--from-copilot` and
   `--from-codex` use the list each session recorded instead (see
-  [Quick start](#quick-start)); JSON `availability_basis` is `recorded`, or
-  `mixed` when some sessions recorded none, with per-basis counts in
+  [Quick start](#quick-start)); JSON `availability_basis` is `recorded` when
+  every session recorded its list, `mixed` when only some did, and
+  `filesystem_now` otherwise, with per-basis counts in
   `availability_basis_sessions`.
 
 ### Who can invoke a skill
@@ -227,11 +228,15 @@ The [Agent Skills specification](https://agentskills.io/specification) defines
 neither key.
 
 - Only top-level frontmatter keys count. The value must be `true` or `false`,
-  in any case, optionally quoted. Any other value (`yes`, `on`, `1`, …) keeps
+  in any case, optionally quoted, with an optional trailing `# comment`. The
+  first occurrence of a key wins. Any other value (`yes`, `on`, `1`, …) keeps
   the default.
 - Client settings that override these keys are not read.
 - JSON: `model_invocable` and `user_invocable` on each `available` and
   `loaded` entry. They are `null` on a load whose definition was not found.
+  A skill that a session recorded (`--from-copilot`, `--from-codex`) but whose
+  `SKILL.md` is not on disk now keeps the defaults, with
+  `definition_found: false`.
 - Text: the Available list labels a skill `user-only`, `model-only`, or
   `not invocable`.
 
@@ -299,8 +304,9 @@ Indigo is invoked by the model. Green is invoked by the user.
 - Tool arguments: `skill` (Copilot, Claude Code), `command` (older Claude
   Code), `name` (Gemini). `plugin:name` is accepted. Arguments come from
   `arguments` or `tool_input`, and serialized strings are parsed.
-- A `SKILL.md` read is a read tool, a `file_read` event, or a shell reader
-  (`cat`, `head`, `sed -n`, …). Editing `SKILL.md` is not a load.
+- A `SKILL.md` read is a tool call whose path argument names it (other than
+  an edit or skill tool), a `file_read` event, or a shell reader (`cat`,
+  `head`, `sed -n`, …). Editing `SKILL.md` is not a load.
 - When the session recorded its skill list (`--from-copilot`, `--from-codex`),
   only a read of a listed skill's `SKILL.md` is a load. Reading another
   `SKILL.md`, for example while editing skills in a repo, is not.
@@ -310,8 +316,8 @@ Indigo is invoked by the model. Green is invoked by the user.
   a load. Claude Code transcripts store `/name` as
   `<command-name>/name</command-name>`, which counts the same way.
 - Each load records its event id, seconds since start, whether it came before
-  the first edit, and whether it succeeded (only when a linked `tool_result` or
-  `error` exists).
+  the first edit (a text editor `view` is not an edit), and whether it
+  succeeded (only when a linked `tool_result` or `error` exists).
 - A load with no definition on disk is still a load, with
   `definition_found: false`. Add its directory with `--skills-dir`.
 
@@ -421,7 +427,8 @@ should not load it.
 
 **Never loaded** lists skills that the model can invoke, were available in N or
 more sessions, and were loaded in none. It has four caveats. They appear in JSON
-as `caveats.never_loaded` and as one line in the text output:
+as `caveats.never_loaded`, and the text output prints the first two as one
+`Caveat` line, or only the first when every session recorded its skill list:
 
 - **Availability is not relevance.** No task in the window may have needed the
   skill.
@@ -484,6 +491,6 @@ favours fewer tool calls or lower cost ranks a session that skipped its tests
 above one that ran them.
 
 **Privacy:** the report never prints `SKILL.md` bodies, prompt text, command
-text, or absolute skill paths. It prints skill names, scanned directories
-(`~`-relative under your home), two-word signatures, skill-relative paths,
-event ids, and counts.
+text, or absolute skill paths. It prints skill names, the session workspace and
+scanned directories (`~`-relative under your home), two-word signatures,
+skill-relative paths, event ids, and counts.

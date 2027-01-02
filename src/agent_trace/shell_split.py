@@ -280,7 +280,19 @@ def _scan_command_line(
 
 def strip_heredocs(command: str) -> str:
     """Drop heredoc bodies and their terminator lines."""
+    return _split_heredocs(command)[0]
+
+
+def heredoc_bodies(command: str) -> list[str]:
+    """Return the body of each heredoc, in the order the command opens them."""
+    return _split_heredocs(command)[1]
+
+
+def _split_heredocs(command: str) -> tuple[str, list[str]]:
+    """Return the command without its heredoc bodies, and the bodies."""
     kept: list[str] = []
+    bodies: list[str] = []
+    body: list[str] = []
     pending: deque[tuple[str, bool, bool]] = deque()
     continued = False
     quote = ""
@@ -309,8 +321,11 @@ def strip_heredocs(command: str) -> str:
             if not continued and candidate == delimiter:
                 pending.popleft()
                 continued = False
+                bodies.append("\n".join(body))
+                body = []
             else:
                 continued = not quoted and _continues_line(candidate)
+                body.append(candidate)
             continue
         kept.append(line)
         if not continuing_command:
@@ -350,7 +365,10 @@ def strip_heredocs(command: str) -> str:
             "".join(pieces), logical_quote, logical_arithmetic_depth
         )
         pending.extend(openers)
-    return "\n".join(kept)
+    if pending:
+        # The command ends before the terminator. A shell still runs it.
+        bodies.append("\n".join(body))
+    return "\n".join(kept), bodies
 
 
 def strip_comments(command: str) -> str:

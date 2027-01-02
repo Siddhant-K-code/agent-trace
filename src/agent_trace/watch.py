@@ -112,6 +112,7 @@ from .store import TraceStore, validate_optional_tenant_id
 
 if TYPE_CHECKING:
     from .audit import Policy
+    from .destructive import DestructiveTracker
 
 
 # ---------------------------------------------------------------------------
@@ -1185,7 +1186,7 @@ class OperationRule:
 _WATCH_ACTIONS = ("terminal", "file", "kill", "pause", "require_approval")
 _OPERATION_RULE_ACTIONS = ("alert", "block")
 # The built-in rule names check_event looks for in built_in_rules.
-_CONFIG_BUILT_IN_RULES = ("mcp-poisoning", "loop", "cognitive-debt")
+_CONFIG_BUILT_IN_RULES = ("mcp-poisoning", "loop", "cognitive-debt", "destructive")
 
 
 class WatchConfigError(ValueError):
@@ -1368,6 +1369,8 @@ class WatcherConfig:
     # Built-in rule names enabled via --rules mcp-poisoning,budget:$5,...
     built_in_rules: set[str] = field(default_factory=set)
     cognitive_debt_threshold: float | None = None
+    # destructive.production_markers, for the built-in rule destructive
+    production_markers: tuple[str, ...] = ()
     # True when --policy or the --config file's watchers.scope.policy names
     # the scope policy file, so cmd_watch refuses a file it can't use.
     scope_policy_set: bool = False
@@ -1606,8 +1609,9 @@ class EventStreamer:
     and at stop().
 
     Each POST may take up to _STREAM_POST_TIMEOUT seconds and never follows
-    a redirect. A failed POST, a 3xx, or a status other than 200 or 202
-    gives one line on stderr, and the worker goes on with the next batch,
+    a redirect. Any 2xx answer is success, as for export --endpoint. A
+    failed POST, a 3xx, or any other status gives one line on stderr, and
+    the worker goes on with the next batch,
     even when the URL cannot be used at all. These lines name only the
     URL's scheme://host[:port] (see :func:`_stream_endpoint`) and never
     quote an exception message that can repeat the URL.
@@ -1774,7 +1778,7 @@ class EventStreamer:
         try:
             body = "\n".join(e.to_json() for e in events).encode("utf-8")
             status = self._post(body, "application/x-ndjson", otlp=False)
-            if status not in (200, 202):
+            if not 200 <= status < 300:
                 line = self._post_line("POST", f"returned {status}")
         except Exception as exc:
             line = self._post_line("POST", f"failed: {_stream_error_detail(exc)}")
@@ -1832,7 +1836,7 @@ class EventStreamer:
             try:
                 body = _otlp_body(payload, protocol)
                 status = self._post(body, _OTLP_CONTENT_TYPES[protocol], otlp=True)
-                if status not in (200, 202):
+                if not 200 <= status < 300:
                     line = self._post_line("OTLP POST", f"returned {status}")
             except _OtlpEncodeError as exc:
                 line = self._post_line("OTLP POST", f"failed: {exc}")
@@ -1963,6 +1967,8 @@ class WatchState:
     # one. Relative paths in tool calls resolve against it.
     session_cwd: str = ""
     mcp_scan_events: list[TraceEvent] = field(default_factory=list)
+    # Created at the first event when the rule destructive is on.
+    destructive_tracker: DestructiveTracker | None = None
 
     @property
     def paused(self) -> bool:
@@ -2366,6 +2372,9 @@ def _check_duration(config: WatcherConfig, state: WatchState) -> str | None:
     return None
 
 
+_DESTRUCTIVE_PREFIX = "DestructiveWatcher:"
+
+
 def check_event(
     event: TraceEvent,
     config: WatcherConfig,
@@ -2570,6 +2579,18 @@ def check_event(
             violations.append(
                 f"McpPoisoningWatcher: {finding.severity.upper()} {finding.kind}: "
                 f"{finding.message}"
+            )
+
+    # --- Built-in destructive command warning ---
+    if "destructive" in config.built_in_rules:
+        if state.destructive_tracker is None:
+            from .destructive import DestructiveTracker
+            state.destructive_tracker = DestructiveTracker(config.production_markers)
+        for found in state.destructive_tracker.add(0, event):
+            notes = [f"event {found.event_id}"]
+            notes.extend(f"{label} {step.event_id}" for label, step in found.steps())
+            violations.append(
+                f"{_DESTRUCTIVE_PREFIX} {found.severity.upper()} {found.rule} ({', '.join(notes)})"
             )
 
     return violations
@@ -2944,12 +2965,16 @@ def _limit_action(
     state: WatchState,
     project_budget_config: ProjectBudgetConfig | None,
 ) -> str | None:
-    """Return "kill" when the violation *message* must kill the agent.
+    """Return the action for *message* when --on-violation does not set it.
 
     --timeout and --budget kill whatever --on-violation says, and so does a
     project budget's per_session_max. A timeout does not kill an agent that
-    has already exited. None means the --on-violation action applies.
+    has already exited. The rule destructive only warns: where the action
+    would pause or kill the agent, its alert goes to the alert log instead.
+    None means the --on-violation action applies.
     """
+    if message.startswith(_DESTRUCTIVE_PREFIX):
+        return None if config.on_violation == "terminal" else "file"
     if message.startswith("DurationWatcher:"):
         if config.kill_on_timeout and not state.agent_exited:
             return "kill"
@@ -3600,6 +3625,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
     if builtin_rules:
         _apply_builtin_rules(builtin_rules, config, per_session_max)
 
+    if "destructive" in config.built_in_rules:
+        from .destructive import load_production_markers
+        config.production_markers = load_production_markers(".")
+
     dry_run = getattr(args, "dry_run", False)
 
     agent_pid = getattr(args, "agent_pid", None)
@@ -3683,7 +3712,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
 
 
 # The built-in rules a --rules value can list, as name or name:value.
-_BUILTIN_RULE_NAMES = ("mcp-poisoning", "loop", "budget", "timeout", "cognitive-debt")
+_BUILTIN_RULE_NAMES = ("mcp-poisoning", "loop", "budget", "timeout", "cognitive-debt", "destructive")
 _WHOLE_NUMBER = re.compile(r"[0-9]+", re.ASCII)
 
 
@@ -3695,9 +3724,9 @@ def _builtin_rule_value(name: str, value: str | None, item: str) -> Any:
     def refuse(problem: str) -> WatchRulesError:
         return WatchRulesError(f"{item!r}: {problem}")
 
-    if name == "mcp-poisoning":
+    if name in ("mcp-poisoning", "destructive"):
         if value is not None:
-            raise refuse("mcp-poisoning takes no value")
+            raise refuse(f"{name} takes no value")
         return None
     if name == "loop":
         if value is None:
@@ -3767,7 +3796,7 @@ def _parse_builtin_rules(spec: str) -> list[tuple[str, Any]]:
                 )
             raise WatchRulesError(
                 f"{item!r} is not a built-in rule or an existing file; the built-in "
-                "rules are mcp-poisoning, loop, budget, timeout and cognitive-debt"
+                "rules are mcp-poisoning, loop, budget, timeout, cognitive-debt and destructive"
             )
         # A second value would replace the first without a word.
         if any(seen == name for seen, _ in parsed):

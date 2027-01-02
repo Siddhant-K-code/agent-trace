@@ -1193,17 +1193,35 @@ class TestStreamLinesNameOnlyTheEndpoint(_ScriptedReceiverTestCase):
         )
         self._assert_no_markers(stderr)
 
-    def test_error_and_unexpected_statuses(self) -> None:
-        cases = (
-            (500, "failed: HTTP Error 500: Internal Server Error"),
-            (204, "returned 204"),
-        )
+    def test_error_status(self) -> None:
         for otlp, label in _MODES:
-            for status, outcome in cases:
+            with self.subTest(otlp=otlp):
+                self.server.script((500, 0.0))
+                self._assert_line(
+                    self._stream(self._marked_url(), otlp=otlp), label,
+                    "failed: HTTP Error 500: Internal Server Error",
+                )
+                self.assertEqual(self.server.methods(), ["POST"])
+
+    def test_any_2xx_is_success(self) -> None:
+        # As for export --endpoint. main printed "returned 201" and
+        # "returned 204" for a batch the receiver had taken.
+        for otlp, _ in _MODES:
+            for status in (200, 201, 202, 204):
                 with self.subTest(otlp=otlp, status=status):
                     self.server.script((status, 0.0))
-                    self._assert_line(self._stream(self._marked_url(), otlp=otlp), label, outcome)
+                    self.assertEqual(self._stream(self._marked_url(), otlp=otlp), "")
                     self.assertEqual(self.server.methods(), ["POST"])
+
+    def test_status_outside_2xx_is_reported(self) -> None:
+        # The opener raises HTTPError for these, so only a stub returns one.
+        for otlp, label in _MODES:
+            for status in (101, 304):
+                with self.subTest(otlp=otlp, status=status), \
+                        patch.object(watch_module.EventStreamer, "_post", return_value=status):
+                    self._assert_line(
+                        self._stream(self._marked_url(), otlp=otlp), label, f"returned {status}",
+                    )
 
     def test_redirects_are_reported_and_not_followed(self) -> None:
         # The Location of each 3xx is a URL whose GET gets 200; urlopen would

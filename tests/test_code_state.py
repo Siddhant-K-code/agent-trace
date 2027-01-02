@@ -950,6 +950,26 @@ class TestCheckDirectories(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(self.directories(command), expected)
 
+    def test_a_check_behind_a_wrapper_or_in_bash_c(self):
+        # The checks that review reads there get a state too.
+        cases = {
+            "timeout 600 pytest": ["."],
+            "sudo -u ci env CI=1 pytest": ["."],
+            "cd api && nohup pytest": ["api"],
+            "./node_modules/.bin/jest": ["."],
+            "bash -c 'pytest -q'": ["."],
+            "timeout 60 bash -lc 'cd api && pytest'": ["api"],
+            "bash -c 'cd $DIR && pytest'": [None],
+            "bash -c 'pytest &'": [None],
+            # Not a check, as in review.
+            "./scripts/test.sh": [],
+            "bash scripts/test.sh": [],
+            "bash -c 'pytest' && cd api": [],
+        }
+        for command, expected in cases.items():
+            with self.subTest(command=command):
+                self.assertEqual(self.directories(command), expected)
+
     def test_a_path_in_another_repository(self):
         for name in ("one", "one/worktrees/two", "three"):
             os.makedirs(os.path.join(self.root, name, ".git"))
@@ -962,6 +982,13 @@ class TestCheckDirectories(unittest.TestCase):
             "echo $(date); pytest ../three": [None],
             "pytest tests/test_a.py --basetemp=/tmp/x --junitxml=../report.xml": ["one"],
             f"{other}/.venv/bin/python -m pytest": ["one"],
+            # A wrapper that runs the check there.
+            "env -C ../three pytest": [None],
+            "uv run --directory=../three pytest": [None],
+            "bash -c 'sudo -D ../three pytest'": [None],
+            "echo $(date); env --chdir=../three pytest": [None],
+            "uv run --with ./plugin pytest": ["one"],
+            "PYTHONPATH=../three pytest": ["one"],
         }.items():
             with self.subTest(command=command):
                 self.assertEqual(self.directories(command, cwd="one"), expected)

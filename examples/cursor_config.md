@@ -50,8 +50,13 @@ Open `~/.cursor/mcp.json` (or `.cursor/mcp.json` in your project):
 }
 ```
 
-The pattern: replace the original `command` with `agent-trace` and prepend
+The pattern: replace the original `command` with `agent-strace` and prepend
 `record --name <label> --` to the original args.
+
+This records only MCP traffic. To record the agent's own prompts, shell
+commands and file edits too, install the Cursor hooks with
+`agent-strace setup --cli cursor`. See
+[Cursor hooks](https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/setup.md#cursor-hooks).
 
 ### 3. Use Cursor normally
 

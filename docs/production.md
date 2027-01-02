@@ -1,5 +1,11 @@
 # Production tracing (OTLP export)
 
+Use this page to send recorded sessions to an OpenTelemetry backend you
+already run, such as Jaeger, Grafana Tempo, Honeycomb, Datadog or Phoenix:
+`agent-strace export --endpoint URL` after a session ends, or
+`agent-strace watch --stream-to URL --stream-otlp` while it runs. Both send
+OTLP over HTTP only, as JSON or protobuf, with no gRPC.
+
 For an [agent-strace collector](collector-contract.md), see
 [Upload sessions across repositories](setup.md#upload-sessions-across-repositories).
 That workflow supports automatic metadata uploads for new hook sessions
@@ -59,7 +65,7 @@ agent-strace export <session-id> --format otlp-genai \
 | Evaluation results | None; `export --scores --backend otlp` sends them as `agent_strace.eval.score` gauges | A `gen_ai.evaluation.result` event on the root per result `eval run` or `eval ci` saved; see [Evaluation results](#evaluation-results) |
 
 `--format otlp` keeps its span and attribute names for backwards compatibility.
-Two of its values change in this release, as in `otlp-genai`: see
+Two of its values changed in 0.115.0, as in `otlp-genai`: see
 [Changed values](#changed-values). See [ADR-0011](https://github.com/Siddhant-K-code/agent-trace/blob/main/ADRs/0011-otlp-genai-semantic-conventions.md) for design rationale.
 
 ### Spans and attributes
@@ -286,7 +292,11 @@ the content attributes above and in the events and keys that carried it
 before. Secrets are removed when a session is recorded, unless it was recorded
 with `--no-redact`; see [Secret redaction](security.md#secret-redaction).
 Export has no option that leaves the content out, so do not send a session
-whose prompts or tool output must not leave the machine.
+whose prompts or tool output must not leave the machine. `--anonymize` does
+not help here: it writes anonymized JSON, OCSF or ATIF to a file or stdout
+only. Export refuses it with `--format otlp`, `otlp-genai` and `temporal`, and
+with `--endpoint`, `--scores`, `--metrics` and `--backend`, for example
+`--endpoint is not used with --anonymize, which only writes a file; use --output`.
 
 #### Evaluation results
 
@@ -340,10 +350,10 @@ kept for backends and queries that read them:
 - `service.version` on the resource. It is a core OpenTelemetry attribute,
   outside the GenAI registry the check reads.
 
-#### Renamed in this release
+#### Renamed in 0.115.0
 
 Dashboards, alerts and queries on the earlier `otlp-genai` names need
-updating. `--format otlp` keeps its names, but two of its values change; see
+updating. `--format otlp` keeps its names, but two of its values changed; see
 [Changed values](#changed-values).
 
 | Earlier | Now |
@@ -358,12 +368,12 @@ updating. `--format otlp` keeps its names, but two of its values change; see
 | Scope version `genai-semconv-1.27` | the agent-strace version |
 | `gen_ai.provider.name` `unknown` on a Codex `chat` span | from the model, such as `openai` for `gpt-5.3-codex`; `unknown` when the model names no provider |
 | `gen_ai.provider.name` `openai` on the root of an `openai-codex` session recorded without hook attribution | `unknown`, as for a hook-recorded Codex session |
-| `gen_ai.provider.name` from the model family or the agent on the `chat` span of a Bedrock model, such as `anthropic` for `us.anthropic.claude-sonnet-4-5-20250929-v1:0` | `aws.bedrock` |
+| `gen_ai.provider.name` from the model family or the agent on the `chat` span of a Bedrock model, such as `anthropic` for `us.anthropic.claude-sonnet-4-5-20250929-v1:0` | `aws.bedrock`, from 0.123.0 |
 
 #### Changed values
 
-Both `--format otlp` and `--format otlp-genai` change these values in this
-release:
+Both `--format otlp` and `--format otlp-genai` changed these values in
+0.115.0:
 
 | Attribute | Earlier | Now |
 |---|---|---|
@@ -427,7 +437,7 @@ agent-strace export <session-id> --format otlp-genai --include-subagents \
 
 Both formats emit `gen_ai.conversation.id` when the agent supplied its own
 session ID: hook sessions whose payload carries `session_id` (Claude Code,
-GitHub Copilot CLI, Codex, Gemini CLI, Cursor), and `import` of Claude Code
+GitHub Copilot CLI, Codex, Gemini CLI, Cursor, OpenCode, Amp), and `import` of Claude Code
 JSONL transcripts. The value is the agent's full
 session ID, not the agent-strace session ID. Sessions without one (`record`,
 proxy, SDK integrations, and sessions recorded before this field existed)
@@ -451,7 +461,7 @@ collector and every reader that shares the trace store before the clients
 that write it. Sessions without a native ID do not write the key and stay
 readable by older versions.
 
-From this release, readers and the collector ignore metadata and event keys
+From v0.107.0, readers and the collector ignore metadata and event keys
 they do not know and keep them when they rewrite the record, so later
 additive fields do not need this ordering.
 
@@ -609,6 +619,22 @@ agent-strace encodes protobuf with the standard library and has no gRPC
 exporter. A collector that answers 415 Unsupported Media Type gets a hint that
 names the other `--protocol`. See [`export`](commands.md#export).
 
+`--endpoint` is the collector's base URL. Export appends `/v1/traces` unless
+the path already ends with it, and keeps the query, as
+[watch](#live-otlp-streaming) does. `--header 'NAME: VALUE'` adds a header
+and can be repeated. Export follows no redirect and waits up to 30 seconds.
+A 2xx answer prints one line on stderr and exits 0; anything else, a refused
+connection included, prints the error and exits 1:
+
+```text
+Exported 11 events to http://127.0.0.1:48731 (HTTP 200)
+OTLP export to http://127.0.0.1:9 failed: [Errno 61] Connection refused
+```
+
+Without a session ID, export sends the newest session in the store.
+[examples/production_tracing.md](https://github.com/Siddhant-K-code/agent-trace/blob/main/examples/production_tracing.md)
+has a Claude Code `SessionEnd` hook that exports each session when it ends.
+
 ### Phoenix / OpenInference
 
 Phoenix's `/v1/traces` takes only OTLP protobuf, so pass
@@ -749,8 +775,10 @@ python3 -m json.tool examples/otlp/genai-conformance.json >/dev/null
 PYTHONPATH=src python3 -m unittest tests.test_otlp_conformance -v
 ```
 
-Backend metadata and limitations are in
+Backend metadata and limitations for Phoenix, Langfuse, Honeycomb and Datadog
+are in
 [`examples/otlp/backend-recipes.json`](https://github.com/Siddhant-K-code/agent-trace/blob/main/examples/otlp/backend-recipes.json).
+The other recipes on this page have no entry there.
 
 ---
 
@@ -928,13 +956,20 @@ Export per-session behavioral metrics as OTLP gauge metrics:
 
 ```bash
 export OTEL_EXPORTER_OTLP_ENDPOINT=https://api.honeycomb.io
+export OTEL_EXPORTER_OTLP_HEADERS="x-honeycomb-team=$HONEYCOMB_API_KEY"
 
 agent-strace export --metrics --backend otlp --since 30d
 ```
 
-The metrics are POSTed to `--otlp-endpoint`, else `OTEL_EXPORTER_OTLP_ENDPOINT`,
-with `/v1/metrics` appended. The POST does not follow redirects, so pass the
-final URL.
+The metrics are POSTed as OTLP JSON to `--otlp-endpoint`, else
+`OTEL_EXPORTER_OTLP_ENDPOINT`, with `/v1/metrics` appended. Headers come from
+`--otlp-headers`, else `OTEL_EXPORTER_OTLP_HEADERS`, as
+`name=value,name=value`. The POST does not follow redirects, so pass the
+final URL. Any 2xx answer is success, and export prints `OTLP metrics:
+exported 6 data points for 1 session(s)` on stderr. Any other answer, a
+network error, or no answer within 30 seconds prints `OTLP metrics export to
+scheme://host[:port] failed: <reason>`, with the start of an error body on an
+indented line, and exits 1.
 
 `--since` takes a number of days, as `N` or `Nd`, such as `30d` or `0.5d`.
 Hours and dates are refused. Export reads every session in the store before it
@@ -950,7 +985,11 @@ outside the window, stops the export with one line and exit 1, such as
 | `agent_strace.session.retry_rate` | Consecutive same-tool retries / tool calls |
 | `agent_strace.session.blast_radius` | Distinct files written |
 | `agent_strace.session.duration_s` | Wall-clock session duration |
-| `agent_strace.eval.score` | Judge score per session |
+| `agent_strace.session.tool_calls` | Tool calls |
+| `agent_strace.eval.score` | Judge score per session, with `--scores` only |
+
+Each data point carries `session_id` (the first 12 characters) and
+`agent_name`, and each score also `judge`.
 
 `agent_strace.session.cost_usd` prices recorded token usage, cache reads and
 writes included, at the model's rates. Earlier versions priced each session's
@@ -1386,3 +1425,26 @@ on stdout:
 agent-strace export <session-id> --format otlp --output trace.json
 jq . trace.json
 ```
+
+Without `--output`, the file is `trace-<first 12 characters of the session
+ID>-<format>.json`, such as `trace-demo-session-otlp.json`, and stderr names
+it. To list each span with its status code
+and `error.type`, here for the repository's
+[synthetic session](https://github.com/Siddhant-K-code/agent-trace/blob/main/tests/fixtures/otlp_genai/session.json):
+
+```bash
+agent-strace export <session-id> --format otlp-genai --output trace.json
+jq -r '.resourceSpans[].scopeSpans[].spans[]
+  | ([.attributes[] | select(.key == "error.type") | .value.stringValue] | first) as $e
+  | "\(.status.code) \(.name)" + (if $e then " (\($e))" else "" end)' trace.json
+```
+
+```text
+2 invoke_agent claude-code (ShellError)
+0 chat claude-3-5-sonnet
+0 execute_tool Read
+2 execute_tool Bash (ShellError)
+0 execute_tool Search
+```
+
+Status code `2` is ERROR and `0` is UNSET; see [Span status](#span-status).

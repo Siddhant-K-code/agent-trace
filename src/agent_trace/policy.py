@@ -8,8 +8,12 @@ covers exactly the files read/written and commands run. The output is a valid
 from __future__ import annotations
 
 import argparse
+import errno
 import json
+import os
 import re
+import secrets
+import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +21,8 @@ from typing import TextIO
 
 from .audit import _extract_urls, policy_check
 from .event_data import require_object_event_data
+from .fileutil import commit_atomic, discard_staged
+from .global_scope import git_root
 from .inert import inert
 from .models import EventType
 from .store import TraceStore
@@ -156,9 +162,9 @@ def _collapse_commands(cmds: list[str]) -> list[str]:
 
     patterns: list[str] = []
     for base, variants in bases.items():
-        if len(variants) == 1 and variants[0] == base:
+        if any(v.strip() == base for v in variants):
             patterns.append(base)
-        else:
+        if any(v.strip() != base for v in variants):
             patterns.append(f"{base} *")
 
     return sorted(patterns)
@@ -413,7 +419,8 @@ def cmd_policy(args: argparse.Namespace) -> int:
             return 1
         session_ids_raw = [s.session_id for s in all_sessions]
 
-    # Default: dry-run when no --output given
+    # --output defaults to .agent-scope.json, so only an empty --output ""
+    # gets here without a file to write; print the policy instead.
     if not output_path and not dry_run:
         dry_run = True
 
@@ -434,6 +441,153 @@ def cmd_policy(args: argparse.Namespace) -> int:
 
     policy_dict = render_policy_json(suggestion)
     out_path = Path(output_path)
-    out_path.write_text(json.dumps(policy_dict, indent=2) + "\n", newline="\n")
+    try:
+        backup = write_policy_file(out_path, json.dumps(policy_dict, indent=2) + "\n")
+    except PolicyPathError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
+    if backup is not None:
+        sys.stderr.write(f"Backed up the previous policy file: {inert(backup)}\n")
     sys.stdout.write(f"Policy written to {out_path}\n")
     return 0
+
+
+# ---------------------------------------------------------------------------
+# Writing the policy file
+# ---------------------------------------------------------------------------
+
+def write_policy_file(path: Path, text: str) -> Path | None:
+    """Write *text* to *path*, first keeping the content it replaces in ``<name>.agent-strace.bak``.
+
+    Returns the backup path, or None when there was no file to back up. A
+    file that already holds *text* is left as it is, with no backup.
+
+    The suffix is setup's, so a ``<name>.bak`` the user made is never
+    replaced. setup keeps its copy once, since that copy holds the file from
+    before agent-strace changed it. A policy file is generated again and
+    again, and a hand-written one may be edited between runs, so this backup
+    is replaced on every run: it always holds the version this run replaced.
+
+    Both files are written atomically. The policy keeps the mode of the file
+    it replaces, or gets the default mode of a new file, 0666 less the umask,
+    and the backup gets the mode of the file it copies. A symlinked *path*
+    stays a link: its target is replaced, and the backup goes beside *path*.
+    A file the user cannot write, such as a read-only one, raises
+    PermissionError with nothing written, as the plain write before did: a
+    rename would replace it.
+
+    A *path* that leads out of its project folder (see _project_folder), by
+    a link to a file elsewhere or through a linked folder, raises
+    PolicyPathError before anything is read or written. Otherwise a link a
+    repository ships would have this replace a file of the user's, such as
+    a dotfile, and copy that file's content into the backup beside *path*.
+    """
+    target = _target_inside_project(path)
+    data = text.encode("utf-8")
+    try:
+        previous = target.read_bytes()
+    except FileNotFoundError:
+        _replace_bytes(target, data, None)
+        return None
+    if not os.access(target, os.W_OK):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+    if previous == data:
+        return None
+    mode = stat.S_IMODE(os.stat(target).st_mode)
+    backup = path.with_name(path.name + ".agent-strace.bak")
+    _replace_bytes(backup, previous, mode)
+    _replace_bytes(target, data, mode)
+    return backup
+
+
+class PolicyPathError(ValueError):
+    """A policy file path that leads out of its project folder. The message is the line to print."""
+
+
+def _real(path: Path | str) -> Path:
+    return Path(os.path.realpath(path))
+
+
+def _real_home() -> Path | None:
+    try:
+        return _real(Path.home())
+    except (OSError, RuntimeError, KeyError):
+        return None
+
+
+def _project_folder(folder: Path) -> Path:
+    """Return the folder that a policy file in *folder*, an absolute path, may lead into.
+
+    That is the git work tree, or outside git the folder itself, as for
+    the setup that hooks record (config_inventory): the current
+    directory's when *folder* is in it, so the default ``.agent-scope.json``
+    may lead anywhere in the current work tree or, outside git, the current
+    directory. Any other *folder* gets its own work tree, the nearest one
+    above it, or itself. A work tree that is the home folder or above it,
+    such as a dotfiles repository in the home folder, holds the user's own
+    files, so it does not count: the limit is then the folder itself.
+    """
+    home = _real_home()
+
+    def limit(start: Path) -> Path:
+        root = git_root(start)
+        if root is None or (home is not None and home.is_relative_to(_real(root))):
+            return start
+        return root
+
+    current = limit(Path(os.getcwd()))
+    return current if folder.is_relative_to(current) else limit(folder)
+
+
+def _target_inside_project(path: Path) -> Path:
+    """Return the file that writing *path* replaces, resolving every link on the way.
+
+    Raises PolicyPathError, naming *path* and where it leads, when that
+    file, or the folder that gets the backup beside *path*, is outside the
+    project folder of the folder that holds *path*, or when the links do
+    not end, as in a loop.
+    """
+    target = _real(path)
+    if os.path.islink(target):
+        raise PolicyPathError(f"Not written: {inert(path)} is a link that does not resolve to a file")
+    folder = _real(_project_folder(Path(os.path.abspath(path)).parent))
+    if not target.is_relative_to(folder):
+        raise PolicyPathError(
+            f"Not written: {inert(path)} links to {inert(target)}, outside {inert(folder)}"
+        )
+    beside = _real(path.parent)
+    if not beside.is_relative_to(folder):
+        # A linked folder out of the project holding a link back into it.
+        raise PolicyPathError(
+            f"Not written: the folder of {inert(path)} links to {inert(beside)}, outside {inert(folder)}"
+        )
+    return target
+
+
+def _replace_bytes(path: Path, data: bytes, mode: int | None) -> None:
+    """Write *data* to a new file beside *path*, then rename it over *path*.
+
+    With *mode* None the new file gets 0666 less the umask, as a plain write
+    gives a new file.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    for _ in range(100):
+        temporary = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
+        try:
+            descriptor = os.open(temporary, flags, 0o666)
+        except FileExistsError:
+            continue
+        break
+    else:
+        raise FileExistsError(f"no free temporary name beside {inert(path)}")
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if mode is not None:
+            os.chmod(temporary, mode)
+        commit_atomic(str(temporary), path)
+    except BaseException:
+        discard_staged(str(temporary))
+        raise

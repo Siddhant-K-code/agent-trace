@@ -33,7 +33,7 @@ from .runner_summary import (
     summary_evidence,
 )
 from .session_paths import command_text, is_shell_call, session_cwd
-from .validation_commands import segment_label, shell_shape
+from .validation_commands import run_shape, segment_label, shell_shape
 
 _COMMAND_KEYS = ("command", "cmd", "argv")
 _PATH_KEYS = ("file_path", "path", "file", "uri", "cwd", "workdir")
@@ -530,7 +530,7 @@ def _tool_evidence(event: TraceEvent, call: TraceEvent | None) -> tuple[str, dic
     shell = call is not None and is_shell_call(call)
     status, _, reason = tool_result_status(event, read_exit_text=shell)
     if shell and call is not None and (status == "passed" or reason == "no exit status"):
-        shape = shell_shape(command_text(call))
+        shape = run_shape(command_text(call))
         labels = [label for label, _ in filter(None, map(segment_label, shape.segments))]
         skipped = {
             label: summary.skipped for label, summary in summary_evidence(labels, event).items()

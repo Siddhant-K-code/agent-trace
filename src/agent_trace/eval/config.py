@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..capture_settings import strict_config_lines
+
 
 @dataclass
 class ScorerConfig:
@@ -86,8 +88,13 @@ def _parse_minimal_yaml(text: str) -> dict:
     - key:                (mapping block — indented children follow)
     - - key: value        (list of mappings)
     - - scalar            (list of scalars)
+
+    Lines end only at CRLF, CR or LF, as in YAML. Text that holds another
+    character str.splitlines() ends a line at, such as U+000C or U+2028,
+    raises LineBreakError (a ValueError) naming its line, so the gate loader
+    refuses the file and the legacy loader falls back to the defaults.
     """
-    lines = text.splitlines()
+    lines = strict_config_lines(text)
 
     def _skip_blanks(idx: int) -> int:
         while idx < len(lines) and (not lines[idx].strip() or lines[idx].strip().startswith("#")):

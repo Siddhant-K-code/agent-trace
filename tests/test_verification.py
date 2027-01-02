@@ -216,14 +216,35 @@ class VerificationTests(unittest.TestCase):
     def test_hidden_launch_or_redirected_arguments_do_not_match_a_single_run(self):
         for first, second in (
             ("pytest a.py >|out b.py", "pytest a.py"),
-            ("pytest a.py", "pytest a.py && env pytest other.py"),
             ("pytest a.py", "pytest a.py || python -I -m pytest b.py"),
-            ("python -m unittest a", "env python -m unittest b && python -m unittest a"),
             ("python -m unittest a", "python -m unittest a && ./python -munittest b"),
         ):
             with self.subTest(second=second):
                 fact = reports(pair(command=first) + pair(1, second))[3]
                 self.assertEqual((fact["invocation"], fact["selection"]), ("unknown", "unknown"))
+        # A runner behind env is a second run of the same runner, so the
+        # call has no outcome of its own to compare.
+        for first, second in (
+            ("pytest a.py", "pytest a.py && env pytest other.py"),
+            ("python -m unittest a", "env python -m unittest b && python -m unittest a"),
+        ):
+            with self.subTest(second=second):
+                self.assertNotIn(3, reports(pair(command=first) + pair(1, second)))
+
+    def test_a_runner_behind_a_wrapper_or_in_bash_c_gets_a_fact(self):
+        for command, compared in (
+            ("timeout 600 pytest a.py", ("same", "same")),
+            ("nohup pytest a.py", ("same", "same")),
+            ("./node_modules/.bin/jest", ("same", "unknown")),
+            # The script is one quoted word, so its arguments are not read.
+            ("bash -c 'pytest a.py'", ("unknown", "unknown")),
+        ):
+            with self.subTest(command=command):
+                facts = reports(pair(command=command, exit_code=1) + pair(1, command, exit_code=0))
+                self.assertEqual((facts[1]["outcome"], facts[1]["source"], facts[1]["prior_seq"]),
+                                 ("failed", "exit_code", 0))
+                self.assertEqual((facts[3]["outcome"], facts[3]["prior_seq"]), ("passed", 1))
+                self.assertEqual((facts[3]["invocation"], facts[3]["selection"]), compared)
 
     def test_repeated_pytest_filters_cannot_be_compared_as_an_unordered_set(self):
         for flag in ("-k", "-m"):
@@ -285,9 +306,18 @@ class VerificationTests(unittest.TestCase):
             (pair(result="[OMITTED]", failure=True), ("omitted", "unknown", "none")),
             (pair(result="", failure=True, content_omitted=True), ("omitted", "unknown", "none")),
             (pair(result="Exit code 1", failure=True, capture="metadata-only"), ("omitted", "unknown", "none")),
-            (pair(result="Exit code 1\nFF... (truncated)", failure=True), ("truncated", "unknown", "none")),
-            (pair(result="Exit code 1", failure=True, truncated=True), ("truncated", "unknown", "none")),
-            (pair(result="Exit code 1", failure=True, output_truncated=True), ("truncated", "unknown", "none")),
+            (pair(result="Exit code 1\nFF... (truncated)", failure=True), ("truncated", "failed", "exit_code")),
+            (pair(result="Exit code 1", failure=True, truncated=True), ("truncated", "failed", "exit_code")),
+            (pair(result="Exit code 1", failure=True, output_truncated=True), ("truncated", "failed", "exit_code")),
+            (pair(result="FF... (truncated)", failure=True), ("truncated", "unknown", "none")),
+            (pair(result="FF... (truncated)", exit_code=1), ("truncated", "failed", "exit_code")),
+            (pair(result="1 failed in 0.01s", stderr="warning... (truncated)", is_error=True),
+             ("truncated", "unknown", "none")),
+            # Only the command itself says so here, and its summary is cut.
+            (pair(result="Exit code 1\nFF... (truncated)"), ("truncated", "unknown", "none")),
+            (pair(result="Exit code 5\n... (truncated)", failure=True), ("truncated", "unknown", "none")),
+            (pair(command="cd src && pytest", result="Exit code 1\nFF... (truncated)", failure=True),
+             ("truncated", "unknown", "none")),
             (pair(result="Exit code 1", failure=True, content_preview="[OMITTED]"), ("omitted", "unknown", "none")),
             (pair(result="Exit code 5\nno tests ran", failure=True), ("recorded", "unknown", "none")),
             (pair(command="cd src && pytest", result="Exit code 1", failure=True), ("recorded", "unknown", "none")),
@@ -380,6 +410,43 @@ class VerificationTests(unittest.TestCase):
                 self.assertEqual(self.comparison((first, plain), (second, plain))[1], "unknown")
         for repeated in ("SKIP_SLOW=1 pytest private.py", "uv run pytest private.py"):
             self.assertEqual(self.comparison((repeated, plain), (repeated, plain)), ("same", "same"))
+
+    def test_a_test_edited_before_its_retry_is_not_the_same_selection(self):
+        def edit(path, **args):
+            return {"tool_name": "Edit", "arguments": {"file_path": path, **args}}
+
+        def shell(command):
+            return {"tool_name": "Bash", "command": command}
+
+        cwd = "/home/me/tests/app"
+        for call, expected in [
+            (edit("/home/me/tests/app/tests/test_pay.py", new_string="assert True"), "unknown"),
+            (edit("tests/conftest.py"), "unknown"),
+            (edit("tests/expected.json"), "unknown"),
+            (shell("sed -i 's/100/90/' tests/test_pay.py"), "unknown"),
+            (shell("sed -i 's/100/90/' tests/fixtures/expected.json"), "unknown"),
+            (shell("echo 90 > tests/expected.txt"), "unknown"),
+            (shell("cp /tmp/golden.json tests/fixtures/"), "unknown"),
+            (shell("rm tests/test_pay.py"), "unknown"),
+            (shell("rm -rf tests"), "unknown"),
+            (shell("cp /tmp/test_pay.py tests"), "unknown"),
+            (edit("/home/me/tests/app/src/pay.py"), "same"),
+            (shell("sed -i 's/100/90/' src/pay.py"), "same"),
+            (shell("ls > tests/files.log"), "same"),
+            ({"tool_name": "Read", "arguments": {"file_path": "tests/test_pay.py"}}, "same"),
+        ]:
+            with self.subTest(call=call):
+                between = pair(1)
+                between[0].data = call
+                between[1].data = {"tool_name": call["tool_name"], "result": "ok"}
+                start = TraceEvent(event_type=EventType.SESSION_START, timestamp=1700000000,
+                                   session_id="example-0001", event_id="start", data={"cwd": cwd})
+                run = "pytest tests/test_pay.py"
+                fact = reports([start, *pair(command=run, exit_code=1), *between, *pair(2, run, exit_code=0)])[6]
+                self.assertEqual((fact["outcome"], fact["invocation"], fact["selection"]), ("passed", "same", expected))
+        # The run's own call can change the test after it ran.
+        first = pair(command="pytest a.py; rm tests/test_b.py", result="1 failed in 0.01s")
+        self.assertEqual(reports(first + pair(1, "pytest a.py"))[3]["selection"], "unknown")
 
     def test_other_commands_before_the_runner_must_match(self):
         plain = {}
@@ -511,7 +578,8 @@ class VerificationPushTests(PushCase):
     def test_a_hooked_failure_and_its_retry(self):
         # Claude Code reports a failed command through PostToolUseFailure.
         sid = "hooked-0001"
-        replies = [("post-tool-failure", {"error": "Exit code 1\n1 failed in 0.01s"}),
+        # The first failure is longer than the hook keeps.
+        replies = [("post-tool-failure", {"error": f"Exit code 1\n{'F' * 5000}\n1 failed in 0.01s"}),
                    ("post-tool", {"tool_response": {"stdout": "1 passed in 0.01s", "stderr": ""}})]
         with mock.patch.dict(os.environ, AGENT_TRACE_DIR=str(self.traces)):
             self.hook(["session-start"], {"session_id": sid, "cwd": self.project, "source": "startup"})

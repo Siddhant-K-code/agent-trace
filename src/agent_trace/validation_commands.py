@@ -6,10 +6,10 @@ import re
 from dataclasses import dataclass
 from typing import Sequence
 
+from .masked_exit import _WRAPPERS as _LINT_WRAPPERS, _command_words, shell_script
 from .shell_split import is_operator, split_tokens
 
 _SUBSTITUTION_RE = re.compile(r"\$\(|`|<\(|>\(")
-_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 # Each entry is (token prefix, label, kind). The label is a fixed string, so
 # the report never repeats a recorded command.
@@ -41,7 +41,7 @@ _VALIDATION_PREFIXES: tuple[tuple[tuple[str, ...], str, str], ...] = (
     (("mvn", "test"), "mvn test", "test"),
     (("mvn", "verify"), "mvn verify", "test"),
     (("gradle", "test"), "gradle test", "test"),
-    (("./gradlew", "test"), "gradle test", "test"),
+    (("gradlew", "test"), "gradle test", "test"),
     (("dotnet", "test"), "dotnet test", "test"),
     (("swift", "test"), "swift test", "test"),
     (("swift", "build"), "swift build", "check"),
@@ -100,24 +100,74 @@ _XCODE_PRINT_ONLY = frozenset({
     "-version",
 })
 _SWIFT_PRINT_ONLY = frozenset({"--help", "-h", "--print-manifest-job-graph", "--show-bin-path", "--version"})
-_WRAPPERS: tuple[tuple[str, ...], ...] = (
-    ("uv", "run"), ("poetry", "run"), ("pipenv", "run"), ("hatch", "run"),
-    ("bundle", "exec"), ("xcrun",), ("npx",), ("bunx",), ("pnpm", "exec"), ("yarn", "exec"),
-)
+# Wrappers read here on top of the ones lint reads (masked_exit._WRAPPERS).
+_WRAPPERS: tuple[tuple[str, ...], ...] = (("xcrun",),)
+# How many ``bash -c`` scripts inside each other are read.
+_MAX_SCRIPTS = 3
+# Wrapper options after which the exit status is not the command's: help and
+# version, and sudo's list, edit, validate, background and timestamp options.
+_PRINTS_ONLY = frozenset({"--help", "--version"})
+_SUDO_NO_RUN = frozenset({"--list", "--edit", "--validate", "--background", "--remove-timestamp"})
+_SUDO_NO_RUN_LETTERS = frozenset("levbKV")
+_SUDO_VALUES = dict(_LINT_WRAPPERS)[("sudo",)]
+# command -pv looks a command up, as command -v does.
+_LOOKUP_RE = re.compile(r"-[pvV]*[vV][pvV]*")
+
+
+def _runs_nothing(words: Sequence[str]) -> bool:
+    """True when the wrapper *words* in front of a command do not exit with its status.
+
+    ``sudo -l pytest`` and ``env --help pytest`` run no test, and
+    ``sudo -b pytest`` returns before it ends.
+    """
+    index = 0
+    while index < len(words):
+        word = words[index]
+        index += 1
+        if word in _PRINTS_ONLY or (
+            word.lower() == "command" and index < len(words) and _LOOKUP_RE.fullmatch(words[index])
+        ):
+            return True
+        if word.lower() != "sudo":
+            continue
+        while index < len(words) and words[index].startswith("-") and words[index] != "--":
+            option = words[index]
+            index += 1
+            if option.partition("=")[0] in _SUDO_NO_RUN:
+                return True
+            for letter in "" if option.startswith("--") else option[1:]:
+                if letter in _SUDO_NO_RUN_LETTERS:
+                    return True
+                if "-" + letter in _SUDO_VALUES:
+                    break  # the rest of the word is its value, as in -ulev
+            if option in _SUDO_VALUES:
+                index += 1
+    return False
 
 
 def strip_prefixes(tokens: Sequence[str]) -> list[str]:
+    """Return the words of the command that a segment runs, from its end.
+
+    Environment assignments are skipped, and so are the wrappers that lint
+    reads for a test runner, with their options: ``env``, ``sudo``,
+    ``timeout DURATION``, ``nohup``, ``uv run`` and the rest (see
+    :func:`masked_exit._command_words`), and ``xcrun``. A reserved word such
+    as ``!`` is not skipped, since it changes the exit status, and neither is
+    a wrapper whose options keep its status from being the command's, as in
+    ``sudo -l``, ``sudo -b`` or ``--help``.
+    """
     tokens = list(tokens)
-    while tokens and _ENV_ASSIGN_RE.match(tokens[0]):
-        tokens.pop(0)
-    changed = True
-    while changed and tokens:
-        changed = False
+    while tokens:
+        rest = _command_words(tokens, reserved=False)
+        if _runs_nothing(tokens[:len(tokens) - len(rest)]):
+            break
         for wrapper in _WRAPPERS:
-            if tuple(token.lower() for token in tokens[: len(wrapper)]) == wrapper:
-                tokens = tokens[len(wrapper):]
-                changed = True
+            if tuple(token.lower() for token in rest[: len(wrapper)]) == wrapper:
+                rest = rest[len(wrapper):]
                 break
+        if len(rest) == len(tokens):
+            break
+        tokens = rest
     return tokens
 
 
@@ -177,12 +227,45 @@ def shell_shape(command: str) -> ShellShape:
     return ShellShape(tuple(segments), tuple(operators), exact)
 
 
+def _run(command: str) -> tuple[str, ShellShape]:
+    shape = shell_shape(command)
+    for _ in range(_MAX_SCRIPTS):
+        if not shape.single:
+            break
+        script = shell_script(strip_prefixes(shape.segments[0]))
+        if script is None:
+            break
+        command, shape = script, shell_shape(script)
+    return command, shape
+
+
+def run_script(command: str) -> str:
+    """Return the text of what a shell call runs.
+
+    For a call that is one ``bash -c SCRIPT`` command (also ``sh``, ``zsh``,
+    ``-lc`` and the other forms lint reads), after any wrapper such as
+    ``timeout``, that is its script. Otherwise it is *command*. A script is
+    run by a child shell, so a ``cd`` in it does not move the caller's.
+    """
+    return _run(command)[0]
+
+
+def run_shape(command: str) -> ShellShape:
+    """Return :func:`shell_shape` of what a shell call runs (:func:`run_script`).
+
+    The shell exits with its script's status, so the script's commands own
+    that status as a command's own would. A call with more in it than one
+    ``bash -c`` command keeps its own shape.
+    """
+    return _run(command)[1]
+
+
 def segment_label(segment: Sequence[str]) -> tuple[str, str] | None:
     tokens = [token.lower() for token in strip_prefixes(segment)]
     if not tokens:
         return None
-    if "/" in tokens[0] and not tokens[0].startswith("./"):
-        tokens[0] = tokens[0].rsplit("/", 1)[-1]
+    # A command path counts by its last part: .venv/bin/pytest, ./node_modules/.bin/jest.
+    tokens[0] = tokens[0].rsplit("/", 1)[-1]
     if tokens[:2] == ["swift", "build"] and not _SWIFT_PRINT_ONLY.isdisjoint(tokens):
         return None
     starts = [tokens]

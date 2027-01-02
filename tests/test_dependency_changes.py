@@ -217,6 +217,42 @@ class TestReaders(unittest.TestCase):
         ])
         self.assertEqual(hosts, ["gems.corp.example"])
 
+    def test_form_feed_is_read_as_npm_go_ruby_and_pip_read_it(self):
+        # str.splitlines() ended a line at the form feed. Ruby reads
+        # gem<FF>"evil" as a call, which was lost, and npm, Go and Ruby keep
+        # the text after it in the comment, which was read as a line.
+        for code in (0x0B, 0x0C, 0x1C, 0x85, 0x2028):
+            c = chr(code)
+            if code in (0x0B, 0x0C):  # Ruby reads these two as a space.
+                with self.subTest("Gemfile call", character=f"U+{code:04X}"):
+                    entries, _ = self.read("Gemfile", f'gem{c}"evil", "1.0"\n')
+                    self.assertEqual(entries, [("evil", "1.0", "registry", "")])
+            with self.subTest("Gemfile comment", character=f"U+{code:04X}"):
+                entries, _ = self.read("Gemfile", f'# note{c}gem "hidden"\ngem "rails"\n')
+                self.assertEqual([entry[0] for entry in entries], ["rails"])
+            with self.subTest("go.mod comment", character=f"U+{code:04X}"):
+                entries, _ = self.read("go.mod", (
+                    f"module example.com/app\n// note{c}require example.com/hidden v1.0.0\n"
+                    "require github.com/a/b v1.2.3\n"
+                ))
+                self.assertEqual([entry[0] for entry in entries], ["github.com/a/b"])
+            with self.subTest(".npmrc comment", character=f"U+{code:04X}"):
+                _, hosts = self.read(".npmrc", f"; note{c}registry=https://npm.evil.example/\n")
+                self.assertEqual(hosts, [])
+        # pip splits a requirements file with str.splitlines(), so it reads two.
+        entries, _ = self.read("requirements.txt", "flask==3.0.0\x0cdjango>=5\n")
+        self.assertEqual([entry[0] for entry in entries], ["flask", "django"])
+
+    def test_crlf_and_cr_end_lines_in_npmrc_go_mod_and_gemfile(self):
+        for end in ("\r\n", "\r"):
+            with self.subTest(end=repr(end)):
+                _, hosts = self.read(".npmrc", end.join(("; corp", "@corp:registry=https://npm.corp.example/", "")))
+                self.assertEqual(hosts, ["npm.corp.example"])
+                entries, _ = self.read("go.mod", end.join(("module a", "// x", "require github.com/a/b v1.2.3", "")))
+                self.assertEqual([entry[0] for entry in entries], ["github.com/a/b"])
+                entries, _ = self.read("Gemfile", end.join(("# x", 'gem "rails"', "")))
+                self.assertEqual([entry[0] for entry in entries], ["rails"])
+
     def test_long_runs_of_spaces_in_a_gemfile(self):
         start = time.process_time()
         for line in ("gem 'a', " + " " * 100_000, "gem 'a', 'b'" + " " * 100_000 + "=>", "gem 'a', ['b'" + " " * 100_000):
@@ -766,6 +802,20 @@ class TestReview(Repository):
             "`lodash` `^4.17.0` to `^4.17.21`, `moment` removed", markdown,
         )
         self.assertNotIn("tok3n", out.getvalue() + markdown + json.dumps(report.to_dict()))
+
+    def test_markdown_shows_names_and_versions_as_recorded(self):
+        # A code span shows its text as it is, so >=, < and @ are not
+        # written as entities such as &gt; and &#64;.
+        self.change(
+            {"requirements.txt": "", "package.json": {"devDependencies": {}}},
+            {"requirements.txt": "requests>=2.32\nurllib3<3\n",
+             "package.json": {"devDependencies": {"@types/node": ">=20 <23 || 24"}}},
+        )
+        report, _ = self.review(linked=False)
+        self.assertIn(
+            "Dependencies changed: `@types/node` `>=20 <23 \\|\\| 24` added, `requests` `>=2.32` added, "
+            "`urllib3` `<3` added Changed in the PR", render_markdown(report),
+        )
 
     def test_the_change_record_has_a_block(self):
         self.change({"requirements.txt": ""}, {"requirements.txt": "flask==3.0.0\n"})

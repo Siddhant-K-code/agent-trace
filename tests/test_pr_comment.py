@@ -6,10 +6,14 @@ import argparse
 import io
 import json
 import os
+import shutil
+import subprocess
 import tempfile
+import threading
 import unittest
 import urllib.error
 from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
@@ -20,11 +24,12 @@ from agent_trace.pr_comment import (
     PRCommentError,
     ReviewTarget,
     SessionSummary,
+    _code_span,
     _file_activity,
+    _outside_code_spans,
     _platform_token,
     _repo_from_remote,
     _request_json,
-    _safe_code_text,
     _safe_text,
     cmd_pr_comment,
     merge_group_range,
@@ -665,13 +670,111 @@ class TestRenderComment(unittest.TestCase):
 
         self.assertIn("- Modified:", body)
         self.assertIn("`…/private/src/auth.py`", body)
-        self.assertIn("reports/&lt;email&gt;", body)
+        self.assertIn("`reports/<email>`", body)
         self.assertNotIn("/home/alice", body)
         self.assertNotIn("/Users/alice", body)
         self.assertNotIn("@reviewers", body)
         self.assertNotIn("[click me](https://evil.example)", body)
         self.assertIn("&#64;reviewers", body)
         self.assertIn(r"\[click me\]\(https://evil.example\)", body)
+
+
+class TestCodeSpans(unittest.TestCase):
+    """Trace text in a code span reads as it was recorded.
+
+    GitHub and GitLab show a code span's text as it is: an entity shows as
+    its characters, and no HTML, link or mention is made. So the text is not
+    escaped, and its backticks cannot end the span.
+    """
+
+    def test_text_shows_as_recorded(self):
+        for value, expected in (
+            (">=2.32", "`>=2.32`"),
+            ("<2.0", "`<2.0`"),
+            ("a & b", "`a & b`"),
+            ("@scope/pkg", "`@scope/pkg`"),
+            ("@types/node", "`@types/node`"),
+            ("<img src=x>", "`<img src=x>`"),
+            ("&gt;", "`&gt;`"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(_code_span(value), expected)
+
+    def test_backticks_in_the_text_cannot_end_the_span(self):
+        for value, expected in (
+            ("a`b", "``a`b``"),
+            ("a``b", "```a``b```"),
+            ("a`b```c``d", "````a`b```c``d````"),
+            # CommonMark strips one space on each side, so the text starts
+            # and ends as recorded.
+            ("`lead", "`` `lead ``"),
+            ("trail`", "`` trail` ``"),
+            ("``both``", "``` ``both`` ```"),
+            ("`", "`` ` ``"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(_code_span(value), expected)
+
+    def test_a_pipe_is_escaped_only_in_a_table_cell(self):
+        self.assertEqual(_code_span("a|b"), "`a|b`")
+        self.assertEqual(_code_span("a|b", table=True), "`a\\|b`")
+        # GitHub drops the backslash before a pipe in a cell, so a recorded
+        # backslash before it stays.
+        self.assertEqual(_code_span("a\\|b", table=True), "`a\\\\|b`")
+        self.assertEqual(_code_span("|`", table=True), "`` \\|` ``")
+
+    def test_a_line_break_shows_as_a_space(self):
+        self.assertEqual(_code_span("one\ntwo\r\nthree\n"), "`one two  three`")
+        self.assertEqual(_code_span("a|\nb", table=True), "`a\\| b`")
+        # A line break does not hide a backtick or an entity in the text.
+        self.assertEqual(_code_span("x >=1\n<2`"), "`` x >=1 <2` ``")
+        self.assertEqual(_code_span("a`\nb&c", table=True), "``a` b&c``")
+
+    def test_a_long_value_is_kept_whole(self):
+        value = "x" * 5000 + "`" * 12 + "y"
+        self.assertEqual(_code_span(value), "`" * 13 + value + "`" * 13)
+
+    def test_empty_text_is_a_span_of_one_space(self):
+        self.assertEqual(_code_span(""), "` `")
+        self.assertEqual(_code_span("\n"), "` `")
+
+    def test_text_outside_the_spans_is_escaped(self):
+        escape = lambda part: part.replace("<", "&lt;")  # noqa: E731
+        for line, expected in (
+            ("a <b> `<c>` d", "a &lt;b> `<c>` d"),
+            ("``x`<y>`` <z>", "``x`<y>`` &lt;z>"),
+            ("`a` <b> `c`", "`a` &lt;b> `c`"),
+            # A run of backticks that no run of its length closes is text.
+            ("`open <a>", "`open &lt;a>"),
+            ("`foo``bar`` <x>", "`foo``bar`` &lt;x>"),
+            # Only a run of the same length closes a span, not a longer one,
+            # so the text after the span is escaped.
+            ("`a``<b>` <c> `", "`a``<b>` &lt;c> `"),
+            # A backslash before a backtick outside a span makes it text.
+            ("\\`not <a>`", "\\`not &lt;a>`"),
+            # Inside a span a backslash is text, so it does not stop the span.
+            ("`a\\` <b>", "`a\\` &lt;b>"),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(_outside_code_spans(line, escape), expected)
+
+    def test_comment_shows_paths_and_rules_as_recorded(self):
+        body = render_comment([_summary(
+            files_modified=["node_modules/@types/node/index.d.ts", "docs/a`b.md"],
+            redundant_reads={"src/<gen>&.py": 3},
+            lint_rules_not_run=["pin>=2"],
+        )])
+        self.assertIn("- Modified: ``docs/a`b.md``, `node_modules/@types/node/index.d.ts`\n", body)
+        self.assertIn("(`src/<gen>&.py` read 3×)", body)
+        self.assertIn("- ⚠️ Lint could not run 1 rule: `pin>=2`\n", body)
+        self.assertNotIn("&#64;", body)
+        self.assertNotIn("&#96;", body)
+
+    def test_session_id_in_the_table_shows_as_recorded(self):
+        body = render_comment([_summary("run_1|a*b")])
+        self.assertIn("| **Session** | `run_1\\|a*b` |", body)
+        body = render_comment([_summary("run_1|a"), _summary("two")])
+        self.assertIn("| `run_1\\|a` | 2 min 14 s |", body)
 
 
 class TestTargetResolution(unittest.TestCase):
@@ -767,6 +870,52 @@ _QUEUE_SHA = "a" * 40
 _QUEUE = f"gh-readonly-queue/main/pr-42-{_QUEUE_SHA}"
 
 
+def _git_env() -> dict[str, str]:
+    """An environment for git in a test repository, without the user's config."""
+    return {
+        "PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", ""),
+        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
+    }
+
+
+class _FakeGitHub:
+    """A GitHub API on 127.0.0.1 that records the path of every request.
+
+    It answers the pull request a merge queue job reads and the CI endpoints
+    that --ci-checks reads, so a run that sends them gets a usable answer.
+    """
+
+    def __init__(self, test: unittest.TestCase):
+        requests = self.requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802 - the http.server name
+                requests.append(self.path.split("?", 1)[0])
+                if self.path.startswith("/repos/owner/repo/pulls/"):
+                    body = {"head": {"ref": "feature/trace"}}
+                elif "/check-runs" in self.path:
+                    body = {"total_count": 0, "check_runs": []}
+                else:
+                    body = {"state": "success", "total_count": 0, "statuses": []}
+                raw = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *_args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        test.addCleanup(server.server_close)
+        test.addCleanup(server.shutdown)
+        self.url = f"http://127.0.0.1:{server.server_address[1]}"
+
+
 class TestMergeQueue(unittest.TestCase):
     """A GitHub merge queue job reviews the pull request it is merging."""
 
@@ -836,6 +985,26 @@ class TestMergeQueue(unittest.TestCase):
                 "HEAD", prog="review", opener=_Opener({"head": {"ref": "feature"}})), "feature")
         with self.env(GITHUB_EVENT_NAME="push"):
             self.assertEqual(resolve_merge_queue_branch("feature", prog="review"), "feature")
+
+    def test_offline_reads_no_pull_request_and_says_so(self):
+        opener = _Opener()
+        stderr = io.StringIO()
+        with self.env(), patch("sys.stderr", stderr):
+            self.assertIsNone(merge_queue_head_ref("HEAD", opener=opener, offline=True))
+            self.assertEqual(resolve_merge_queue_branch("HEAD", prog="pr-comment", opener=opener,
+                                                        offline=True), f"refs/heads/{_QUEUE}")
+        self.assertEqual(opener.requests, [])
+        self.assertEqual(stderr.getvalue(), (
+            "pr-comment: the head branch of pull request #42 in the merge queue is not read in a "
+            "dry run. Sessions are linked by the files it changes, not by branch.\n"))
+        # Outside a merge queue job nothing would be read, so nothing is said.
+        stderr = io.StringIO()
+        with self.env(GITHUB_ACTIONS=""), patch("sys.stderr", stderr):
+            self.assertEqual(resolve_merge_queue_branch(_QUEUE, prog="pr-comment", offline=True), _QUEUE)
+        self.assertEqual(stderr.getvalue(), "")
+        # What fails before any request fails the same way offline.
+        with self.env(GITHUB_REPOSITORY="not a repo"), self.assertRaises(PRCommentError):
+            merge_queue_head_ref("HEAD", opener=opener, offline=True)
 
     def test_unsendable_token_is_not_shown(self):
         # http.client refused the header with a ValueError that repeated the
@@ -1276,6 +1445,44 @@ class TestCommand(unittest.TestCase):
         self.assertEqual(args.repo, "group/project")
         self.assertEqual(args.pr, 17)
 
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_dry_run_in_a_merge_queue_with_ci_checks_sends_no_request(self):
+        fake = _FakeGitHub(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            env = _git_env()
+            for argv in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "one"]):
+                subprocess.run(["git", *argv], cwd=repo, env=env, check=True, capture_output=True)
+            job = {
+                **env, "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "merge_group",
+                "GITHUB_REF": f"refs/heads/{_QUEUE}", "GITHUB_REPOSITORY": "owner/repo",
+                "GITHUB_TOKEN": "secret", "GITHUB_API_URL": fake.url, "NO_PROXY": "127.0.0.1",
+            }
+            args = build_parser().parse_args([
+                "--trace-dir", self.temp.name, "pr-comment", "dry-run",
+                "--dry-run", "--review", "--ci-checks",
+            ])
+            stdout, stderr = io.StringIO(), io.StringIO()
+            cwd = os.getcwd()
+            os.chdir(repo)
+            try:
+                with patch.dict(os.environ, job, clear=True), patch("sys.stdout", stdout), \
+                        patch("sys.stderr", stderr):
+                    cmd_pr_comment(args)
+                    self.assertEqual(fake.requests, [])
+                    # The same job without --dry-run reads the pull request from the fake.
+                    self.assertEqual(resolve_merge_queue_branch("HEAD", prog="pr-comment"), "feature/trace")
+            finally:
+                os.chdir(cwd)
+        self.assertEqual(fake.requests, ["/repos/owner/repo/pulls/42"])
+        err = stderr.getvalue()
+        self.assertIn("pr-comment: the head branch of pull request #42 in the merge queue is not read "
+                      "in a dry run. Sessions are linked by the files it changes, not by branch.\n", err)
+        self.assertIn("pr-comment: CI checks not read in a dry run\n", err)
+        self.assertNotIn("cannot read", err)
+        self.assertIn(COMMENT_MARKER, stdout.getvalue())
+        self.assertIn("CI could not be read: a dry run sends no request.", stdout.getvalue())
+
     def test_composite_action_registers_safe_comment_step(self):
         action = (Path(__file__).parents[1] / "action.yml").read_text()
         self.assertIn('bash "$GITHUB_ACTION_PATH/scripts/install-agent-strace.sh"', action)
@@ -1293,10 +1500,11 @@ class TestCommand(unittest.TestCase):
 # backslash before each backslash and bracket, so GitHub shows PAYLOAD_FREE.
 PAYLOAD_MARKDOWN = r"A\\x1b\]52;c;aWQK\\x07B\\x1b\[2K C D\\x9bE\\u202eF"
 
-# (label, helper, expected): how each Markdown helper shows PAYLOAD.
+# (label, helper, expected, form): how each Markdown helper shows PAYLOAD,
+# and the Markdown it writes around a text.
 HELPER_CASES = [
-    ("_safe_text", _safe_text, PAYLOAD_MARKDOWN),
-    ("_safe_code_text", _safe_code_text, _escapes.PAYLOAD_FREE),
+    ("_safe_text", _safe_text, PAYLOAD_MARKDOWN, "{}"),
+    ("_code_span", _code_span, _escapes.PAYLOAD_FREE, "`{}`"),
 ]
 
 # (label, expected, build): build(value) returns the summaries for
@@ -1319,9 +1527,9 @@ class TestTraceTextShowsAsText(unittest.TestCase):
     The comment shows the escapes as text and each line break as a space."""
 
     def test_each_helper_shows_escapes_as_text(self):
-        for label, helper, expected in HELPER_CASES:
+        for label, helper, expected, form in HELPER_CASES:
             with self.subTest(label):
-                self.assertEqual(helper(_escapes.PAYLOAD), expected)
+                self.assertEqual(helper(_escapes.PAYLOAD), form.format(expected))
 
     def test_each_value_shows_escapes_as_text(self):
         for label, expected, build in RENDER_COMMENT_CASES:
@@ -1334,16 +1542,16 @@ class TestTraceTextShowsAsText(unittest.TestCase):
                 )
 
     def test_plain_text_prints_unchanged(self):
-        for label, helper, _ in HELPER_CASES:
+        for label, helper, _, form in HELPER_CASES:
             with self.subTest(label):
-                self.assertEqual(helper(_escapes.PLAIN), _escapes.PLAIN)
+                self.assertEqual(helper(_escapes.PLAIN), form.format(_escapes.PLAIN))
         for label, _, build in RENDER_COMMENT_CASES:
             with self.subTest(label):
                 self.assertIn(_escapes.PLAIN, render_comment(build(_escapes.PLAIN)))
 
     def test_sgr_code_shows_as_text(self):
         self.assertEqual(_safe_text("a\x1b[8mhidden"), r"a\\x1b\[8mhidden")
-        self.assertEqual(_safe_code_text("a\x1b[8mhidden"), r"a\x1b[8mhidden")
+        self.assertEqual(_code_span("a\x1b[8mhidden"), r"`a\x1b[8mhidden`")
 
 
 class TestPayloadTrace(unittest.TestCase):
