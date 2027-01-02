@@ -38,6 +38,7 @@ tools call them rather than people:
 | [`annotate`](commands.md#annotate) | Notes that `share` puts in the packet |
 | [`validate`](commands.md#validate) | Other tools that write traces in the public schema |
 | [`backfill-meta`](commands.md#backfill-meta) | Repairing sessions so `health` and `review` can read them |
+| [`mask-tag`](commands.md#mask-tag) | Searching a trace for a value that identifier masking replaced |
 
 ## Capture without hooks
 

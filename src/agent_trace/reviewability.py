@@ -2126,6 +2126,8 @@ def _assess_evidence(
                 "status": report.result.status.value,
                 "provider": report.result.provider or None,
                 "redaction": report.redaction.mode,
+                # Only for a session whose hooks masked identifiers.
+                **({"masking": report.masking.mode} if report.masking is not None else {}),
                 "reason_codes": sorted({reason.code for reason in report.result.reasons}),
                 # The capture matrix's fixed text on what this capture misses,
                 # safe to show in a public comment. Other reasons are codes.
@@ -2160,6 +2162,11 @@ def _assess_evidence(
         f"Redaction: {', '.join(mode.replace('_', ' ') for mode in redaction)}. "
         f"Linked by: {', '.join(link.replace('_', ' ') for link in links)}."
     )
+    masking = [report.masking for report in reports if report.masking is not None]
+    if masking:
+        detail += f" Identifier masking on at the start of {sum(state.mode == 'on' for state in masking)} of {_plural(len(reports), 'session')}."
+        if dropped := sum(state.dropped_event_count for state in masking):
+            detail += f" Content of {_plural(dropped, 'event')} dropped because it could not be masked."
     if app_generated_prompts:
         detail += f" Skipped {_plural(app_generated_prompts, 'app-generated prompt')}."
     source = "agent-strace health, capture matrix, session link"

@@ -32,6 +32,14 @@ from .entire_signature import (
     describe_signature,
     signature_warnings,
 )
+from .event_data import (
+    MASKING_ERROR,
+    MASKING_ERROR_KEY,
+    MASKING_KEY,
+    MASKING_ON,
+    MASKING_PACKS_KEY,
+    MASKING_PATTERNS_KEY,
+)
 from .evidence_health import (
     EvidenceHealthReasonKind,
     EvidenceHealthResult,
@@ -65,8 +73,9 @@ from .hooks import (
     REDACTION_ON,
     _PROVIDER_AGENT,
 )
+from .identifiers import PACKS, TAG_RE
 from .inert import inert
-from .models import EventType, SessionMeta, TraceEvent, usable_object, usable_text, usable_time
+from .models import EventType, SessionMeta, TraceEvent, usable_count, usable_object, usable_text, usable_time
 from .store import (
     AmbiguousSessionPrefixError,
     CorruptSessionMetaError,
@@ -81,6 +90,7 @@ CAPTURE_MATRIX_RESOURCE = "capture_matrix.json"
 CAPTURE_MATRIX_SCHEMA_VERSION = 1
 
 REDACTION_MIXED = "mixed"
+MASKING_MIXED = "mixed"
 REDACTION_NOT_RECORDED = "not_recorded"
 _RECORDED_REDACTION_MODES = (REDACTION_ON, REDACTION_OFF)
 # Importer session_start modes that record the redaction mode they applied.
@@ -444,6 +454,44 @@ def redaction_state_for(meta: SessionMeta, events: Sequence[TraceEvent]) -> Reda
 
 
 @dataclass(frozen=True)
+class MaskingState:
+    """Identifier masking as the session's starts recorded it. It never affects status.
+
+    ``mode`` is ``on``, ``error`` when a start could not use its settings, or
+    ``mixed`` when the starts differ or one recorded none.
+    """
+
+    mode: str
+    identifiers: tuple[str, ...]
+    pattern_count: int
+    masked_event_count: int
+    dropped_event_count: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**asdict(self), "identifiers": list(self.identifiers)}
+
+
+def masking_state_for(events: Sequence[TraceEvent]) -> MaskingState | None:
+    """Report identifier masking from what the trace records, or None when it records none."""
+    datas = [(event.event_type, usable_object(event.data)) for event in events]
+    starts = [data for kind, data in datas if kind == EventType.SESSION_START]
+    dropped = sum(MASKING_ERROR_KEY in data for _, data in datas)
+    modes = {mode if (mode := data.get(MASKING_KEY)) in (MASKING_ON, MASKING_ERROR) else "" for data in starts}
+    if modes <= {""} and not dropped:
+        return None
+    packs = [data.get(MASKING_PACKS_KEY) for data in starts]
+    return MaskingState(
+        mode=modes.pop() if len(modes) == 1 and modes != {""} else MASKING_MIXED,
+        identifiers=tuple(pack for pack in PACKS if any(isinstance(names, list) and pack in names for names in packs)),
+        pattern_count=max((usable_count(data.get(MASKING_PATTERNS_KEY)) for data in starts), default=0),
+        masked_event_count=sum(
+            TAG_RE.search(json.dumps(data, ensure_ascii=False, default=str)) is not None for _, data in datas
+        ),
+        dropped_event_count=dropped,
+    )
+
+
+@dataclass(frozen=True)
 class ToolEvidence:
     """One call in stream order. Event numbers start at one, including non-tool events."""
 
@@ -523,6 +571,8 @@ class HealthReport:
     working_tree: WorkingTreeReport | None = None
     retention_warning: str | None = None
     tool_evidence: tuple[ToolEvidence, ...] | None = None
+    # Set when the session's hooks recorded that they mask identifiers.
+    masking: MaskingState | None = None
 
     @property
     def exit_code(self) -> int:
@@ -535,6 +585,8 @@ class HealthReport:
         payload["provider_source"] = self.provider.source or None
         payload["event_types"] = dict(self.event_types)
         payload["redaction"] = self.redaction.to_dict()
+        if self.masking is not None:
+            payload["masking"] = self.masking.to_dict()
         payload["capture_matrix"] = {
             "schema_version": self.matrix.schema_version,
             "version": self.matrix.version,
@@ -600,6 +652,7 @@ def assess_session(
         note=_matrix_note(provider, entry),
         event_types=event_type_counts(events),
         redaction=redaction_state_for(meta, events),
+        masking=masking_state_for(events),
     )
 
 
@@ -637,6 +690,26 @@ _STATUS_COLOURS = {
 }
 
 
+_MASKING_LABELS = {
+    MASKING_ON: "on at session start",
+    MASKING_ERROR: "its settings could not be used at session start",
+    MASKING_MIXED: "not on at each session start",
+}
+
+
+def masking_text(masking: MaskingState) -> str:
+    """Return one line on what was masked."""
+    what = list(masking.identifiers)
+    if masking.pattern_count:
+        what.append(f"{masking.pattern_count} pattern{'s' if masking.pattern_count > 1 else ''}")
+    text = _MASKING_LABELS[masking.mode] + (f" ({', '.join(what)})" if what else "")
+    count = masking.masked_event_count
+    text += f", tags in {count} event{'' if count == 1 else 's'}"
+    if masking.dropped_event_count:
+        text += f", content of {masking.dropped_event_count} dropped"
+    return text
+
+
 def format_health_text(report: HealthReport, out: TextIO) -> None:
     """Write the text report. Colour only when *out* is a terminal."""
     result = report.result
@@ -661,6 +734,8 @@ def format_health_text(report: HealthReport, out: TextIO) -> None:
     if redaction.metadata_redacted:
         redacted += ", plus session metadata"
     w(f"Redacted:  {redacted}\n")
+    if report.masking is not None:
+        w(f"Masking:   {masking_text(report.masking)}\n")
     if report.hook_config is not None:
         w(f"Hooks:     {_hook_config_text(report.hook_config)}\n")
         for change in report.hook_config.changes:

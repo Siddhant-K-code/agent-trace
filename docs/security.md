@@ -326,9 +326,101 @@ that supports hard links. These files are separate from trace listings,
 exports, session retention and deletion. Include them explicitly in the
 collector operator's access, backup and deletion procedures.
 
+## Identifier masking at capture
+
+Off by default. The hooks can replace patient and financial identifiers in what
+they record, next to secret redaction. Turn it on in `.agent-strace.yaml` (or
+`.agent-strace.yml` or `.agent-strace.json`) in the agent's working directory or,
+in a git repository, in the nearest folder above it up to the top of the
+repository:
+
+```yaml
+masking:
+  identifiers: [finance, health, india]
+  patterns:
+    mrn: 'MRN[- ]?[0-9]{6,8}'
+    dob: '(19|20)[0-9]{2}-[01][0-9]-[0-3][0-9]'
+  fixture_paths:
+    - tests/fixtures/**
+```
+
+`AGENT_STRACE_MASK_PII=1` in the environment of the hooks turns on all three
+groups, and so does any value but `0`, `false`, `no` and `off`. The file can add patterns to that and cannot turn it off.
+
+| Group | Kind in the tag | What matches |
+|---|---|---|
+| `finance` | `iban` | An IBAN with the length of its country and valid check digits (mod 97), written together or with spaces or dashes |
+| `finance` | `card` | A card number of 13 to 19 digits with a valid Luhn check and the prefix of Visa, Mastercard, American Express, Discover, JCB, Diners Club, UnionPay, RuPay, Mir or Maestro |
+| `finance` | `aba` | A US routing number: 9 digits with a known prefix and a valid checksum |
+| `finance` | `in_pan` | An Indian PAN, by its format only, as it has no published check |
+| `health` | `npi` | A US National Provider Identifier: 10 digits with a valid Luhn check after the prefix 80840 |
+| `health` | `nhs` | An NHS number: 10 digits, also as 3-3-4, with a valid mod 11 check |
+| `india` | `aadhaar` | 12 digits, also as 4-4-4, with a valid Verhoeff check |
+| `patterns` | the name you give it | A Python regular expression of your own, for record numbers, dates of birth or internal accounts |
+
+A match is replaced with a tag such as `[ID:iban:3fa9c2d1]`. The suffix is the
+start of an HMAC-SHA256 of the kind and the value, so the same value has the
+same tag in every session and project on this machine. Spaces, dashes and letter
+case do not count in the built-in kinds. The key is made on first use in
+`~/.agent-strace/mask.key`, readable by you only. Whoever has the key can test
+guesses against a tag, so treat it like a password and do not store it with the
+traces. [`agent-strace mask-tag`](commands.md#mask-tag) prints the tag of a value
+you know.
+
+- A tool result is masked as a whole before it is [cut](commands.md#hook) and
+  before `output_sha256` is taken. `read.sha256` is left out when the file had an
+  identifier in it. So neither digest can confirm a guess.
+- In the result of a tool that reads one file, such as `Read`, under one of the
+  `fixture_paths`, the tag ends in `:fixture`. The path is checked after links and
+  `..` are resolved, from the folder of the config file. `*` stays in one folder and `**` does not. A shell command
+  that prints the file gets the plain tag.
+- A number in a tool's JSON that holds an identifier becomes text with the tag.
+- Patterns run in a process of their own for up to 2 seconds for each event.
+  A name has lowercase letters, digits and `_`. At most 20 patterns of 200
+  characters.
+
+Masking fails closed. When a config file or its `masking` section cannot be read, names an unknown
+group or has a pattern that is not a valid regular expression, or when a pattern
+takes too long or the key cannot be used, the hooks keep the event with its tool
+name, IDs and times, replace its content as
+[metadata-only capture](platform-install.md#metadata-only-capture) does, and say
+why in `masking_error`: `config_unusable`, `unknown_pack`, `invalid_pattern`,
+`pattern_failed` or `key_unavailable`. They also print a line on stderr.
+
+Each `session_start` records `masking` as `on` or `error`, the groups and the
+number of patterns. [`health`](commands.md#health), `setup --verify --live` and the
+evidence health finding of [`review`](review.md) show it. A session without
+masking has none of these fields.
+
+Limits:
+
+- Other numbers of the right length can pass a check by chance, so choose only the
+  groups you need. In `health`, about one in five 10-digit numbers that start with
+  1 or 2, which includes Unix timestamps, gets an `npi` or `nhs` tag, and about one
+  in ten of the others an `nhs` tag. In `india`, about one in ten 12-digit numbers
+  that start with 2 to 9, which includes many AWS account IDs, gets an `aadhaar`
+  tag. In `finance`, about one in 25 9-digit numbers gets an `aba` tag.
+- An identifier with a letter or digit right next to it, such as `NPI1234567893`,
+  is not matched, and neither is one in other groups than those above. The same
+  goes for digits other than `0` to `9`, such as fullwidth or Devanagari ones, for
+  other separators, such as dots, slashes, tabs, line breaks, en dashes or two
+  spaces, and for mixed ones, as in `4111 1111-1111 1111`. Write a pattern for it.
+- An agent that works outside the project follows the settings of the folder it
+  is in, so use the environment variable to mask everywhere. `health` shows what
+  each session start recorded, not later changes.
+- Session metadata is not masked: the working directory, the branch, tickets and
+  the transcript path. Neither are agent and tool call IDs. With
+  [`--code-state`](setup.md#code-state-around-checks), the git object ID of a small
+  file can confirm a guess at its content, and so can the digests in the file
+  that finds [duplicate hooks](setup.md). Neither are values in an image or an encoded file.
+- Only hooks mask. `import`, `record`, `record-http`, the SDK and `agent-strace
+  server` do not. [`import --enrich`](commands.md#enriching-a-copilot-hook-session)
+  adds only metadata to a masked session.
+- `hook --metadata-only` records no content, so it has nothing to mask.
+
 ## PII masking
 
-Masks personally identifiable information. Separate from secret redaction. There is no CLI flag for it, and `record` and `record-http` do not mask PII by default.
+`mask_event_data()` is a Python function that masks personally identifiable information in data you already have. It is separate from secret redaction and from [identifier masking at capture](#identifier-masking-at-capture). No command calls it, `export` included, and `record` and `record-http` do not mask PII by default.
 
 Call `mask_event_data()` directly to sanitise event data from an existing session before sharing or exporting:
 

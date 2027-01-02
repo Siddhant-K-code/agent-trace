@@ -168,6 +168,11 @@ def _normalize_tool_name(tool_name: str) -> str:
     return normalized
 
 
+def reads_file(tool_name: str) -> bool:
+    """Whether *tool_name* is a tool that returns the text of one file."""
+    return _normalize_tool_name(tool_name) in FILE_READ_TOOLS
+
+
 def _extract_read_content(tool_output: Any, keys: tuple[str, ...]) -> str | None:
     """Extract the full text returned by a read or fetch tool before truncation.
 

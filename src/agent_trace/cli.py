@@ -148,6 +148,7 @@ from .external_evidence import add_external_arguments
 from .review_note import NOTES_REF, add_note_arguments, cmd_verify_note
 from .sample import cmd_sample
 from .server import DEFAULT_MAX_BODY_BYTES, allowed_host_name, cmd_server, max_body_bytes
+from .identifiers import cmd_mask_tag
 from .validation import cmd_validate
 from .watch import cmd_watch
 from .why import cmd_why
@@ -3113,7 +3114,7 @@ HELP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
 # Stable commands that agent hooks, the GitHub Action, share and other tools
 # call. They work as before; only `--help-all` lists them.
 PLUMBING_COMMANDS: tuple[str, ...] = (
-    "hook", "pr-comment", "export", "inspect", "tree", "annotate", "validate", "backfill-meta",
+    "hook", "pr-comment", "export", "inspect", "tree", "annotate", "validate", "backfill-meta", "mask-tag",
 )
 
 # Experimental and specialist commands. They keep their names, flags and
@@ -3490,6 +3491,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--ticket", metavar="ID", help="show only sessions that name this ticket")
 
     # inspect
+    p_mask_tag = sub.add_parser(
+        "mask-tag", help="print the tag that identifier masking records for a value",
+    )
+    p_mask_tag.add_argument("value", metavar="VALUE", help="the value, or - to read one line from stdin")
+
     p_inspect = sub.add_parser("inspect", help="inspect a session as raw JSON")
     p_inspect.add_argument("session_id", help="session ID or prefix")
     p_inspect.add_argument("--event", metavar="ID", help="show just this exact event as raw JSON (may contain sensitive text)")
@@ -5691,6 +5697,7 @@ def main() -> None:
         "audit": cmd_audit,
         "verify": cmd_verify,
         "validate": cmd_validate,
+        "mask-tag": cmd_mask_tag,
         "health": cmd_health,
         "share": cmd_share,
         "score": cmd_score,

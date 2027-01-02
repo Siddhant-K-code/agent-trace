@@ -18,6 +18,7 @@ returned as a line for the hook to print.
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -100,6 +101,59 @@ def json_section(text: str, name: str) -> dict[str, Any]:
         return {}
     section = data.get(name) if isinstance(data, dict) else None
     return section if isinstance(section, dict) else {}
+
+
+# Turns on identifier masking, like the ``masking`` section. See identifiers.py,
+# which hooks load only when one of the two asks for it.
+MASK_ENV = "AGENT_STRACE_MASK_PII"
+
+
+class MaskingError(Exception):
+    """Identifiers could not be masked. ``code`` is one of the ``ERROR_`` words."""
+
+    def __init__(self, code: str, problem: str) -> None:
+        super().__init__(problem)
+        self.code = code
+
+
+def masking_env() -> bool:
+    """Whether the environment turns on identifier masking. A value it does not know does."""
+    return os.environ.get(MASK_ENV, "").strip().lower() not in ("", "0", "false", "no", "off")
+
+
+def masking_root(root: str | Path) -> Path | None:
+    """Return the nearest folder whose config file may turn on identifier masking, or None.
+
+    It is *root* or, in a git repository, a folder above it up to the top of the
+    repository, as an agent can work in a folder below the config file.
+    """
+    try:
+        start = Path(root).absolute()
+    except OSError:
+        # The folder that the hook runs in is gone.
+        return None
+    found = None
+    for folder in (start, *start.parents):
+        if found is None and _names_masking(folder):
+            found = folder
+        if os.path.exists(folder / ".git"):
+            return found
+    return start if found == start else None
+
+
+def _names_masking(folder: Path) -> bool:
+    """Whether a config file in *folder* has the word masking or cannot be read."""
+    for name in CONFIG_FILES:
+        path = folder / name
+        if not os.path.isfile(path):
+            continue
+        try:
+            # UTF-16 has a NUL byte beside each of these letters.
+            if b"masking" in path.read_bytes().replace(b"\0", b""):
+                return True
+        except OSError:
+            return True
+    return False
 
 
 class LineBreakError(ValueError):
