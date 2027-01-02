@@ -3552,6 +3552,11 @@ $ cat task.grading.jsonl
   task: <reason>`, and the exit code 1.
 - Uncommitted changes that were there when the session started are not in
   `base_commit`.
+- git reads attributes from the checked-out `.gitattributes` and from local files
+  such as `.git/info/attributes`, not from the range. One such as `*.py -diff`
+  can turn a text change into a `GIT binary patch`. It applies to the same
+  result, but two clones, or two checkouts of one clone, can then give different
+  text for one range.
 - The patch is the content of the repository. It is not redacted. Changed files
   that can hold secrets, such as `.env`, are listed on stderr, so check them
   before you share the task.

@@ -104,6 +104,19 @@ def _range_ends(commits: str, cwd: str) -> tuple[str, str]:
     return start, ends[1]
 
 
+def _is_based_on(base: str, end: str, cwd: str) -> bool:
+    """Return whether *base* is *end* or one of its ancestors. False when the two share no history."""
+    result = _run_git(("--no-replace-objects", "merge-base", "--is-ancestor", base, end), cwd=cwd)
+    if result is None or result.returncode not in (0, 1):
+        raise TaskExportError("git could not read the --commits range")
+    if result.returncode == 1 and _git_bytes(("rev-parse", "--is-shallow-repository"), cwd).strip() == b"true":
+        raise TaskExportError(
+            f"the clone is shallow, so git cannot tell whether {end[:12]} is based on {base[:12]}, "
+            "the commit the session started on; run git fetch --unshallow first"
+        )
+    return result.returncode == 0
+
+
 def _range_diff(start: str, end: str, cwd: str) -> _Diff:
     """Return git's diff of the range, with the test files apart from the rest."""
     listed = _git_bytes((*_DIFF, "--raw", "-z", start, end), cwd).split(b"\0")
@@ -245,7 +258,7 @@ def session_to_task(
     start, end = _range_ends(commits, cwd)
     if start != base:
         # The commits between the two would be in neither base_commit nor the patch.
-        after = _range_ends(f"{base}..{end}", cwd)[0] == base
+        after = _is_based_on(base, end, cwd)
         raise TaskExportError(
             f"the --commits range does not start at {base[:12]}, the commit the session started on; "
             + (f"use --commits {base[:12]}..{end[:12]}" if after else "its last commit is not based on that one")
