@@ -49,15 +49,28 @@ import time
 from collections.abc import Mapping
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .capture_settings import (
     TOOL_ERROR_CHARS,
     TOOL_OUTPUT_CHARS,
+    MaskingError,
     ToolOutputLimits,
     load_tool_output_limits,
+    masking_env,
+    masking_root,
 )
-from .event_data import CODE_STATE_KEY, WORKING_TREE_KEY, app_generated_prompt
+from .event_data import (
+    CODE_STATE_KEY,
+    MASKING_ERROR,
+    MASKING_ERROR_KEY,
+    MASKING_KEY,
+    MASKING_ON,
+    MASKING_PACKS_KEY,
+    MASKING_PATTERNS_KEY,
+    WORKING_TREE_KEY,
+    app_generated_prompt,
+)
 from .failures import is_failed_response
 from .fileutil import split_lf_lines
 from .global_scope import (
@@ -84,6 +97,7 @@ from .read_context import (
     OUTPUT_COUNTS_KEY,
     OUTPUT_SHA256_KEY,
     extract_read_metadata,
+    reads_file,
     pop_content_digests,
     restore_content_digests,
 )
@@ -96,6 +110,9 @@ from .store import (
     validate_session_id,
 )
 from . import telemetry as _product_telemetry
+
+if TYPE_CHECKING:
+    from .identifiers import Masker
 
 # Pending tool calls are tracked in a file so separate hook processes
 # can link PostToolUse back to PreToolUse for latency measurement.
@@ -121,6 +138,15 @@ _HOOK_STORE_DIR: ContextVar[str | None] = ContextVar(
 _HOOK_METADATA_ONLY: ContextVar[bool] = ContextVar(
     "agent_trace_hook_metadata_only",
     default=False,
+)
+
+# What masks identifiers in this process, or None when masking is off. See
+# identifiers.py. hook_main sets it from the config file of the payload's cwd.
+_HOOK_MASKER: ContextVar[Masker | None] = ContextVar("agent_trace_hook_masker", default=None)
+# Set instead when masking is on and its settings cannot be used.
+_HOOK_MASKING_ERROR: ContextVar[MaskingError | None] = ContextVar(
+    "agent_trace_hook_masking_error",
+    default=None,
 )
 
 _HOOK_CODE_STATE: ContextVar[bool] = ContextVar(
@@ -549,12 +575,19 @@ def _get_remote_endpoint() -> str:
     return os.environ.get("AGENT_STRACE_ENDPOINT", "").rstrip("/")
 
 
-def _write_event(store: TraceStore, session_id: str, event: TraceEvent) -> None:
-    """Write an event to local store or remote collector, depending on env."""
+def _write_event(
+    store: TraceStore, session_id: str, event: TraceEvent, *, masked_keys: frozenset[str] = frozenset(),
+) -> None:
+    """Write an event to local store or remote collector, depending on env.
+
+    Identifiers in the values of *masked_keys* are masked already.
+    """
     if event.nests_too_deep():
         # Its data object is level 2. Only what the store would refuse is cut.
         _cut_deep_values(event.data, depth=2, limit=MAX_EVENT_DEPTH)
     metadata_only = _HOOK_METADATA_ONLY.get()
+    if not metadata_only:
+        _mask_event(store, event, masked_keys)
     if metadata_only:
         event.data, omitted = metadata_only_data(event.data, event_type=event.event_type.value)
         if omitted:
@@ -577,6 +610,110 @@ def _write_event(store: TraceStore, session_id: str, event: TraceEvent) -> None:
     else:
         store.append_event(session_id, event)
         _queue_local_upload(store, session_id, event)
+
+
+# Event data that identifiers are not looked for in: IDs, digests, counts and
+# fixed words, the setup, and the folders that the session metadata has too.
+_UNMASKED_KEYS = (_METADATA_KEYS - {"reason", "stop_reason", "status", "agent_name", "agent_type"}) | {
+    "config_inventory", OUTPUT_CHARS_KEY, OUTPUT_SHA256_KEY,
+    "cwd", "transcript_path", "agent_transcript_path", "opencode_shell_ref",
+    MASKING_KEY, MASKING_PACKS_KEY, MASKING_PATTERNS_KEY, MASKING_ERROR_KEY,
+}
+# What the hooks write about the code: of these, only the names of files are masked.
+_CODE_KEYS = (CODE_STATE_KEY, WORKING_TREE_KEY)
+
+
+def _mask_paths(masker: Masker, value: Any) -> Any:
+    """Return *value* with identifiers masked in each ``path`` at any depth."""
+    if isinstance(value, list):
+        return [_mask_paths(masker, item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    return {
+        key: masker.mask(item)[0] if key == "path" and isinstance(item, str) else _mask_paths(masker, item)
+        for key, item in value.items()
+    }
+
+
+def _mask_event(store: TraceStore, event: TraceEvent, masked_keys: frozenset[str]) -> None:
+    """Mask the identifiers in *event*, or drop its content when that is not possible.
+
+    Secrets are redacted first: a tag inside a secret would hide its shape
+    from the redaction that the store does when it writes the event.
+    """
+    masker, error = _HOOK_MASKER.get(), _HOOK_MASKING_ERROR.get()
+    if masker is None and error is None:
+        return
+    data = event.data
+    if masker is not None and error is None:
+        if _redaction_mode(store) == REDACTION_ON:
+            clean, digests = pop_content_digests(event.event_type, data)
+            data, changed = redact_data_with_status(clean)
+            data = restore_content_digests(data, digests)
+            event.redacted = event.redacted or changed
+        skipped = _UNMASKED_KEYS | masked_keys | set(_CODE_KEYS)
+        content = {key: value for key, value in data.items() if key not in skipped}
+        read = content.get("read")
+        if isinstance(read, dict):
+            # Its line numbers and sizes are counts.
+            content["read"] = {key: read[key] for key in ("path", "url") if key in read}
+        try:
+            values, _ = masker.mask(list(content.values()))
+            content = dict(zip(content, values))
+            if isinstance(read, dict):
+                content["read"] = {**read, **content["read"]}
+            code = {key: _mask_paths(masker, data[key]) for key in _CODE_KEYS if key in data}
+            event.data = {**data, **content, **code}
+            return
+        except MaskingError as exc:
+            error = exc
+    sys.stderr.write(f"agent-strace: content not recorded: {error}\n")
+    event.data = _without_content(data, error)
+
+
+def _without_content(data: dict, error: MaskingError) -> dict:
+    """Return *data* as metadata-only capture keeps it, with why in ``masking_error``."""
+    kept, _ = metadata_only_data(data)
+    if CAPTURE_MODE_KEY not in data:
+        del kept[CAPTURE_MODE_KEY]
+    for key in _UNMASKED_KEYS & data.keys():
+        kept[key] = data[key]
+    for key in ("reason", "stop_reason", "status", "agent_name", "agent_type"):
+        if kept.get(key):
+            kept[key] = OMITTED
+    # A digest of content that could not be masked can confirm a guess at it.
+    kept.pop(OUTPUT_SHA256_KEY, None)
+    if isinstance(kept.get("read"), dict):
+        kept["read"].pop("sha256", None)
+    kept[MASKING_ERROR_KEY] = error.code
+    return kept
+
+
+def _load_masker(root: str) -> Masker | None:
+    """Return what masks identifiers for the directory *root*, or None when masking is off."""
+    if not masking_env() and masking_root(root) is None:
+        return None
+    # Imported here: most projects do not mask, and every hook process would load it.
+    from .identifiers import load_masker
+
+    return load_masker(root)
+
+
+def _masking_fields() -> dict[str, Any]:
+    """Return the ``session_start`` fields that say what was masked: none when masking is off."""
+    if _HOOK_METADATA_ONLY.get():
+        # No content is recorded, so there is nothing to mask.
+        return {}
+    if _HOOK_MASKING_ERROR.get() is not None:
+        return {MASKING_KEY: MASKING_ERROR}
+    masker = _HOOK_MASKER.get()
+    if masker is None:
+        return {}
+    return {
+        MASKING_KEY: MASKING_ON,
+        MASKING_PACKS_KEY: list(masker.settings.packs),
+        MASKING_PATTERNS_KEY: len(masker.settings.patterns),
+    }
 
 
 def _queue_local_upload(store: TraceStore, session_id: str, event: TraceEvent) -> None:
@@ -1390,6 +1527,7 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
         if input_data.get(key) not in (None, ""):
             event_data[key] = input_data.get(key)
     event_data[REDACTION_MODE_KEY] = _redaction_mode(store)
+    event_data.update(_masking_fields())
     event_data.update(setup)
     _add_working_tree(event_data, store, meta.session_id, input_data, end=False)
     if redact:
@@ -2290,6 +2428,21 @@ def _output_counts(tool_name: str, tool_input: object, tool_output: object) -> d
         return None
 
 
+def _mask_tool_output(masker: Masker, tool_output: object, *, fixture: bool) -> tuple[object, bool]:
+    """Mask raw tool output, returning (masked_value, whether_changed)."""
+    try:
+        return masker.mask(tool_output, fixture=fixture)
+    except RecursionError:
+        return masker.mask(_tool_output_text(tool_output), fixture=fixture)
+
+
+def _reads_fixture(masker: Masker, tool_name: object, tool_input: object) -> bool:
+    """Whether the tool call reads one file, and it is under ``masking.fixture_paths``."""
+    if not isinstance(tool_name, str) or not isinstance(tool_input, dict):
+        return False
+    return reads_file(tool_name) and masker.is_fixture(tool_input.get("file_path") or tool_input.get("path"))
+
+
 def handle_shell_completion(input_data: dict, provider: str) -> None:
     """Record OpenCode's terminal metadata separately from its launch acknowledgement."""
     if provider != "opencode":
@@ -2365,11 +2518,27 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
             if redacted_text != output_text:
                 output_text = redacted_text
                 redacted_before_cut = True
+    # Identifiers are masked before the cut for the same reason, and before the
+    # digests below, so that none of them can confirm a guessed identifier.
+    masked = False
+    if (masker := _HOOK_MASKER.get()) is not None and full_text is not None:
+        try:
+            masked_output, masked = _mask_tool_output(
+                masker, redacted_obj if store_redacts and not metadata_only else tool_output,
+                fixture=_reads_fixture(masker, tool_name, input_data.get("tool_input")),
+            )
+            if masked and not metadata_only:
+                full_text = _tool_output_text(masked_output)
+                output_text = _cut_text(full_text, limit)
+        except MaskingError as exc:
+            # _write_event drops the content of the event.
+            _HOOK_MASKING_ERROR.set(exc)
 
     # Claude's plain pytest banner can consume the entire error preview.
     # Use only an intact diagnostic after checking the full output for secrets.
     if (failed and provider == "claude" and tool_name == "Bash" and store_redacts
             and not metadata_only and not _get_remote_endpoint() and output_was_redacted is False
+            and not masked and _HOOK_MASKING_ERROR.get() is None
             and input_data.get("is_interrupt") is False and isinstance(tool_output, str)
             and limit < len(tool_output) <= 64 * 1024 and "[REDACTED" not in tool_output):
         args = input_data.get("tool_input")
@@ -2409,7 +2578,7 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
             input_data.get("tool_input"),
             tool_output,
             check_redaction=check_redaction,
-            content_redacted=output_was_redacted,
+            content_redacted=True if masked or _HOOK_MASKING_ERROR.get() is not None else output_was_redacted,
         )
     )
 
@@ -2489,7 +2658,11 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
     if redacted_before_cut:
         event.redacted = True
         sys.stderr.write("agent-strace: redacted secrets from trace event\n")
-    _write_event(store, session_id, event)
+    if masker is not None and full_text is not None:
+        # Masked above, and the marker of a cut is not output.
+        _write_event(store, session_id, event, masked_keys=frozenset({"result", "error"}))
+    else:
+        _write_event(store, session_id, event)
 
     # Update meta on errors
     if failed:
@@ -2748,15 +2921,23 @@ def hook_main(args: list[str]) -> None:
     store_dir_token = _HOOK_STORE_DIR.set(store_dir)
     metadata_token = _HOOK_METADATA_ONLY.set(metadata_only)
     code_state_token = _HOOK_CODE_STATE.set(code_state)
+    masker_token = _HOOK_MASKER.set(None)
+    masking_error_token = _HOOK_MASKING_ERROR.set(None)
     try:
         if _hook_event_is_duplicate(provider, event, input_data, user_scope):
             return
+        try:
+            _HOOK_MASKER.set(_load_masker(_payload_cwd(input_data) or "."))
+        except MaskingError as exc:
+            _HOOK_MASKING_ERROR.set(exc)
         handler(input_data, provider)
     except Exception as e:
         # Hooks must not crash Claude Code. Log and exit cleanly.
         sys.stderr.write(f"agent-strace hook error: {e}\n")
         sys.exit(0)
     finally:
+        _HOOK_MASKING_ERROR.reset(masking_error_token)
+        _HOOK_MASKER.reset(masker_token)
         _HOOK_CODE_STATE.reset(code_state_token)
         _HOOK_METADATA_ONLY.reset(metadata_token)
         _HOOK_STORE_DIR.reset(store_dir_token)

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import TextIO
 
 from .evidence_health import EvidenceHealthReasonKind, EvidenceHealthStatus
-from .health import HealthReport, assess_session, load_capture_matrix
+from .health import HealthReport, assess_session, load_capture_matrix, masking_text
 from .hooks import _PROVIDER_AGENT
 from .models import SessionMeta, usable_text
 from .store import (
@@ -230,6 +230,8 @@ def format_live_capture_text(result: LiveCaptureVerification, out: TextIO) -> No
     out.write(f"End marker: {'observed' if report.result.observed_end else 'missing'}\n")
     out.write(f"Redaction: {report.redaction.mode.replace('_', ' ')}\n")
     out.write(f"Redacted events: {report.redaction.redacted_event_count}\n")
+    if report.masking is not None:
+        out.write(f"Identifier masking: {masking_text(report.masking)}\n")
     out.write(f"Capture matrix: {entry['name']} ({report.matrix.version})\n")
     if report.provider.provider == "codex" and not report.event_types.get("llm_response"):
         out.write(

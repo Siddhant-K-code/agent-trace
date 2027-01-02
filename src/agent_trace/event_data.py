@@ -139,6 +139,16 @@ CODE_STATE_KEY = "code_state"
 # working tree. See working_tree.py.
 WORKING_TREE_KEY = "working_tree"
 
+# ``session_start`` data fields: whether the hooks masked identifiers, and with
+# what. Sessions recorded without masking have neither.
+MASKING_KEY = "masking"
+MASKING_PACKS_KEY = "masking_identifiers"
+MASKING_PATTERNS_KEY = "masking_patterns"
+MASKING_ON = "on"
+MASKING_ERROR = "error"
+# Set on an event whose content was dropped because it could not be masked.
+MASKING_ERROR_KEY = "masking_error"
+
 _PATCH_PATH_LINE = re.compile(
     r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.*)$", re.MULTILINE,
 )

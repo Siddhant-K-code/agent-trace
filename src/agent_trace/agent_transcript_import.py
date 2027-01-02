@@ -1195,6 +1195,8 @@ def _redaction_policy(
     mode gets metadata only.
     """
     from .hooks import (
+        _HOOK_MASKER,
+        _HOOK_MASKING_ERROR,
         _HOOK_METADATA_ONLY,
         CAPTURE_METADATA_ONLY,
         CAPTURE_MODE_KEY,
@@ -1202,10 +1204,16 @@ def _redaction_policy(
         REDACTION_OFF,
         REDACTION_ON,
     )
+    from .event_data import MASKING_KEY
 
     datas = [event.data for event in events if isinstance(event.data, dict)]
     metadata_only = bool(_HOOK_METADATA_ONLY.get()) or any(
         data.get(CAPTURE_MODE_KEY) == CAPTURE_METADATA_ONLY for data in datas
+    )
+    # The hooks masked identifiers in what they recorded; a transcript is not masked.
+    masked = (
+        _HOOK_MASKER.get() is not None or _HOOK_MASKING_ERROR.get() is not None
+        or any(MASKING_KEY in data for data in datas)
     )
     modes = {
         event.data.get(REDACTION_MODE_KEY)
@@ -1220,6 +1228,10 @@ def _redaction_policy(
     note = ""
     if metadata_only:
         start_mode = REDACTION_ON
+    elif masked:
+        metadata_only = True
+        start_mode = REDACTION_ON if redact else REDACTION_OFF
+        note = "the session masks identifiers, so only metadata was added"
     elif not known:
         metadata_only = redact = True
         start_mode = ""

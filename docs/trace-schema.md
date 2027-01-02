@@ -65,9 +65,13 @@ Each line of `events.ndjson` is one event. agent-trace leaves out a field that i
 
 ### Event types
 
+Any event that hooks write can have `masking_error` in its `data`: its content was
+left out because [identifier masking](security.md#identifier-masking-at-capture)
+could not run.
+
 | `event_type` | Written by | Main `data` keys |
 |---|---|---|
-| `session_start`, `session_end` | Hooks, importers, `record`, the SDK and framework integrations | Hooks: `mode`, `provider`, `source`, `model` and `redaction` on start, `reason` and `duration_ms` on end, and the fields below |
+| `session_start`, `session_end` | Hooks, importers, `record`, the SDK and framework integrations | Hooks: `mode`, `provider`, `source`, `model` and `redaction` on start, `masking`, `masking_identifiers` and `masking_patterns` when [identifier masking](security.md#identifier-masking-at-capture) is on, `reason` and `duration_ms` on end, and the fields below |
 | `user_prompt` | Hooks and importers | `prompt` |
 | `assistant_response` | The hooks' stop event, and importers | `text`, and the `model` for Claude Code |
 | `tool_call` | Hooks, the MCP proxy, `@trace_tool` and integrations | `tool_name`, `arguments`, `tool_use_id` |

@@ -51,7 +51,7 @@ agent-strace labs
 
 Lists the labs commands by group, with one-line help, and exits 0. Labs commands are experimental or specialist commands outside the review job. They keep their names, flags, output and exit codes, and print no warning unless they are [deprecated](labs.md#deprecated-commands); only `agent-strace --help` leaves them out. `labs` marks a deprecated command `(deprecated)`. See [labs.md](labs.md).
 
-`agent-strace --help` also leaves out plumbing that other tools call: `hook`, `pr-comment`, `export`, `inspect`, `tree`, `annotate`, `validate` and `backfill-meta`. `agent-strace --help-all` lists every command.
+`agent-strace --help` also leaves out plumbing that other tools call: `hook`, `pr-comment`, `export`, `inspect`, `tree`, `annotate`, `validate`, `backfill-meta` and `mask-tag`. `agent-strace --help-all` lists every command.
 
 ---
 
@@ -983,6 +983,7 @@ Files:     1 file changed with no file event
 | `event_types` | Count of each observed event type, such as `{"session_start": 1, "tool_call": 2}`. Empty when the session has no events |
 | `tool_evidence` | Only with `--tool-evidence`. One row per call in order, or `[]` if none. Each has `call_event`, `outcome` (`recorded_result`, `recorded_error`, `missing`, `ambiguous`), `outcome_event` (event number or `null` without a match), and `reply` (`omitted`, `truncated`, `absent` or `recorded` for results, otherwise `null`) |
 | `redaction` | `mode` (`on`, `off`, `mixed` or `not_recorded`), `session_start_modes` (`on`, `off` or `not_recorded` for each session start in order: the implicit start first when the first hook was not SessionStart, then each `session_start` event), `redacted_event_count` and `metadata_redacted` |
+| `masking` | Only when the session's hooks recorded [identifier masking](security.md#identifier-masking-at-capture): `mode` (`on`, `error` or `mixed`), `identifiers`, `pattern_count`, `masked_event_count` (events with a tag) and `dropped_event_count` (events whose content was left out because it could not be masked) |
 | `hook_config` | Only when the session's hooks recorded it, even if this copy omits it: `compared_with` (the earlier session, or `null`), `changes`, each with `path` and `change` (`changed`, `added`, `removed` or `agent_strace_entry_removed`), and `omitted` (`true` only on a metadata-tier copy that omits the hook file paths, digests or directory) |
 | `working_tree` | Only when the session's hooks recorded it: `compared` (`true` when an end was compared with its start), `unavailable` (why not, or `null`) and `unrecorded_change`, each with `path`, and `added` and `removed`, `deleted` or `shell_target` when they apply |
 | `capture_matrix` | `schema_version`, `version` (SHA-256 of the packaged matrix), the `entry` applied or `null`, its `blind_spots` (`source`, `text`, and `capability` for coverage lines) and a `note` when no entry was applied |
@@ -3072,7 +3073,8 @@ the setup banner to fit the failure and summary within that limit.
 
 A cut result or error also records the whole output: its length in
 characters as `output_chars`, and the SHA-256 of its UTF-8 text, after secret
-redaction, as `output_sha256`. For output sent as a string with no secrets in
+redaction and [identifier masking](security.md#identifier-masking-at-capture), as
+`output_sha256`. For output sent as a string with no secrets in
 it, that is the SHA-256 of the output itself, so a full copy kept elsewhere,
 such as a CI log, can be matched to the event. `hook --metadata-only` records
 `output_chars` but no digest. Output within the limit has neither field.
@@ -4222,6 +4224,28 @@ apply to them as soon as they are visible. Run `agent-strace retention status`
 after `--apply` and before the next `retention clean`.
 
 Exit status is 1 when a store cannot be scanned or a write fails, otherwise 0.
+
+### `mask-tag`
+
+```bash
+agent-strace mask-tag VALUE
+```
+
+Print the tag that [identifier masking](security.md#identifier-masking-at-capture)
+records for a value on this machine, so a trace can be searched for a known
+value, such as one of a test fixture, without the trace holding it:
+
+```
+$ agent-strace mask-tag 'DE89 3704 0044 0532 0130 00'
+[ID:iban:3fa9c2d1]
+```
+
+`-` reads one line from stdin, which keeps a real value out of the shell
+history. The masking settings of the current directory decide what the value is.
+The command exits 1 when masking is off there, when the value is not one
+identifier that the settings match, or when no key has been made yet. A pattern
+that needs the text around a value, such as `(?<=MRN: )[0-9]+`, does not match the
+value alone. The command never prints the value.
 
 ---
 
