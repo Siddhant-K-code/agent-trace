@@ -2366,13 +2366,14 @@ class TestCli(LoginCase):
         self.assertFalse(self.push.parent.exists())
 
     def test_login_needs_an_explicit_destination_before_any_network_or_key_input(self):
-        self.push.parent.mkdir()
-        saved = json.dumps({"endpoint": "https://saved.example", "key": CREDENTIAL})
-        self.push.write_text(saved)
+        saved = {"endpoint": "https://saved.example", "key": CREDENTIAL}
         env = {"AGENT_STRACE_ENDPOINT": "https://stream.example", "AGENT_STRACE_AUTH_KEY": CREDENTIAL}
         for flags in ([], ["--endpoint", ""], ["--endpoint", "  "], ["--yes", "--key-stdin"]):
-            with self.subTest(flags=flags), mock.patch.dict(os.environ, env):
+            with self.subTest(flags=flags), mock.patch.dict(os.environ, env), \
+                    mock.patch.object(login, "read_push_file", return_value=saved) as read:
                 code, out, err = self.offline_login(*flags)
+                read.assert_not_called()
+                self.assertFalse(self.push.parent.exists())
                 self.assertEqual((code, out), (2, ""))
                 self.assertIn("No sign-in was attempted", err)
                 self.assertIn("sign-in command from your dashboard", err)
@@ -2381,7 +2382,6 @@ class TestCli(LoginCase):
                 self.assertIn("invited GitHub account", err)
                 self.assertNotIn("://", err)
                 self.assertNotIn(CREDENTIAL, err)
-                self.assertEqual(self.push.read_text(), saved)
 
     def test_commands_are_in_capture_sessions(self):
         groups = dict(cli.HELP_GROUPS)
