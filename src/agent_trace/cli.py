@@ -522,9 +522,11 @@ def _export_endpoint_not_used(args: argparse.Namespace) -> str | None:
                 f"--endpoint is not used with --{flag}; "
                 "use --langfuse-host, or --otlp-endpoint with --backend otlp"
             )
-    if getattr(args, "anonymize", False):
-        return "--endpoint is not used with --anonymize, which only writes a file; use --output"
     fmt = getattr(args, "format", "json")
+    if getattr(args, "anonymize", False):
+        # --output works only with the formats that --anonymize writes.
+        output = "--output" if fmt in _ANONYMIZE_FORMATS else "--output with --format json, ocsf or atif"
+        return f"--endpoint is not used with --anonymize, which only writes a file; use {output}"
     if fmt not in _ENDPOINT_FORMATS:
         return (
             f"--endpoint is not used with --format {fmt}; "
@@ -570,8 +572,30 @@ def _export_anonymize_not_used(args: argparse.Namespace) -> str | None:
         return None
     for flag in ("scores", "metrics", "backend"):
         if getattr(args, flag, None):
-            return f"--anonymize is not used with --{flag}; it writes anonymized JSON only"
+            return (
+                f"--anonymize is not used with --{flag}, which sends the session as recorded; "
+                "use --format json, ocsf or atif to write it anonymized"
+            )
     return None
+
+
+def _export_dry_run_problem(args: argparse.Namespace) -> str | None:
+    """Return why export cannot use --dry-run, or None.
+
+    --dry-run previews --anonymize: it prints what would be replaced and
+    writes nothing. Without --anonymize every path would write or send the
+    export, so the flag is refused instead. --format changes and changes-csv
+    refuse it in _export_changes_problem.
+    """
+    if not getattr(args, "dry_run", False) or getattr(args, "anonymize", False):
+        return None
+    for flag in ("scores", "metrics", "backend"):
+        if getattr(args, flag, None):
+            return f"--dry-run is not used with --{flag}, which does not take --anonymize; drop it"
+    fmt = getattr(args, "format", "json")
+    if fmt in _ANONYMIZE_FORMATS:
+        return f"--dry-run is not used with --format {fmt} without --anonymize; add --anonymize or drop --dry-run"
+    return f"--dry-run is not used with --format {fmt}, which does not take --anonymize; drop it"
 
 
 def _export_include_subagents_not_used(args: argparse.Namespace) -> str | None:
@@ -1287,6 +1311,11 @@ def cmd_export(args: argparse.Namespace) -> int:
         sys.stderr.write("--label and --label-from cannot be used together\n")
         return 1
     problem = _export_task_flags_not_used(args) or _export_changes_problem(args)
+    if problem:
+        sys.stderr.write(f"{problem}\n")
+        return 1
+    # After every other flag check, so each earlier refusal keeps its line.
+    problem = _export_dry_run_problem(args)
     if problem:
         sys.stderr.write(f"{problem}\n")
         return 1
@@ -3562,7 +3591,8 @@ def build_parser() -> argparse.ArgumentParser:
                                "otlp, otlp-genai and temporal without --endpoint, and --anonymize, "
                                "default to a file named from the session ID)")
     p_export.add_argument("--dry-run", action="store_true",
-                          help="show what would be anonymized without writing output (use with --anonymize)")
+                          help="with --anonymize: show what would be anonymized without writing output; "
+                               "refused without --anonymize")
     p_export.add_argument("--include-subagents", action="store_true",
                           help="with --format otlp or otlp-genai, export the session and its subagent "
                                "sessions as one trace, each subagent under the span that spawned it")

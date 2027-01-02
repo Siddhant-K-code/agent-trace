@@ -803,7 +803,7 @@ class TestExportRefusals(_CollectorCase):
             (("--format", "ndjson"), f"--endpoint is not used with --format ndjson; {FORMATS_HINT}"),
             (("--format", "eu-ai-act"), f"--endpoint is not used with --format eu-ai-act; {FORMATS_HINT}"),
             (("--anonymize",), anonymize),
-            (("--anonymize", "--format", "otlp"), anonymize),
+            (("--anonymize", "--format", "otlp"), f"{anonymize} with --format json, ocsf or atif"),
             (("--backend", "otlp"), backend_otlp),
             (("--backend", "otlp", "--metrics", "--format", "otlp"), backend_otlp),
             (("--backend", "langfuse"), "--endpoint is not used with --backend langfuse; use --langfuse-host"),
@@ -1349,18 +1349,53 @@ class TestExportAnonymizeRefusal(_CollectorCase):
         )
 
     def test_refused_before_anything_is_sent(self):
-        not_used = "it writes anonymized JSON only"
+        # main said "it writes anonymized JSON only", which #1105 changed
+        # for --format, and named no way to get an anonymized export.
+        not_used = "which sends the session as recorded; use --format json, ocsf or atif to write it anonymized"
         cases = (
-            (("--scores",), f"--anonymize is not used with --scores; {not_used}"),
-            (("--metrics",), f"--anonymize is not used with --metrics; {not_used}"),
-            (("--backend", "otlp"), f"--anonymize is not used with --backend; {not_used}"),
-            (("--backend", "langfuse"), f"--anonymize is not used with --backend; {not_used}"),
-            (("--metrics", "--backend", "otlp"), f"--anonymize is not used with --metrics; {not_used}"),
-            (("--scores", "--backend", "langfuse"), f"--anonymize is not used with --scores; {not_used}"),
+            (("--scores",), f"--anonymize is not used with --scores, {not_used}"),
+            (("--metrics",), f"--anonymize is not used with --metrics, {not_used}"),
+            (("--backend", "otlp"), f"--anonymize is not used with --backend, {not_used}"),
+            (("--backend", "langfuse"), f"--anonymize is not used with --backend, {not_used}"),
+            (("--metrics", "--backend", "otlp"), f"--anonymize is not used with --metrics, {not_used}"),
+            (("--scores", "--backend", "langfuse"), f"--anonymize is not used with --scores, {not_used}"),
         )
         for flags, line in cases:
             with self.subTest(flags=flags):
                 self.assertRefused([*flags, "--anonymize", *self.route], line)
+
+    def test_endpoint_advice_works(self):
+        # main said "use --output" for every format, and --output is refused
+        # with --anonymize for all but json, ocsf and atif. The last part
+        # checks that those three write an anonymized file, as the --scores,
+        # --metrics and --backend refusals say too.
+        summary = io.StringIO()
+        # The anonymizer's default output stream is bound at import time.
+        anonymizer = patch(
+            "agent_trace.cli.cmd_anonymize_export", lambda args: cmd_anonymize_export(args, summary),
+        )
+        endpoint = f"{self.base}/?api_key={SECRET}"
+        line = "--endpoint is not used with --anonymize, which only writes a file; use --output"
+        needs = {"task": ("--commits", "HEAD~1..HEAD")}
+        for fmt in ("otlp", "otlp-genai", "temporal", "csv", "ndjson", "eu-ai-act", "aw-session", "autofa", "task"):
+            with self.subTest(format=fmt):
+                flags = ["--format", fmt, *needs.get(fmt, ()), "--anonymize"]
+                self.assertRefused([*flags, "--endpoint", endpoint], f"{line} with --format json, ocsf or atif")
+                # Without --endpoint, --output is refused as the first line said.
+                self.assertRefused(
+                    [*flags, "--output", "anon.out"],
+                    f"--anonymize is not used with --format {fmt}; use --format json, ocsf or atif",
+                )
+        for fmt in ("json", "ocsf", "atif"):
+            with self.subTest(format=fmt):
+                self.assertRefused(["--format", fmt, "--anonymize", "--endpoint", endpoint], line)
+                out = os.path.join(self.cwd, f"anon.{fmt}")
+                with anonymizer:
+                    code, _, err = self.export("--format", fmt, "--anonymize", "--output", out)
+                self.assertEqual(code, 0, err)
+                self.assertTrue(os.path.getsize(out))
+                os.remove(out)
+        self.assertEqual(self.collector.received(), [])
 
     def test_other_export_checks_come_first(self):
         self.assertRefused(
@@ -1419,6 +1454,93 @@ class TestExportAnonymizeRefusal(_CollectorCase):
         self.assertEqual(self.collector.received(), [])
 
 
+class TestExportDryRunRefusal(_CollectorCase):
+    """--dry-run previews --anonymize only, and is refused without it.
+
+    On main every format but changes and changes-csv ignored it: export
+    printed or wrote the export, or sent it, and exited 0.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        # Send OTLP metrics and Langfuse requests to the collector.
+        self.route = (
+            "--otlp-endpoint", self.base, "--langfuse-host", self.base,
+            "--langfuse-public-key", "pk", "--langfuse-secret-key", "sk",
+        )
+
+    def assertDryRunRefused(self, flags: list[str], line: str, *, session_id: str | None = None) -> None:
+        before = _tree(self.root)
+        result = self.export(*flags, session_id=session_id)
+        self.assertEqual(result, (1, "", f"{line}\n"))
+        self.assertEqual(_tree(self.root), before)
+        self.assertEqual(self.collector.received(), [])
+
+    def test_every_format_refuses_it_before_anything_is_written_or_sent(self):
+        out = os.path.join(self.cwd, "export.out")
+        needs = {"task": ("--commits", "HEAD~1..HEAD")}
+        for fmt in (
+            "json", "csv", "ndjson", "otlp", "otlp-genai", "temporal", "eu-ai-act",
+            "ocsf", "aw-session", "autofa", "atif", "task",
+        ):
+            if fmt in ("json", "ocsf", "atif"):
+                line = f"--dry-run is not used with --format {fmt} without --anonymize; add --anonymize or drop --dry-run"
+            else:
+                line = f"--dry-run is not used with --format {fmt}, which does not take --anonymize; drop it"
+            given = [(), ("--output", out)]
+            if fmt in FORMATS:
+                given.append(("--endpoint", self.base, "--header", "X-Probe-Key: k"))
+            for flags in given:
+                with self.subTest(format=fmt, flags=flags):
+                    self.assertDryRunRefused(["--format", fmt, *needs.get(fmt, ()), *flags, "--dry-run"], line)
+        self.assertDryRunRefused(
+            ["--format", "eu-ai-act", "--all", "--dry-run"],
+            "--dry-run is not used with --format eu-ai-act, which does not take --anonymize; drop it",
+            session_id="",
+        )
+        self.assertDryRunRefused(
+            ["--format", "otlp-genai", "--include-subagents", "--dry-run"],
+            "--dry-run is not used with --format otlp-genai, which does not take --anonymize; drop it",
+        )
+
+    def test_scores_metrics_and_backend_refuse_it_before_anything_is_sent(self):
+        for flags, named in SCORES_PATHS:
+            with self.subTest(flags=flags):
+                self.assertDryRunRefused(
+                    [*flags, *self.route, "--dry-run"],
+                    f"--dry-run is not used with {named}, which does not take --anonymize; drop it",
+                )
+
+    def test_other_export_checks_come_first(self):
+        # Each keeps its line.
+        cases = (
+            (("--format", "csv", "--include-subagents"),
+             "--include-subagents is not used with --format csv; use --format otlp or otlp-genai"),
+            (("--label", "pass"), "--label is used only with --format autofa"),
+            (("--format", "task"), "--format task needs --commits RANGE"),
+            (("--format", "otlp", "--protocol", "http/json"),
+             "--protocol is used only with --endpoint; OTLP files are always JSON"),
+            (("--format", "otlp", "--endpoint", ""), "invalid --endpoint value: it is empty"),
+            (("--anonymize-config", "rules.yaml"), "--anonymize-config requires --anonymize"),
+            (("--backend", "otlp", "--all"), "--all is not used with --backend; use --since Nd for the last N days"),
+        )
+        for flags, line in cases:
+            with self.subTest(flags=flags):
+                before = _tree(self.root)
+                code, out, err = self.export(*flags, "--dry-run")
+                self.assertEqual((code, out), (1, ""), err)
+                self.assertTrue(err.startswith(line), err)
+                self.assertEqual(_tree(self.root), before)
+        for fmt in ("changes", "changes-csv"):
+            with self.subTest(format=fmt):
+                self.assertRefused(
+                    ["--format", fmt, "--since", "1d", "--dry-run"],
+                    f"--dry-run is not used with --format {fmt}, which does not take --anonymize; drop it",
+                    session_id="",
+                )
+        self.assertEqual(self.collector.received(), [])
+
+
 class TestExportRefusalThroughTheCli(_ExportCase):
     def cli(self, *argv: str) -> subprocess.CompletedProcess:
         """Run ``agent-strace --trace-dir <dir> export *argv`` in a child."""
@@ -1452,6 +1574,15 @@ class TestExportRefusalThroughTheCli(_ExportCase):
                 run = self.cli(self.session_id, "--format", "otlp", *flags)
                 self.assertEqual((run.returncode, run.stdout, run.stderr), (1, "", line))
                 self.assertEqual(os.listdir(self.cwd), [])
+
+    def test_dry_run_without_anonymize_is_refused(self):
+        # main printed the events and exited 0. Exit 1, as every other
+        # export flag refusal, --format changes --dry-run included.
+        run = self.cli(self.session_id, "--format", "csv", "--dry-run")
+        self.assertEqual((run.returncode, run.stdout, run.stderr), (
+            1, "", "--dry-run is not used with --format csv, which does not take --anonymize; drop it\n",
+        ))
+        self.assertEqual(os.listdir(self.cwd), [])
 
     def test_window_values_are_one_line_and_no_traceback(self):
         # main printed a traceback for each of these.

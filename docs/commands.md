@@ -3653,8 +3653,17 @@ appended, and export prints `OTLP metrics: exported N data points for M
 session(s)` on stderr. Without the
 keys or the endpoint, export prints `Langfuse credentials not set. ...` or
 `OTLP endpoint not set. ...` and exits 1. Export also exits 1 when a send
-fails: Langfuse must answer 200, 201 or 202. The metrics endpoint may answer
-any 2xx, as for `--endpoint` below. Any other answer, a network error, or no
+fails. Langfuse may answer any 2xx. It answers a batch with 207 and a result
+for each item, and when it rejected any, export prints `Langfuse: rejected N
+of M items for session <id>; the first: <status> <message>`. A 207 body that
+is not that list counts as every item taken. Any other answer prints
+`Langfuse: export failed for session <id>`. A 410, which Langfuse Cloud gives
+newer projects for trace and observation items, adds Langfuse's message, cut
+to one line of at most 300 characters, and the `--format otlp-genai
+--endpoint` command that sends the session to its OpenTelemetry endpoint; see
+[Langfuse](production.md#langfuse). A 207 that rejects an item with status
+410 adds that command too. The metrics endpoint may answer any 2xx,
+as for `--endpoint` below. Any other answer, a network error, or no
 answer within 30 seconds prints `OTLP metrics export to scheme://host[:port]
 failed: <reason>`, followed by the first 200 characters of an error body on an
 indented line, as `--endpoint` prints them. See
@@ -3712,8 +3721,9 @@ refuses the flag, also with `--dry-run` or `--output`, before anything is
 written: `--anonymize is not used with --format csv; use --format json, ocsf
 or atif`. Earlier versions wrote the JSON document instead of `csv`,
 `ndjson`, `otlp`, `otlp-genai`, `temporal` and `eu-ai-act`.
-`--anonymize --dry-run` prints the counts only and writes nothing. Export
-reads the rules from
+`--anonymize --dry-run` prints the counts only and writes nothing. Without
+`--anonymize`, export refuses `--dry-run`, as listed below. Export reads the
+rules from
 `--anonymize-config FILE`, else from `.agent-strace/anonymize.yaml` or
 `.agent-strace/anonymize.yml`, as UTF-8 with or without a byte order mark. A
 FILE that is missing, cannot be read, is not UTF-8 or holds no rule with a
@@ -3820,6 +3830,9 @@ exit 1:
   `otlp-genai` and `temporal`, or with `--anonymize`, `--scores`, `--metrics`
   or `--backend`. The line names the flag to use instead, such as
   `--otlp-endpoint` for `--backend otlp` and `--langfuse-host` for Langfuse.
+  With `--anonymize` and a format that refuses it, the line is `--endpoint is
+  not used with --anonymize, which only writes a file; use --output with
+  --format json, ocsf or atif`.
 - An `--endpoint` that is empty, does not start with `http://` or `https://`,
   has no host or a bad port, contains spaces or control characters, or carries
   a user name or password: `invalid --endpoint value: <reason>`.
@@ -3830,14 +3843,21 @@ exit 1:
   `--include-subagents is not used with --format csv; use --format otlp or
   otlp-genai`, or the flag it is not used with.
 - `--anonymize` with `--scores`, `--metrics` or `--backend`, which send the
-  session as recorded: `--anonymize is not used with --backend; it writes
-  anonymized JSON only`, or the flag it is not used with.
+  session as recorded: `--anonymize is not used with --backend, which sends
+  the session as recorded; use --format json, ocsf or atif to write it
+  anonymized`, or the flag it is not used with.
 - `--anonymize` with `--format csv`, `ndjson`, `otlp`, `otlp-genai`,
   `temporal`, `eu-ai-act`, `aw-session`, `autofa`, `task`, `changes` or
   `changes-csv`, also with `--dry-run` or `--output`: `--anonymize is not used
   with --format task; use --format json, ocsf or atif`.
 - `--anonymize-config` without `--anonymize`, which would export the session
   as recorded: `--anonymize-config requires --anonymize`.
+- `--dry-run` without `--anonymize`, which would write or send the export:
+  `--dry-run is not used with --format csv, which does not take --anonymize;
+  drop it`. With `--format json`, `ocsf` or `atif` the line ends `without
+  --anonymize; add --anonymize or drop --dry-run`, and with `--scores`,
+  `--metrics` or `--backend` it names that flag. Export checks it after every
+  other flag.
 - `--label` or `--label-from` without `--format autofa`: `--label is used
   only with --format autofa`. Both together: `--label and --label-from cannot
   be used together`.
