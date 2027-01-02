@@ -1431,6 +1431,14 @@ and, if you opt in, automatic uploads of new hook sessions. Live hook
 streaming uses separate settings, `AGENT_STRACE_ENDPOINT` and
 `AGENT_STRACE_AUTH_KEY`. Supply `--endpoint` except with `--status`.
 
+Copy the sign-in command from your dashboard or ask your collector administrator
+for the URL to use in `agent-strace login --endpoint COLLECTOR_URL`. If you omit
+the endpoint when signing in, `login` exits with code 2 without sending a
+request, even if you have a saved key.
+
+HTTP 403 during sign-in means the collector refused the request. If GitHub
+sign-in is invite-only, use the invited GitHub account.
+
 `login` gets the key from the collector's
 [sign-in](collector-contract.md#sign-in):
 

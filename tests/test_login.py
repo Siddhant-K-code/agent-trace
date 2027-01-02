@@ -422,6 +422,23 @@ class TestDeviceSignIn(LoginCase):
         code, out, err = self.login(url, "--yes", clock=FakeTime(receiver, on_sleep).clock())
         self.assertEqual(code, 1)
         self.assertIn("Error: the sign-in was denied on the collector's page.", err)
+        self.assertNotIn("invited GitHub account", err)
+        self.assertFalse(self.push.exists())
+        self.assertNotIn(("GET", "/sessions", True), self.requests)
+
+    def test_forbidden_sign_in_keeps_the_reason_and_offers_conditional_guidance(self):
+        url = start_stub(self, 403, {"error": {"code": "forbidden", "message": "Check access"}})
+        device = self.login(url, "--yes")
+        receiver, url = self.fake_receiver()
+        with self.scripted_polls((403, "forbidden")):
+            token = self.login(url, "--yes", clock=FakeTime(receiver).clock())
+        self.assertIn("Check access", device[2])
+        for code, _, err in (device, token):
+            self.assertEqual(code, 1)
+            self.assertIn("the collector refused the sign-in: HTTP 403 forbidden", err)
+            self.assertIn("If GitHub sign-in is invite-only", err)
+            self.assertIn("use the invited GitHub account", err)
+            self.assertNotIn("--endpoint URL is required", err)
         self.assertFalse(self.push.exists())
         self.assertNotIn(("GET", "/sessions", True), self.requests)
 
@@ -2069,10 +2086,7 @@ class TestNoNetwork(LoginCase):
             {"logout": 0, "login without --endpoint": 2, "bad machine name": 2,
              "ftp endpoint": 2, "plain http off loopback": 2, "key on a terminal": 2},
         )
-        self.assertIn(
-            "Error: --endpoint URL is required: the collector to sign this machine in to.\n",
-            results["login without --endpoint"][2],
-        )
+        self.assertIn("Error: --endpoint URL is required.", results["login without --endpoint"][2])
         self.assertIn("--allow-insecure-http", results["plain http off loopback"][2])
         self.assertFalse(self.push.exists())
 
@@ -2328,6 +2342,47 @@ class TestProjects(LoginCase):
 
 
 class TestCli(LoginCase):
+    def offline_login(self, *flags):
+        out, err, stdin = io.StringIO(), io.StringIO(), FakeStdin(CREDENTIAL + "\n")
+        with no_network() as attempts, mock.patch("sys.stdin", stdin), \
+                mock.patch("sys.argv", ["agent-strace", "login", *flags]), \
+                mock.patch.object(cli, "_start_update_notice") as update, \
+                mock.patch.object(cli, "_product_telemetry") as telemetry, \
+                mock.patch.object(login, "_Collector") as collector, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                self.assertRaises(SystemExit) as stopped:
+            cli.main()
+        self.assertEqual(stdin.reads, 0)
+        self.assertEqual(attempts, [])
+        self.assertEqual(telemetry.mock_calls, [])
+        update.assert_not_called()
+        collector.assert_not_called()
+        return stopped.exception.code, out.getvalue(), err.getvalue()
+
+    def test_login_status_stays_local(self):
+        self.assertEqual(self.offline_login("--status"), (
+            0, "Not logged in: this machine has no saved key.\n", "",
+        ))
+        self.assertFalse(self.push.parent.exists())
+
+    def test_login_needs_an_explicit_destination_before_any_network_or_key_input(self):
+        self.push.parent.mkdir()
+        saved = json.dumps({"endpoint": "https://saved.example", "key": CREDENTIAL})
+        self.push.write_text(saved)
+        env = {"AGENT_STRACE_ENDPOINT": "https://stream.example", "AGENT_STRACE_AUTH_KEY": CREDENTIAL}
+        for flags in ([], ["--endpoint", ""], ["--endpoint", "  "], ["--yes", "--key-stdin"]):
+            with self.subTest(flags=flags), mock.patch.dict(os.environ, env):
+                code, out, err = self.offline_login(*flags)
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("No sign-in was attempted", err)
+                self.assertIn("sign-in command from your dashboard", err)
+                self.assertIn("collector administrator", err)
+                self.assertIn("agent-strace login --endpoint COLLECTOR_URL\n", err)
+                self.assertIn("invited GitHub account", err)
+                self.assertNotIn("://", err)
+                self.assertNotIn(CREDENTIAL, err)
+                self.assertEqual(self.push.read_text(), saved)
+
     def test_commands_are_in_capture_sessions(self):
         groups = dict(cli.HELP_GROUPS)
         self.assertEqual(groups["Capture sessions"][-3:], ("login", "logout", "push"))

@@ -503,6 +503,16 @@ def _device_answer(document: object) -> DeviceAnswer:
     )
 
 
+_INVITE_HINT = "If GitHub sign-in is invite-only, use the invited GitHub account"
+
+
+def _sign_in_refusal(answer: _Answer) -> LoginError:
+    message = f"the collector refused the sign-in: {answer.describe()}"
+    if answer.status == 403:
+        message += f".\n{_INVITE_HINT}"
+    return LoginError(message)
+
+
 def start_sign_in(collector: _Collector, machine_name: str) -> DeviceAnswer | int:
     """Send POST /auth/device. Return the status when the collector does not offer sign-in."""
     try:
@@ -512,7 +522,7 @@ def start_sign_in(collector: _Collector, machine_name: str) -> DeviceAnswer | in
     if answer.status in NO_SIGN_IN_STATUSES:
         return answer.status
     if answer.status != 200:
-        raise LoginError(f"the collector refused the sign-in: {answer.describe()}")
+        raise _sign_in_refusal(answer)
     return _device_answer(answer.document)
 
 
@@ -682,7 +692,7 @@ def wait_for_key(
             # A denied code was never approved, so no key was made for it.
             polling.key_may_exist = False
             raise LoginError("the sign-in was denied on the collector's page")
-        raise LoginError(f"the collector refused the sign-in: {answer.describe()}")
+        raise _sign_in_refusal(answer)
 
 
 _EXPIRED = "the code expired before it was approved; run agent-strace login again"
@@ -927,9 +937,12 @@ def run_login(
     written: dict | None = None
     try:
         endpoint = getattr(args, "endpoint", None) or ""
-        if not endpoint:
+        if not endpoint.strip():
             raise LoginError(
-                "--endpoint URL is required: the collector to sign this machine in to",
+                "--endpoint URL is required. No sign-in was attempted.\n"
+                "Copy the sign-in command from your dashboard or ask your collector administrator.\n"
+                "  agent-strace login --endpoint COLLECTOR_URL\n"
+                f"{_INVITE_HINT}",
                 EXIT_USAGE,
             )
         try:
