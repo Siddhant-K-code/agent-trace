@@ -865,6 +865,161 @@ class TestOtlpMetricsAnswers(unittest.TestCase):
         ))
 
 
+class TestLangfuseAnswers(unittest.TestCase):
+    """export --backend langfuse against a Langfuse stand-in on 127.0.0.1.
+
+    Langfuse's ingestion endpoint answers every batch with 207 Multi-Status
+    and {"successes": [...], "errors": [...]}, even when it took every item.
+    main took only 200, 201 and 202, so each real send exited 1 with
+    "export failed", and it said nothing of a 410 or of rejected items.
+    """
+
+    def setUp(self):
+        environ = patch.dict(os.environ, {"no_proxy": "*"})
+        environ.start()
+        self.addCleanup(environ.stop)
+        for name in ("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY", "LANGFUSE_HOST"):
+            os.environ.pop(name, None)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.store = _make_store(tmp.name)
+        # Two items: the trace and the tool span.
+        _add_session(self.store, "lf-answer", events=[_tool_call("Bash"), _tool_result("Bash")])
+        self.server = _MetricsCollector()
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        thread = threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True,
+        )
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def export(self, status: int, body: object = b"") -> tuple[int, str, str]:
+        """Export the session to a Langfuse that answers *status* and *body*.
+
+        A *body* that is not bytes is sent as JSON.
+        """
+        if not isinstance(body, bytes):
+            body = json.dumps(body).encode()
+        self.server.answer(status, body)
+        args = build_parser().parse_args([
+            "--trace-dir", str(self.store.base_dir), "export", "lf-answer", "--backend", "langfuse",
+            "--langfuse-host", f"{self.base}/SECRET-PATH",
+            "--langfuse-public-key", "pk", "--langfuse-secret-key", "SECRET-KEY",
+        ])
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cmd_export(args)
+        self.assertEqual(self.server.received(), ["/SECRET-PATH/api/public/ingestion"])
+        self.assertNotIn("SECRET", err.getvalue())
+        return code, out.getvalue(), err.getvalue()
+
+    SENT = (0, "Langfuse: 1/1 sessions exported.\n", "Langfuse: exported session lf-answer (2 events, 2 items)\n")
+    FAILED = "Langfuse: export failed for session lf-answer\n"
+
+    def test_207_without_errors_is_sent(self):
+        reply = {"successes": [{"id": "t", "status": 201}, {"id": "o", "status": 201}], "errors": []}
+        self.assertEqual(self.export(207, reply), self.SENT)
+
+    def test_any_2xx_is_sent(self):
+        for status in (200, 201, 202, 204):
+            with self.subTest(status=status):
+                self.assertEqual(self.export(status), self.SENT)
+
+    def test_207_body_that_is_not_the_result_list_counts_as_sent(self):
+        for body in (
+            b"", b"not json", b"[]", b"\xff\xfe", {"successes": []}, {"errors": None},
+            {"errors": {"id": "o"}}, {"errors": "none"},
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(self.export(207, body), self.SENT)
+
+    def test_207_with_errors_names_the_count_and_the_first(self):
+        reply = {
+            "successes": [{"id": "t", "status": 201}],
+            "errors": [{"id": "o", "status": 400, "message": "Invalid request data", "error": "bad"}],
+        }
+        self.assertEqual(self.export(207, reply), (
+            1, "Langfuse: 0/1 sessions exported.\n",
+            "Langfuse: rejected 1 of 2 items for session lf-answer; the first: 400 Invalid request data\n",
+        ))
+
+    def test_207_error_detail_is_one_clean_line(self):
+        # Line breaks are spaces, other characters that are not printable
+        # are dropped, and the message is cut to 300 characters.
+        shown = "no [2Jaccess for this key "
+        shown += "x" * (300 - len(shown))
+        cases = (
+            ({"status": 403, "message": "no \x1b[2Jaccess\nfor\N{RIGHT-TO-LEFT OVERRIDE} this\tkey " + "x" * 400},
+             f"; the first: 403 {shown}"),
+            ({"status": 400}, "; the first: 400"),
+            ({"message": "Invalid"}, "; the first: Invalid"),
+            # Only an HTTP status is shown: JSON can give an int of any length.
+            ({"status": 10 ** 400, "message": "huge"}, "; the first: huge"),
+            ({"status": 99, "message": "low"}, "; the first: low"),
+            ({"status": True, "message": 5}, ""),
+            ("not an object", ""),
+        )
+        for first, detail in cases:
+            with self.subTest(first=first):
+                self.assertEqual(self.export(207, {"errors": [first, {"status": 500}]}), (
+                    1, "Langfuse: 0/1 sessions exported.\n",
+                    f"Langfuse: rejected 2 of 2 items for session lf-answer{detail}\n",
+                ))
+
+    def test_410_prints_the_message_and_the_otlp_route(self):
+        hint = (
+            "  Send it to Langfuse's OpenTelemetry endpoint instead: agent-strace export lf-answer "
+            f"--format otlp-genai --endpoint {self.base}/api/public/otel, "
+            "with the headers in docs/production.md#langfuse\n"
+        )
+        message = "Legacy ingestion is not available\r\nfor this project. \x1b]0;T\x07Use OTel " + "y" * 400
+        shown = "Legacy ingestion is not available for this project. ]0;TUse OTel "
+        shown += "y" * (300 - len(shown))
+        cases = (
+            ({"message": message}, f": {shown}"),
+            ({"message": "Use /api/public/otel"}, ": Use /api/public/otel"),
+            ({"error": "gone"}, ""),
+            (b"<html>Gone</html>", ""),
+        )
+        for body, said in cases:
+            with self.subTest(body=body):
+                self.assertEqual(self.export(410, body), (
+                    1, "Langfuse: 0/1 sessions exported.\n",
+                    f"{self.FAILED}  Langfuse answered 410 Gone{said}\n{hint}",
+                ))
+
+    def test_207_with_a_410_item_prints_the_otlp_route(self):
+        # Langfuse Cloud can refuse trace and observation items one by one.
+        hint = (
+            "  Send it to Langfuse's OpenTelemetry endpoint instead: agent-strace export lf-answer "
+            f"--format otlp-genai --endpoint {self.base}/api/public/otel, "
+            "with the headers in docs/production.md#langfuse\n"
+        )
+        for errors, first in (
+            ([{"id": "t", "status": 410, "message": "Use OTel"}], "410 Use OTel"),
+            ([{"id": "o", "status": 400, "message": "bad"}, {"id": "t", "status": 410}], "400 bad"),
+        ):
+            with self.subTest(errors=errors):
+                self.assertEqual(self.export(207, {"successes": [], "errors": errors}), (
+                    1, "Langfuse: 0/1 sessions exported.\n",
+                    f"Langfuse: rejected {len(errors)} of 2 items for session lf-answer; the first: {first}\n{hint}",
+                ))
+
+    def test_410_body_is_read_up_to_the_limit(self):
+        # Past the limit the body is not read, so its message is left out.
+        with patch("agent_trace.langfuse_export._REPLY_LIMIT", 64):
+            code, _, err = self.export(410, {"message": "Use OTel " + "y" * 100})
+        self.assertEqual(code, 1)
+        self.assertIn(f"{self.FAILED}  Langfuse answered 410 Gone\n  Send it to", err)
+
+    def test_other_failures_keep_their_line(self):
+        for status, body in ((500, b"boom"), (400, {"message": "bad"}), (401, b""), (404, b"")):
+            with self.subTest(status=status):
+                self.assertEqual(self.export(status, body), (1, "Langfuse: 0/1 sessions exported.\n", self.FAILED))
+
+
 class TestPostsRefuseRedirects(unittest.TestCase):
     """A followed redirect re-sent the POST as a GET with no body and the key."""
 
@@ -877,12 +1032,12 @@ class TestPostsRefuseRedirects(unittest.TestCase):
 
     def test_langfuse(self):
         direct = LangfuseConfig(public_key="pk", secret_key="sk", host=self.servers.b.url)
-        self.assertTrue(_lf_post(direct, "/api/public/ingestion", {"batch": []}))
+        self.assertTrue(_lf_post(direct, "/api/public/ingestion", {"batch": []}).sent)
         cfg = LangfuseConfig(public_key="pk", secret_key="sk", host=self.servers.url)
         for status in ALL_REDIRECTS:
             with self.subTest(status=status):
                 self.servers.redirect(status)
-                self.assertFalse(_lf_post(cfg, "/api/public/ingestion", {"batch": []}))
+                self.assertFalse(_lf_post(cfg, "/api/public/ingestion", {"batch": []}).sent)
                 self.assertFalse(
                     export_session_to_langfuse(self.store, "sess_r", cfg, include_scores=False)
                 )

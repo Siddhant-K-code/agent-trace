@@ -125,7 +125,81 @@ def _load_eval_scores(store: TraceStore, session_id: str) -> list[EvalScore]:
 # Langfuse export
 # ---------------------------------------------------------------------------
 
-def _lf_post(config: LangfuseConfig, path: str, body: dict) -> bool:
+# The most of a 207 or 410 body that is read. A 207 body holds one short
+# result per item of the batch.
+_REPLY_LIMIT = 8 * 1024 * 1024
+# The most of a message from Langfuse that is printed.
+_MESSAGE_CHARS = 300
+
+
+@dataclass
+class LangfuseAnswer:
+    """What Langfuse answered one POST.
+
+    ``sent`` is True for a 2xx answer that rejected no item. ``rejected``
+    counts the items that a 207 answer lists under ``errors``, and
+    ``first_error`` is the first one's status and message. ``gone`` is
+    Langfuse's message with a 410 answer, "" when it sent none or when a
+    207 answer rejected an item with status 410, and None otherwise.
+    """
+
+    sent: bool
+    rejected: int = 0
+    first_error: str = ""
+    gone: str | None = None
+
+
+def _one_line(text: object) -> str:
+    """Return *text* as one line of at most _MESSAGE_CHARS characters.
+
+    A line break or other white space is a space, and every other
+    character that str.isprintable() rejects is removed, so a message from
+    the server cannot move the cursor or forge a line.
+    """
+    if not isinstance(text, str):
+        return ""
+    kept = "".join(" " if ch.isspace() else ch for ch in text if ch.isspace() or ch.isprintable())
+    return " ".join(kept.split())[:_MESSAGE_CHARS].rstrip()
+
+
+def _reply_object(read) -> dict | None:
+    """Return the JSON object that *read* gives, or None when it gives none."""
+    try:
+        value = json.loads(read(_REPLY_LIMIT).decode("utf-8"))
+    except Exception:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _multi_status(reply: dict | None) -> LangfuseAnswer:
+    """Read a 207 answer: {"successes": [...], "errors": [{"id", "status", "message"}]}.
+
+    Each entry of ``errors`` is an item Langfuse did not take. A body
+    without an ``errors`` list counts as every item taken. An item with
+    status 410 sets ``gone``, as a 410 answer does, since Langfuse Cloud
+    can refuse trace and observation items one by one.
+    """
+    errors = reply.get("errors") if reply is not None else None
+    if not isinstance(errors, list) or not errors:
+        return LangfuseAnswer(sent=True)
+    first = errors[0] if isinstance(errors[0], dict) else {}
+    status = first.get("status")
+    # Only an HTTP status is printed: JSON can give an int of any length.
+    parts = [str(status)] if type(status) is int and 100 <= status <= 599 else []
+    message = _one_line(first.get("message"))
+    if message:
+        parts.append(message)
+    gone = "" if any(isinstance(error, dict) and error.get("status") == 410 for error in errors) else None
+    return LangfuseAnswer(sent=False, rejected=len(errors), first_error=" ".join(parts), gone=gone)
+
+
+def _lf_post(config: LangfuseConfig, path: str, body: dict) -> LangfuseAnswer:
+    """POST *body* to Langfuse and return its answer.
+
+    Any 2xx answer is sent. The ingestion endpoint answers a batch with 207
+    and a result for each item, so a 207 is read with _multi_status. A 410
+    keeps Langfuse's message, and any other failure only that it failed.
+    """
     url = config.host.rstrip("/") + path
     data = json.dumps(body).encode()
     req = urllib.request.Request(
@@ -139,11 +213,33 @@ def _lf_post(config: LangfuseConfig, path: str, body: dict) -> bool:
     )
     try:
         with no_redirect_opener().open(req, timeout=30) as resp:
-            return resp.status in (200, 201, 202)
-    except (urllib.error.URLError, urllib.error.HTTPError) as exc:
-        if isinstance(exc, urllib.error.HTTPError):
-            exc.close()
-        return False
+            status = resp.status
+            if status == 207:
+                return _multi_status(_reply_object(resp.read))
+    except urllib.error.HTTPError as exc:
+        gone = None
+        if exc.code == 410:
+            reply = _reply_object(exc.read)
+            gone = _one_line(reply.get("message")) if reply is not None else ""
+        exc.close()
+        return LangfuseAnswer(sent=False, gone=gone)
+    except urllib.error.URLError:
+        return LangfuseAnswer(sent=False)
+    return LangfuseAnswer(sent=200 <= status < 300)
+
+
+def _otel_hint(config: LangfuseConfig, session_id: str) -> str:
+    """Return how to send *session_id* to Langfuse's OpenTelemetry endpoint.
+
+    The line names only the host's scheme://host[:port], as other export
+    lines do.
+    """
+    host = url_endpoint(config.host) or "<Langfuse host>"
+    return (
+        "Send it to Langfuse's OpenTelemetry endpoint instead: "
+        f"agent-strace export {session_id} --format otlp-genai --endpoint {host}/api/public/otel, "
+        "with the headers in docs/production.md#langfuse"
+    )
 
 
 def _session_to_langfuse_trace(
@@ -397,15 +493,29 @@ def export_session_to_langfuse(
         for score_body in _scores_to_langfuse(session_id, scores):
             batch.append({"type": "score-create", "body": score_body})
 
-    ok = _lf_post(config, "/api/public/ingestion", {"batch": batch})
-    if ok:
+    answer = _lf_post(config, "/api/public/ingestion", {"batch": batch})
+    if answer.sent:
         sys.stderr.write(
             f"Langfuse: exported session {session_id[:12]} "
             f"({len(events)} events, {len(batch)} items)\n"
         )
+    elif answer.rejected:
+        first = f"; the first: {answer.first_error}" if answer.first_error else ""
+        sys.stderr.write(
+            f"Langfuse: rejected {answer.rejected} of {len(batch)} items "
+            f"for session {session_id[:12]}{first}\n"
+        )
+        if answer.gone is not None:
+            sys.stderr.write(f"  {_otel_hint(config, session_id)}\n")
     else:
         sys.stderr.write(f"Langfuse: export failed for session {session_id[:12]}\n")
-    return ok
+        if answer.gone is not None:
+            # Langfuse Cloud refuses trace and observation items here for
+            # newer projects and takes them at its OpenTelemetry endpoint.
+            said = f": {answer.gone}" if answer.gone else ""
+            sys.stderr.write(f"  Langfuse answered 410 Gone{said}\n")
+            sys.stderr.write(f"  {_otel_hint(config, session_id)}\n")
+    return answer.sent
 
 
 # ---------------------------------------------------------------------------

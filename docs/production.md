@@ -296,7 +296,8 @@ whose prompts or tool output must not leave the machine. `--anonymize` does
 not help here: it writes anonymized JSON, OCSF or ATIF to a file or stdout
 only. Export refuses it with `--format otlp`, `otlp-genai` and `temporal`, and
 with `--endpoint`, `--scores`, `--metrics` and `--backend`, for example
-`--endpoint is not used with --anonymize, which only writes a file; use --output`.
+`--endpoint is not used with --anonymize, which only writes a file; use
+--output with --format json, ocsf or atif`.
 
 #### Evaluation results
 
@@ -702,7 +703,11 @@ agent-strace export --scores --backend langfuse
 
 It posts to `--langfuse-host`, else `LANGFUSE_HOST`, else
 `https://cloud.langfuse.com`. The POST does not follow redirects, so pass the
-final URL.
+final URL. That exporter sends the session's trace and observations, with the
+scores, in one POST to `/api/public/ingestion`. Langfuse Cloud answers 410 to
+trace and observation items there for newer projects. Export then prints
+Langfuse's message and the OTLP command above; use that recipe to send the
+session to such a project.
 
 ### Honeycomb
 
