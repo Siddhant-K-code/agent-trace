@@ -21,7 +21,7 @@ from .event_data import event_arguments, is_redacted
 from .models import TraceEvent
 from .session_paths import absolute_cwd, session_cwd
 from .shell_split import is_literal_word, simple_commands
-from .validation_commands import segment_label, strip_prefixes
+from .validation_commands import run_script, segment_label, strip_prefixes
 
 RUNNERS = frozenset({"pytest", "unittest"})
 
@@ -172,13 +172,17 @@ class SelectionReader:
             start = directory = None if self._here is None and not given.startswith("/") else (
                 posixpath.normpath(posixpath.join(self._here or "", given))
             )
-        commands = simple_commands(command)
+        # The script of one bash -c command is read as the call's commands. A
+        # child shell runs it, so a cd in it does not move this shell.
+        script = run_script(command)
+        child = script != command
+        commands = simple_commands(script)
         found: dict[str, Selection | None] = {}
         self.ran_in = {}
         self.named_directory = given is not None
         guarded_cd = False
         # eval, source and . can run a cd that a shell keeps for later calls.
-        moves_later = for_verification and commands is None and _MOVES_LATER.search(command) is not None
+        moves_later = for_verification and commands is None and _MOVES_LATER.search(script) is not None
         preceding = ""
         for words, separator in commands or ():
             if for_verification and next((
@@ -218,7 +222,7 @@ class SelectionReader:
             if guarded_cd and separator != "&&":
                 # In "cd dir && prepare; test", test can run even if cd failed.
                 directory = None
-        if given is None and (directory != start or moves_later or (
+        if given is None and not child and (directory != start or moves_later or (
             commands is None and re.search(r"\b(?:cd|pushd|popd)\b", command)
         )):
             self._here = None

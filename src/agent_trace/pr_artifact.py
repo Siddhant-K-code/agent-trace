@@ -52,10 +52,10 @@ from .runner_summary import NoPass
 from .pr_comment import (
     PRCommentError,
     ReviewTarget,
+    _code_span,
     _git,
     _platform_token,
     _request_json,
-    _safe_code_text,
     _table_text,
     merge_group_range,
     pull_request_head_sha,
@@ -181,12 +181,6 @@ def _int(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def _code_cell(text: str) -> str:
-    # A `|` ends a table cell even inside a code span; GFM unescapes `\|` there.
-    escaped = _safe_code_text(text).replace("|", "\\|")
-    return f"`{escaped}`"
-
-
 def _plural(count: int, word: str) -> str:
     return f"{count:,} {word if count == 1 else word + 's'}"
 
@@ -220,7 +214,7 @@ def check_lines(
         ])
         for run in latest:
             label = run["label"]
-            check = _code_cell(label)
+            check = _code_span(label, table=True)
             if check_links and label in check_links:
                 url, number = check_links[label]
                 check += f" [Step {number}]({url})"
@@ -300,7 +294,7 @@ def render_artifact(
     if workflow_run_url:
         lines.extend(["", f"Made by [this workflow run]({workflow_run_url})."])
     if packet_url:
-        session = f" for session {_code_cell(packet_session)}" if packet_session else ""
+        session = f" for session {_code_span(packet_session)}" if packet_session else ""
         lines.extend([
             "",
             f"**Step through the session** in the [evidence packet]({packet_url}){session}, "

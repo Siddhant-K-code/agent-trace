@@ -5,10 +5,12 @@ import io
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -731,7 +733,136 @@ class TestExportMetricsToOtlp(unittest.TestCase):
         stderr = io.StringIO()
         with redirect_stderr(stderr):
             self.assertFalse(export_metrics_to_otlp(self.store, ["m5"], cfg))
-        self.assertEqual(stderr.getvalue(), "OTLP metrics export failed: ValueError\n")
+        self.assertEqual(
+            stderr.getvalue(), "OTLP metrics export to http://127.0.0.1:9 failed: ValueError\n",
+        )
+
+    def test_status_outside_2xx_is_a_failure(self):
+        # The opener raises HTTPError for these, so only a mock returns one.
+        # main printed nothing for a status it did not count as success.
+        _add_session(self.store, "m6")
+        cfg = OtlpMetricsConfig(endpoint="http://localhost:4318/SECRET-PATH")
+        for status in (100, 304):
+            with self.subTest(status=status):
+                stderr = io.StringIO()
+                with post_opener(_OPENER, return_value=self._mock_urlopen(status)), redirect_stderr(stderr):
+                    self.assertFalse(export_metrics_to_otlp(self.store, ["m6"], cfg, include_scores=False))
+                self.assertEqual(
+                    stderr.getvalue(),
+                    f"OTLP metrics export to http://localhost:4318 failed: HTTP {status}\n",
+                )
+
+
+class _MetricsCollector(ThreadingHTTPServer):
+    """Answer each POST with ``reply``, (status, body), and record its path.
+
+    Status 0 closes the connection without an answer.
+    """
+
+    daemon_threads = True
+    block_on_close = False
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), _MetricsHandler)
+        self.lock = threading.Lock()
+        self.paths: list[str] = []
+        self.reply: tuple[int, bytes] = (200, b"")
+
+    def handle_error(self, request, client_address) -> None:
+        pass  # status 0 closes the connection on purpose
+
+    def answer(self, status: int, body: bytes = b"") -> None:
+        with self.lock:
+            self.paths.clear()
+            self.reply = (status, body)
+
+    def received(self) -> list[str]:
+        with self.lock:
+            return list(self.paths)
+
+
+class _MetricsHandler(BaseHTTPRequestHandler):
+    def do_POST(self) -> None:  # noqa: N802
+        server = self.server
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        with server.lock:
+            server.paths.append(self.path)
+            status, body = server.reply
+        if not status:
+            self.close_connection = True
+            return
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+class TestOtlpMetricsAnswers(unittest.TestCase):
+    """export --metrics --backend otlp against a collector on 127.0.0.1.
+
+    main counted 201 and 204 as failures and exited 1 without a word, gave a
+    traceback when the collector closed the connection, and named no
+    endpoint and no reply body for a failure. Trace export accepts any 2xx.
+    """
+
+    def setUp(self):
+        environ = patch.dict(os.environ, {"no_proxy": "*"})
+        environ.start()
+        self.addCleanup(environ.stop)
+        for name in ("OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_HEADERS"):
+            os.environ.pop(name, None)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.store = _make_store(tmp.name)
+        _add_session(self.store, "metrics-answer")
+        self.server = _MetricsCollector()
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        thread = threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True,
+        )
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def export(self, status: int, body: bytes = b"") -> tuple[int, str, str]:
+        """Export the session's metrics to a collector answering *status*."""
+        self.server.answer(status, body)
+        args = build_parser().parse_args([
+            "--trace-dir", str(self.store.base_dir), "export", "metrics-answer",
+            "--metrics", "--backend", "otlp", "--otlp-endpoint", f"{self.base}/SECRET-PATH",
+        ])
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cmd_export(args)
+        self.assertEqual(self.server.received(), ["/SECRET-PATH/v1/metrics"])
+        self.assertNotIn("SECRET", err.getvalue())
+        return code, out.getvalue(), err.getvalue()
+
+    def test_any_2xx_is_success(self):
+        for status in (200, 201, 202, 204):
+            with self.subTest(status=status):
+                self.assertEqual(self.export(status), (
+                    0, "", "OTLP metrics: exported 6 data points for 1 session(s)\n",
+                ))
+
+    def test_error_answer_names_the_endpoint_and_the_reply(self):
+        failed = f"OTLP metrics export to {self.base} failed: HTTP Error 500: Internal Server Error\n"
+        self.assertEqual(self.export(500), (1, "", failed))
+        # As for trace export: the start of the body on an indented line,
+        # with line breaks and ESC shown as spaces.
+        self.assertEqual(
+            self.export(500, b"collector \x1b[31mdown\nretry later"),
+            (1, "", failed + "  collector  [31mdown retry later\n"),
+        )
+
+    def test_closed_connection_is_one_line(self):
+        self.assertEqual(self.export(0), (
+            1, "", f"OTLP metrics export to {self.base} failed: RemoteDisconnected\n",
+        ))
 
 
 class TestPostsRefuseRedirects(unittest.TestCase):
@@ -769,7 +900,9 @@ class TestPostsRefuseRedirects(unittest.TestCase):
                         export_metrics_to_otlp(self.store, ["sess_r"], cfg, include_scores=False)
                     )
                 detail = f"HTTP Error {status}: {HTTPStatus(status).phrase}{REDIRECT_NOTE}"
-                self.assertEqual(stderr.getvalue(), f"OTLP metrics export failed: {detail}\n")
+                self.assertEqual(
+                    stderr.getvalue(), f"OTLP metrics export to {self.servers.url} failed: {detail}\n",
+                )
                 self.assertEqual(self.servers.a.methods(), ["POST"])
                 self.assertEqual(self.servers.b.received(), [])
 

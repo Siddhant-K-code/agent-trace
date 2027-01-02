@@ -1224,6 +1224,80 @@ class TestHooksNonFiniteNumbers(unittest.TestCase):
         self.assertNotIn("event_schema_invalid", {finding.code for finding in report.findings})
 
 
+class TestHookStdinIsReadAsUtf8(unittest.TestCase):
+    """Agents send the payload as UTF-8, and the hook reads it so whatever the locale.
+
+    On Windows without PYTHONUTF8, Python decodes piped stdin with the code
+    page, often cp1252. Each test wraps the payload's bytes in such a stdin.
+    """
+
+    SESSION = "utf8stdin0000001"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmpdir = tmp.name
+        env = patch.dict(os.environ, {"AGENT_TRACE_DIR": self.tmpdir})
+        env.start()
+        self.addCleanup(env.stop)
+        for name in (*_PROVIDER_ENV.values(), "AGENT_TRACE_REDACT", "AGENT_STRACE_ENDPOINT"):
+            os.environ.pop(name, None)
+        start = json.dumps({"session_id": self.SESSION, "source": "startup"}).encode()
+        self.assertEqual(self.hook(["session-start"], start), "")
+
+    def hook(self, args, raw, stdin=None):
+        """Run hook_main with ``raw`` behind a cp1252 text stdin, or with ``stdin``; return stderr."""
+        if stdin is None:
+            stdin = io.TextIOWrapper(io.BytesIO(raw), encoding="cp1252")
+        err = io.StringIO()
+        with patch.object(sys, "stdin", stdin), redirect_stderr(err):
+            hook_main(args)
+        return err.getvalue()
+
+    def prompt(self, text):
+        return json.dumps({"session_id": self.SESSION, "prompt": text}, ensure_ascii=False).encode("utf-8")
+
+    def prompts(self):
+        events = TraceStore(self.tmpdir, redact=False).load_events(self.SESSION)
+        return [event.data["prompt"] for event in events if event.event_type == EventType.USER_PROMPT]
+
+    def test_utf8_text_is_recorded_as_sent(self):
+        # cp1252 read "café" as "cafÃ©", and the emoji as other characters.
+        # It cannot decode the 0x81 byte of "Ё" (D0 81) at all, so that
+        # payload was not recorded.
+        texts = ["café", "naïve 日本語 🙂", "Ёлка"]
+        for text in texts:
+            with self.subTest(text=text):
+                self.assertEqual(self.hook(["user-prompt"], self.prompt(text)), "")
+        self.assertEqual(self.prompts(), texts)
+
+    def test_bytes_that_are_not_utf8_are_not_recorded(self):
+        # cp1252 decodes each of these bytes, so the prompts were recorded as
+        # "café" and "ÿþ" though the payload was not UTF-8.
+        start = b'{"session_id": "' + self.SESSION.encode() + b'", "prompt": "'
+        for raw in (start + b'caf\xe9"}', start + b'\xff\xfe"}'):
+            with self.subTest(raw=raw):
+                self.assertEqual(self.hook(["user-prompt"], raw), NOT_RECORDED)
+        self.assertEqual(self.prompts(), [])
+
+    def test_stdin_without_a_buffer_is_read_as_text(self):
+        # A test double such as StringIO has no buffer to read bytes from.
+        raw = self.prompt("café").decode("utf-8")
+        self.assertEqual(self.hook(["user-prompt"], b"", stdin=io.StringIO(raw)), "")
+        self.assertEqual(self.prompts(), ["café"])
+
+    def test_nonblocking_stdin_with_nothing_to_read_is_not_recorded(self):
+        # Its buffer returns None, not b"", so decoding what it returns
+        # would stop the hook with a traceback.
+        class NothingYet(io.BytesIO):
+            def read(self, size=-1):
+                return None
+
+        stdin = io.TextIOWrapper(NothingYet(), encoding="utf-8")
+        self.assertEqual(self.hook(["user-prompt"], b"", stdin=stdin), NOT_RECORDED)
+        self.assertEqual(self.prompts(), [])
+
+
 SUFFIX = "." * 3 + " (truncated)"
 
 
@@ -3030,6 +3104,23 @@ class TestHooksPayloadOnStdin(unittest.TestCase):
         for name, stdin, env in cases:
             with self.subTest(name):
                 self.assert_writes_nothing(["user-prompt"], stdin, env=env)
+
+    def test_payload_is_read_as_utf8_under_a_code_page(self):
+        # PYTHONIOENCODING=cp1252 gives stdin the encoding it has on Windows
+        # without PYTHONUTF8. The hook read "café" as "cafÃ©", dropped "Ёлка"
+        # (cp1252 has no 0x81 byte) and recorded Latin-1 bytes as "café".
+        cp1252 = {"PYTHONIOENCODING": "cp1252"}
+        texts = ["café", "Ёлка"]
+        for text in texts:
+            stdin = json.dumps({"session_id": self.SESSION, "prompt": text}, ensure_ascii=False).encode()
+            self.assertEqual(self.hook(["user-prompt"], stdin, env=cp1252), "")
+        self.assertEqual([event.data["prompt"] for event in self.events(self.SESSION, EventType.USER_PROMPT)], texts)
+        # In UTF-8 mode and under the C locale, stdin decodes with
+        # surrogateescape, so the Latin-1 byte was stored as "caf\udce9".
+        latin1 = f'{{"session_id": "{self.SESSION}", "prompt": "caf\xe9"}}'.encode("latin-1")
+        for env in (cp1252, {"PYTHONIOENCODING": "utf-8:surrogateescape"}):
+            with self.subTest(env=env):
+                self.assert_writes_nothing(["user-prompt"], latin1, env=env)
 
     @unittest.skipIf(os.name == "nt", "closes stdin with a POSIX shell")
     def test_closed_stdin_is_not_recorded(self):

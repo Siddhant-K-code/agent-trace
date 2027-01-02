@@ -109,6 +109,23 @@ class RetryCountTests(unittest.TestCase):
             with self.subTest(output=invalid):
                 self.assertEqual(compare(invalid), {})
 
+    def test_a_runner_behind_a_wrapper_with_no_options(self):
+        # The wrapper does not select tests, so the retry counts compare.
+        failed, passed = "1 failed, 2 passed in 0.1s", "2 passed in 0.2s"
+        for command, counts in (
+            ("timeout 600 pytest -q", {2: {"before": 3, "after": 2}}),
+            ("nohup pytest", {2: {"before": 3, "after": 2}}),
+            ("time pytest -q", {2: {"before": 3, "after": 2}}),
+            # An option or an assignment can change what runs.
+            ("timeout -k 5 60 pytest", {}),
+            ("env CI=1 pytest", {}),
+            ("sudo -u ci pytest", {}),
+            ("bash -c 'pytest -q'", {}),
+        ):
+            with self.subTest(command=command):
+                events = _session([{"result": failed, "exit_code": 1}, {"result": passed, "exit_code": 0}], command)
+                self.assertEqual(retry_test_counts(events, {0: 1, 2: 3}), counts)
+
     def test_complete_runner_totals_only(self):
         for command, failed, passed in (
             ("uv run pytest tests -q", "1 failed, 2 passed, 4 warnings in 0.1s", "2 passed in 0.2s"),
@@ -283,6 +300,13 @@ class TestRecoveryFollowsLastOutcome(unittest.TestCase):
         self.assertEqual(analysis.summary.failure_event_count, 1)
         self.assertEqual(analysis.summary.failed_operation_count, 0)
         self.assertEqual(analysis.unresolved_failures, ())
+
+    def test_a_run_that_skipped_every_test_does_not_recover(self):
+        # Also in the script of bash -c, which exits with the runner's status.
+        for command in ("pytest", "timeout 60 pytest", "bash -c 'pytest -q'"):
+            with self.subTest(command=command):
+                events = _session([{"result": "2 skipped in 0.1s", "exit_code": 0}], command)
+                self.assertEqual(behavior_analysis(events).outcomes[1], (0, "unknown"))
 
     def test_file_contents_do_not_report_a_shell_exit_status(self):
         events = _session([{"result": "exit code 0"}])

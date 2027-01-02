@@ -91,7 +91,7 @@ _SECTIONS = ("workspaces", "identities", "team_budgets", "rbac")
 _ITEM_KEY_RE = re.compile(r"""([^\s\-?:,\[\]{}#&*!|>'"%@`][^:]*):(?:\s+(.*))?""")
 
 # A quoted value that ends at its closing quote. ``\"`` and ``''`` do not close one.
-_QUOTED_RE = re.compile(r""""(?:[^"\\]|\\.)*"|'(?:[^']|'')*'""")
+_QUOTED_RE = re.compile(r""""(?:[^"\\]|\\.)*"|'(?:[^']|'')*'(?!')""")
 
 
 def _parse_yaml(text: str) -> dict:
@@ -109,7 +109,9 @@ def _parse_yaml(text: str) -> dict:
     that YAML refuses or nests under another key never changes an item. So does
     a section key in quotes, with an anchor or a tag, or with a value on its
     line, and an item value that does not close its quote or uses an anchor, an
-    alias, a tag or ``<<``. Lines in other blocks are skipped.
+    alias, a tag or ``<<``. A value on the line of any other top-level key must
+    close its quote there too, and so must a top-level key that starts with one.
+    Lines in other blocks are skipped.
 
     Lines end only at CRLF, CR or LF, as in YAML. A file that holds another
     character str.splitlines() ends a line at (U+000B, U+000C, U+001C to
@@ -146,7 +148,12 @@ def _parse_yaml(text: str) -> dict:
 
         if column == 0 and not is_dash and not body[0].isspace():
             # Top-level key
-            k, colon, v = line.partition(":")
+            # A quoted key ends at its closing quote, so a ':' inside it is kept.
+            key_end = _QUOTED_RE.match(line) if line[0] in "\"'" else None
+            if line[0] in "\"'" and key_end is None:
+                raise ConfigError(f"line {number}: expected the closing quote at the end of the key")
+            cut = line.find(":", key_end.end() if key_end else 0)
+            k, colon, v = (line[:cut], ":", line[cut + 1:]) if cut >= 0 else (line, "", "")
             if colon:
                 k = k.strip()
                 v = v.strip()
@@ -156,6 +163,11 @@ def _parse_yaml(text: str) -> dict:
                     raise ConfigError(
                         f"line {number}: write '{name}:' alone on its line, without quotes, "
                         "and its items below it as '- key: value'"
+                    )
+                # YAML reads on to the closing quote, past any section key below.
+                if v.startswith(('"', "'")) and not _QUOTED_RE.fullmatch(v):
+                    raise ConfigError(
+                        f"line {number}: expected the closing quote at the end of the value"
                     )
                 result[k] = _coerce(v) if v else []
                 section = k if k in _SECTIONS else ""

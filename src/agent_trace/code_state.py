@@ -51,7 +51,7 @@ from .models import EventType, TraceEvent
 from .sensitive_paths import is_sensitive_path
 from .session_paths import command_text, is_shell_call
 from .shell_split import is_literal_word, simple_commands
-from .validation_commands import segment_label, shell_shape, strip_prefixes
+from .validation_commands import run_script, segment_label, shell_shape, strip_prefixes
 
 VERSION = 1
 TIME_LIMIT = 1.0  # seconds, for one whole capture
@@ -72,6 +72,8 @@ _BACKGROUND_KEYS = ("run_in_background", "is_background")
 _CHANGES_DIRECTORY = re.compile(r"\b(?:cd|pushd|popd)\b")
 # A lone "&" in an operator such as "&", "&)" or "&\n", not in "&&", ">&", "&>" or "|&".
 _BACKGROUND = re.compile(r"(?<![&|<>])&(?![&>])")
+# An environment assignment in front of a command, as in CI=1.
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 # Git commands that can put other code in the working tree.
 _GIT_SWAPS = frozenset({
     "am", "apply", "checkout", "cherry-pick", "merge", "pull", "rebase", "reset", "restore", "revert",
@@ -168,7 +170,8 @@ def _check_directories(event: TraceEvent, cwd: str | None) -> list[str | None]:
     None stands for one that is not certain, or for a check that is still
     running when its result arrives. The list is empty without a check.
     """
-    command = command_text(event)
+    # The script of one bash -c command is what runs the check, as review reads it.
+    command = run_script(command_text(event))
     shape = shell_shape(command)
     if not any(map(segment_label, shape.segments)):
         return []
@@ -193,7 +196,7 @@ def _check_directories(event: TraceEvent, cwd: str | None) -> list[str | None]:
     if commands is None:
         background = any(map(_BACKGROUND.search, shape.operators))
         elsewhere = any(
-            _names_other_repository(strip_prefixes(words)[1:], directory)
+            _names_other_repository(_check_words(words), directory)
             for words in shape.segments if segment_label(words)
         )
         return [None if background or elsewhere or _CHANGES_DIRECTORY.search(command) else directory]
@@ -219,7 +222,7 @@ def _check_directories(event: TraceEvent, cwd: str | None) -> list[str | None]:
         elif segment_label(words):
             here = None if (
                 background or directory is None
-                or _names_other_repository(strip_prefixes(words)[1:], directory)
+                or _names_other_repository(_check_words(words), directory)
             ) else os.path.normpath(directory)
             if here not in found:
                 found.append(here)
@@ -237,6 +240,17 @@ def _swaps_code(segment: Sequence[str]) -> bool:
     while index < len(words) and words[index].startswith("-"):
         index += 2 if words[index] in _GIT_VALUE_OPTIONS else 1
     return index < len(words) and words[index] in _GIT_SWAPS
+
+
+def _check_words(segment: Sequence[str]) -> list[str]:
+    """Return the words that can move a check: its wrappers' options and its arguments.
+
+    A wrapper can run it elsewhere, as in ``env -C ../other pytest``. The
+    assignments and the program are left out.
+    """
+    rest = strip_prefixes(segment)
+    wrappers = [word for word in segment[:len(segment) - len(rest)] if not _ASSIGNMENT.match(word)]
+    return [*wrappers, *rest[1:]]
 
 
 def _names_other_repository(words: Sequence[str], directory: str) -> bool:

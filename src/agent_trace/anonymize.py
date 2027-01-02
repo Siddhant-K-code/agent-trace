@@ -418,6 +418,7 @@ def _parse_custom_rules(text: str) -> list[AnonymizationRule]:
     Lines end only at CRLF, CR or LF, as in YAML. Another character that
     str.splitlines() ends a line at, such as U+000C or U+2028, stays in its
     line, so it cannot start a top-level key that ends the rules list early.
+    Each value is read by _rule_value.
     """
     rules: list[AnonymizationRule] = []
     current: dict = {}
@@ -448,15 +449,75 @@ def _parse_custom_rules(text: str) -> list[AnonymizationRule]:
             rest = stripped[2:].strip()
             if ":" in rest:
                 k, _, v = rest.partition(":")
-                current[k.strip()] = v.strip().strip('"').strip("'")
+                current[k.strip()] = _rule_value(v)
         elif current is not None and ":" in stripped:
             k, _, v = stripped.partition(":")
-            current[k.strip()] = v.strip().strip('"').strip("'")
+            current[k.strip()] = _rule_value(v)
 
     if current:
         _try_add_rule(current, rules)
 
     return rules
+
+
+def _double_quoted(body: str) -> str | None:
+    """Return the text of a double-quoted value with \\" read as a quote.
+
+    Every other backslash is kept as written, \\\\ too: files that work
+    today write regular expressions such as "192\\.168\\.\\d+" or
+    "C:\\\\Users" verbatim, and a YAML decode would change them. \\" reads
+    the same in a regular expression as the quote alone. Returns None when
+    *body* holds an unescaped quote, or ends with a backslash that escapes
+    the closing quote, so the value is not one double-quoted string.
+    """
+    out: list[str] = []
+    index = 0
+    while index < len(body):
+        char = body[index]
+        if char == '"':
+            return None
+        if char != "\\":
+            out.append(char)
+            index += 1
+            continue
+        if index + 1 == len(body):
+            return None
+        following = body[index + 1]
+        out.append('"' if following == '"' else char + following)
+        index += 2
+    return "".join(out)
+
+
+def _single_quoted(body: str) -> str | None:
+    """Return the text of a single-quoted value with '' read as one quote.
+
+    Backslashes are kept as written, as in YAML. Returns None when *body*
+    holds a quote that is not doubled, so the value is not one
+    single-quoted string.
+    """
+    if "'" in body.replace("''", ""):
+        return None
+    return body.replace("''", "'")
+
+
+def _rule_value(raw: str) -> str:
+    """Return a rules-file value as the rules read it.
+
+    A value that is one double-quoted string reads \\" as a quote, and one
+    that is one single-quoted string reads '' as one quote; other
+    backslashes are kept as written in both. Apostrophes at either end of
+    the text are dropped, as before. Any other value is read as before:
+    quote marks at either end are dropped and the rest is kept as written.
+    """
+    value = raw.strip()
+    text = None
+    if len(value) >= 2 and value[0] == value[-1] == '"':
+        text = _double_quoted(value[1:-1])
+    elif len(value) >= 2 and value[0] == value[-1] == "'":
+        text = _single_quoted(value[1:-1])
+    if text is None:
+        return value.strip('"').strip("'")
+    return text.strip("'")
 
 
 def _try_add_rule(d: dict, rules: list[AnonymizationRule]) -> None:

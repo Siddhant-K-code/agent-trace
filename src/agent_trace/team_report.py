@@ -345,7 +345,7 @@ def _fmt_cost(cost: float | None, spec: str = ".2f") -> str:
 
 def _fmt_date(ts: float) -> str:
     import datetime
-    return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+    return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%d")
 
 
 def _fmt_count(value: float) -> str:
@@ -464,8 +464,12 @@ def format_team_report_json(report: TeamReport) -> str:
 def cmd_team_report(args: argparse.Namespace) -> int:
     store = TraceStore(args.trace_dir)
     now = _time.time()
-    until = _parse_date(args.until) if getattr(args, "until", None) else now
-    since = _parse_date(args.since) if getattr(args, "since", None) else until - 7 * 86400
+    try:
+        until = _parse_date(args.until) if getattr(args, "until", None) else now
+        since = _parse_date(args.since) if getattr(args, "since", None) else until - 7 * 86400
+    except ValueError as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 1
     group_by = getattr(args, "by", "author") or "author"
     outlier_threshold = float(getattr(args, "outlier_threshold", 2.0) or 2.0)
 

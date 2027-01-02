@@ -187,6 +187,7 @@ look at: [approvals and merges the session submitted](review.md#approvals-and-me
 [packages it installed](review.md#packages-the-session-installed),
 [dependency changes](review.md#dependency-changes),
 [network activity](review.md#network-activity),
+[destructive commands](review.md#destructive-commands),
 [changes to the files that control capture](review.md#changes-to-the-files-that-control-capture),
 a passing retry that [ran fewer tests](review.md#a-passing-retry-ran-fewer-tests)
 or [changed the failing assertion](review.md#a-passing-retry-changed-the-failing-assertion),
@@ -572,6 +573,8 @@ Each write counts the lines it adds, read from the argument shapes of Claude Cod
 | `--agent-trace-records FILE` | Also count agent lines from [Agent Trace](git-ai-and-agent-trace.md) records |
 | `--outcome-days N` | Also follow each session's lines for N days after merge, at most `3650`; default is `0`, which leaves the outcomes out |
 
+`--since` and `--until` take a duration as `Nd`, `Nh`, `Nm` or `Ns`, such as `7d` or `24h`, or an ISO date or time. A date, or a time with no zone, is UTC, and the report shows its dates in UTC.
+
 With `--outcome-days N`, the report also says what happened to each session's lines after they were merged: `reverted`, `fixed`, `rewritten` or `untouched`. A session whose days have not passed is `too_recent`, never `untouched`. It reads local git history; with `--github-token` it also reads the titles and descriptions of the pull requests that matter. Without the flag, the JSON report's `outcomes` is `null`. See [Outcomes after merge](cognitive-debt.md#outcomes-after-merge).
 
 `--json-output` and `--badge-output` let one run write every format, so the reports agree and GitHub is asked once. They are written before the main output; if any file cannot be written, `cognitive-debt` exits 1 with "report output could not be written safely". In one run, each GitHub API request is made at most once and shared by every file that needs it. When a request fails, those files count no GitHub review, and one warning on stderr gives the number of failed requests.
@@ -598,7 +601,7 @@ permissions:
   pull-requests: write
 
 steps:
-  - uses: Siddhant-K-code/agent-trace@v0.164.0
+  - uses: Siddhant-K-code/agent-trace@v0.165.0
     with:
       config: .agent-evals.yaml
       baseline: .agent-evals-baseline.json
@@ -1807,7 +1810,11 @@ Cargo, Jest, Vitest, Mocha, RSpec, Deno or Bun run that reports no passing
 test, because all were skipped or none matched, reads unknown. Other
 runners can read passed after running no test. Where
 [`review`](#review) reports the exit status, push can report nothing or
-unknown.
+unknown. The runs are the ones [`review` reads](review.md#commands-that-count-as-tests-and-checks),
+also behind a wrapper such as `timeout` or `sudo` and in the script of a
+call that is one `bash -c` command, and `--evidence-only` counts the same
+runs. A `bash -c` run reads `unknown` for `invocation` and `selection`, so
+it earns no retry credit.
 
 For a retry, `prior_seq` identifies the preceding call of that runner.
 Check `invocation` and `selection` separately. Running `pytest -q a.py`
@@ -2834,11 +2841,17 @@ This also applies to metadata-only streaming. It does not enable redaction
 for a full-content hook. Set the variable before capture if the local
 recording itself is metadata-only. A later push cannot restore omitted text.
 
+The hook reads the payload as UTF-8, whatever the locale. On Windows without
+`PYTHONUTF8=1`, earlier versions read it with the code page, such as cp1252,
+so a non-ASCII file name or prompt was recorded as other characters or not at
+all. Under the C locale or in UTF-8 mode, they recorded bytes that are not
+UTF-8 as lone surrogates, such as `\udce9`; such a payload is now not recorded,
+as under a UTF-8 locale.
+
 A payload the hook cannot use is not recorded in any session: text that is not
-JSON, JSON that is not an object, bytes that are not valid UTF-8 under a UTF-8
-locale, JSON nested too deeply to parse or holding an integer with more digits
-than Python reads, empty input, and a closed or unreadable standard input. The
-hook prints
+JSON, JSON that is not an object, bytes that are not valid UTF-8, JSON nested
+too deeply to parse or holding an integer with more digits than Python reads,
+empty input, and a closed or unreadable standard input. The hook prints
 `agent-strace hook error: payload not recorded: it is not a JSON object`
 on stderr and exits 0. Nothing in the trace store records it, so `health` does
 not report it. Earlier versions read such a payload as an empty one, which
@@ -3665,8 +3678,12 @@ appended, and export prints `OTLP metrics: exported N data points for M
 session(s)` on stderr. Without the
 keys or the endpoint, export prints `Langfuse credentials not set. ...` or
 `OTLP endpoint not set. ...` and exits 1. Export also exits 1 when a send
-fails: Langfuse must answer 200, 201 or 202, and the metrics endpoint 200 or
-202. See [Behavioral metrics](production.md#behavioral-metrics).
+fails: Langfuse must answer 200, 201 or 202. The metrics endpoint may answer
+any 2xx, as for `--endpoint` below. Any other answer, a network error, or no
+answer within 30 seconds prints `OTLP metrics export to scheme://host[:port]
+failed: <reason>`, followed by the first 200 characters of an error body on an
+indented line, as `--endpoint` prints them. See
+[Behavioral metrics](production.md#behavioral-metrics).
 
 In `--format otlp`, a failed tool call and a tool call with no result are
 `tool/{tool}` spans with the same `gen_ai.*` identity as a call that returned
@@ -3713,12 +3730,13 @@ cannot write its file, it prints one line such as `Error: cannot write
 out.json: No such file or directory` on stderr and exits 1. `--scores`, `--metrics` and `--backend` do
 not read `--output`.
 
-`--anonymize` writes one JSON document with `session_id`, `meta`,
-`anonymized` and `events`, and prints what it replaced. It writes that
-document with the default `json`, and also with `csv`, `ndjson`, `otlp`,
-`otlp-genai`, `temporal` and `eu-ai-act`, whose own format it does not write.
-`--format ocsf` and `atif` anonymize their own format, and `aw-session`,
-`autofa`, `task`, `changes` and `changes-csv` refuse the flag.
+`--anonymize` with the default `--format json` writes one JSON document with
+`session_id`, `meta`, `anonymized` and `events`, and prints what it replaced.
+`--format ocsf` and `atif` anonymize their own format. Every other format
+refuses the flag, also with `--dry-run` or `--output`, before anything is
+written: `--anonymize is not used with --format csv; use --format json, ocsf
+or atif`. Earlier versions wrote the JSON document instead of `csv`,
+`ndjson`, `otlp`, `otlp-genai`, `temporal` and `eu-ai-act`.
 `--anonymize --dry-run` prints the counts only and writes nothing. Export
 reads the rules from
 `--anonymize-config FILE`, else from `.agent-strace/anonymize.yaml` or
@@ -3839,9 +3857,10 @@ exit 1:
 - `--anonymize` with `--scores`, `--metrics` or `--backend`, which send the
   session as recorded: `--anonymize is not used with --backend; it writes
   anonymized JSON only`, or the flag it is not used with.
-- `--anonymize` with `--format aw-session`, `autofa`, `task`, `changes` or
-  `changes-csv`: `--anonymize is not used with --format task; it writes
-  anonymized JSON only`.
+- `--anonymize` with `--format csv`, `ndjson`, `otlp`, `otlp-genai`,
+  `temporal`, `eu-ai-act`, `aw-session`, `autofa`, `task`, `changes` or
+  `changes-csv`, also with `--dry-run` or `--output`: `--anonymize is not used
+  with --format task; use --format json, ocsf or atif`.
 - `--anonymize-config` without `--anonymize`, which would export the session
   as recorded: `--anonymize-config requires --anonymize`.
 - `--label` or `--label-from` without `--format autofa`: `--label is used
@@ -3897,11 +3916,12 @@ exit 1:
   `changes-csv`: `--sample is used only with --format changes or changes-csv`. And
   with one of them, a session ID, `--all`, `--scores`, `--metrics`, `--backend`,
   `--anonymize`, `--dry-run`, a missing `--since`, or `--seed` without
-  `--sample`, such as `--dry-run is not used with --format changes; it needs
-  --anonymize`. Neither `--anonymize` nor `--anonymize-config` applies to these
-  formats: `--anonymize-config` alone gets `--anonymize-config requires
-  --anonymize`, and with `--anonymize` the line is `--anonymize is not used
-  with --format changes; it writes anonymized JSON only`. A `--sample` below 1
+  `--sample`, such as `--dry-run is not used with --format changes, which does
+  not take --anonymize; drop it`. Neither `--anonymize` nor
+  `--anonymize-config` applies to these formats: `--anonymize-config` alone
+  gets `--anonymize-config requires --anonymize`, and with `--anonymize` the
+  line is `--anonymize is not used with --format changes; use --format json,
+  ocsf or atif`. A `--sample` below 1
   gets `invalid --sample value: use a number of pull requests from 1`, and a
   `--seed` that is empty, over 100 characters or not printable gets `invalid
   --seed value: use 1 to 100 printable characters`.
@@ -4361,11 +4381,10 @@ cannot be read or is not a JSON object, `lint` prints
 `[lint] Warning: could not load config FILE: <reason>` on stderr and runs the
 rules with their defaults.
 
-`--since DURATION`, such as `7d` or `24h` (also `m` and `s`, or an ISO date
-or time, which is local time when it has no offset), limits `--all` to the
-sessions that started since then. Without `--all` it has no effect.
-
-`--since` takes a duration as `Nd`, `Nh`, `Nm` or `Ns`, such as `7d` or `24h`, or an ISO date or time. A date, or a time with no zone, is UTC. Any other value prints one `Error:` line on stderr and exits 1.
+`--since DURATION`, such as `7d` or `24h` (also `m` and `s`), or an ISO date or
+time, limits `--all` to the sessions that started since then. A date, or a time
+with no zone, is UTC. An empty value is ignored, and any other value prints one
+`Error:` line on stderr and exits 1. Without `--all` it has no effect.
 
 `tool-loop` fires when one agent calls the same tool with the same arguments
 `threshold` (default 5) or more times in a row. `Read` calls of different files
@@ -4764,7 +4783,7 @@ agent-strace config-watch affected [--since DURATION] [--format text|json]
 ```
 Track changes to AGENTS.md and other config files. `check` exits 1 when config has changed (CI gate).
 
-In `affected`, `--since` takes a duration as `Nd`, `Nh`, `Nm` or `Ns`, such as `7d` or `24h`, or an ISO date or time. A date, or a time with no zone, is UTC. Any other value prints one `Error:` line on stderr and exits 1.
+In `affected`, `--since` takes a duration as `Nd`, `Nh`, `Nm` or `Ns`, such as `7d` or `24h`, or an ISO date or time. A date, or a time with no zone, is UTC. An empty value is ignored, and any other value prints one `Error:` line on stderr and exits 1.
 
 Run it from the repository root. It hashes the watched files in the current directory and reads `.agent-strace-watch.json` there. Snapshots are kept in `.config-snapshots.json` in the global trace store (`--trace-dir`, else `$AGENT_TRACE_DIR`, else `.agent-traces`). Each snapshot records the directory it hashed, shown as `workspace` in `history --format json`. `check`, `history` and `affected` use only the snapshots of the current directory, so several repositories can share one trace store. `affected` still lists sessions from all of them.
 
@@ -5370,7 +5389,7 @@ Live session monitor with kill-switch rules.
 | `--checkpoint-at RATIO` | Context fill ratio that triggers a checkpoint (default: `0.80`). The limit is the one a request records in `context_window`, `context_window_tokens` or `max_context_tokens`, or else is found as for [`token-budget`](#token-budget). A model with no known limit uses 200,000 tokens |
 | `--policy FILE` | Scope policy file to enforce (default: `.agent-scope.json`). Watch reads its `files.write.deny` globs and alerts `ScopeWatcher: write to PATH denied by policy` once for each denied path that an edit names, from any edit tool, `file_write` event, or `apply_patch` or OpenCode `patch` call, in every shape the patch is stored. A patch is checked for each file it names, both ends of a move too. PATH is resolved as described in **Paths and edits** below. Watch reads the policy once, at startup, so a run enforces the rules it started with. Restart watch to apply an edit. A given file that is missing, can't be read, is not a JSON object, or is a pipe or another file that is not a regular file exits 2. One whose rules have the wrong shape exits 1. Both happen before watch starts; `--policy ''` keeps the default file, which may be missing. A default `.agent-scope.json` that can't be used means no scope check, and watch says so once at startup |
 | `--rules FILE_OR_BUILTINS` | A JSON or YAML rules file (see **Rules file format** below), or comma-separated built-in rules such as `mcp-poisoning,loop:3/10,budget:5,timeout:30m,cognitive-debt:0.8` (see **Built-in rules** below). A value that names an existing file is a rules file. Watch refuses a value it cannot use, with one line and exit 1, before it reads the session or writes anything |
-| `--stream-to URL` | POST events as NDJSON to this `http://` or `https://` URL while watching. Watch refuses at startup, with one line and exit 1, a URL with any other scheme or none, no host, a bad port, spaces or control characters, or a user name or password. A failed POST prints one line that names only the URL's `scheme://host[:port]`, and watch goes on. Redirects are not followed, so pass the final URL. When watch stops, it waits up to 15 seconds for the last POST; if the wait runs out or Ctrl-C stops it, one line gives the number of events not confirmed sent |
+| `--stream-to URL` | POST events as NDJSON to this `http://` or `https://` URL while watching. Watch refuses at startup, with one line and exit 1, a URL with any other scheme or none, no host, a bad port, spaces or control characters, or a user name or password. Any 2xx answer is success. A failed POST prints one line that names only the URL's `scheme://host[:port]`, and watch goes on. Redirects are not followed, so pass the final URL. When watch stops, it waits up to 15 seconds for the last POST; if the wait runs out or Ctrl-C stops it, one line gives the number of events not confirmed sent |
 | `--stream-otlp` | With `--stream-to`, POST OTLP/HTTP spans instead of NDJSON, as JSON unless `--protocol` says otherwise. Trailing slashes are dropped from the URL path and `/v1/traces` is appended unless the path already ends with it; the query is kept. Pass the collector base URL, such as `http://localhost:4318`. See [Live OTLP streaming](production.md#live-otlp-streaming) |
 | `--protocol http/json\|http/protobuf` | With `--stream-otlp`, the OTLP/HTTP encoding: `http/json` (`application/json`) or `http/protobuf` (`application/x-protobuf`), which Phoenix needs. Without the flag, watch reads `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, then `OTEL_EXPORTER_OTLP_PROTOCOL`; with neither set it sends JSON. Watch refuses at startup, with one line and exit 1, `grpc`, any other value, and `--protocol` without `--stream-to` and `--stream-otlp`. The first POST answered 415 adds a line that names the other `--protocol`. NDJSON streaming ignores the variables. See [export](#export) |
 | `--agent-id ID` | With `--stream-otlp`, put `gen_ai.agent.id` = ID on every streamed span, for a backend that finds an agent's spans by it, such as a Microsoft Foundry external agent. Without the flag, watch reads `AGENT_STRACE_AGENT_ID`; an empty or blank variable counts as unset, and with neither watch emits no `gen_ai.agent.id`. Watch refuses at startup, with one line and exit 1, an empty or blank value and `--agent-id` without `--stream-to` and `--stream-otlp`. NDJSON streaming ignores the variable. See [export](#export) |
@@ -5380,8 +5399,9 @@ Live session monitor with kill-switch rules.
 | `--tenant-id ID` | Tag the session and all events; defaults to `AGENT_STRACE_TENANT_ID` |
 
 `--timeout` and `--budget` kill whatever `--on-violation` says, with or
-without `--config`. Every other watch check acts with `--on-violation` (or
-`watchers.retry.alert` from `--config`), including `--max-duration`,
+without `--config`, and the built-in rule `destructive` only warns. Every other
+watch check acts with `--on-violation` (or `watchers.retry.alert` from
+`--config`), including `--max-duration`,
 `--max-cost` and the file's duration and cost limits. They set the same
 limits as `--timeout` and `--budget`, but a default (1800 seconds and $10)
 always applies, so they kill only when that action is `kill`. A project
@@ -5757,6 +5777,7 @@ agent has exited, or its PID now belongs to another process.
 | `budget:N` | Sets the cost limit to N dollars. N is a finite number, 0 or more, and may start with one `$`. Like `--max-cost`, it acts with `--on-violation` and does not kill as `--budget` does. It may lower a cost limit that kills, but never raises it (see below) |
 | `timeout:D` | Sets the duration limit to D, a duration more than 0 such as `30m` or `2h`. Like `--max-duration`, it acts with `--on-violation`, so unlike `--timeout` it kills only when that action is `kill`; it is then checked on every poll cycle, as `--timeout` is. It may lower a duration limit that kills, but never raises it (see below) |
 | `cognitive-debt`, `cognitive-debt:N` | Alert when the session has modified files that have not had human review. N is the threshold, from 0 to 1; without it, `cognitive_debt_threshold` from `--config` is used, or 0.8 |
+| `destructive` | Warn about a [destructive command](review.md#destructive-commands), such as `terraform destroy` or `DROP DATABASE`. Takes no value. It never pauses or kills the agent: when the action is `pause`, `kill` or `require_approval`, the warning goes to the alert log instead. Watch reads `destructive.production_markers` from `.agent-strace.yaml` at startup, not from `--config`, and knows only the calls after it starts |
 
 A cost limit kills when it comes from `--budget` or `per_session_max`, or
 from `--max-cost`, `watchers.cost.max_dollars` or `budget:N` while the
@@ -5819,7 +5840,7 @@ file, which may be missing.
 | `webhook.url` | String: the URL alerts are POSTed to. Empty means no webhook. When `--webhook` is not given, watch refuses at startup a URL it cannot POST to, as for `--webhook` | `""` | `--webhook` |
 | `operation_rules` | Array of objects, each with `tool` (string, default `*`), `pattern` (glob, default `*`), `action` (`alert` or `block`, default `alert`) and `reason` (string). `action` only changes the alert text; what watch does is set by `watchers.retry.alert` | `[]` | |
 | `max_context_pct` | Whole number from 1 to 100 | `90` | `--max-context-pct` |
-| `built_in_rules` | Array of `mcp-poisoning`, `loop` and `cognitive-debt` | `[]` | `--rules` adds to it |
+| `built_in_rules` | Array of `mcp-poisoning`, `loop`, `cognitive-debt` and `destructive` | `[]` | `--rules` adds to it |
 | `cognitive_debt_threshold` | `null`, or a number from 0 to 1 | `null` (0.8 is used) | `--rules cognitive-debt:N` |
 
 Watch checks the file at startup. It refuses the file, prints one line and
@@ -5961,6 +5982,13 @@ names the event that made each change. It does not change the exit code. See
 [Changes to the files that control capture](review.md#changes-to-the-files-that-control-capture)
 for what counts as a change.
 
+`audit` also lists the destructive commands the session ran, such as
+`terraform destroy`, `DROP DATABASE` or `rm -rf ~`, with the event that came
+right before. It says when the command skipped a confirmation that the program
+had asked for, or came after a credential read. It does not change the exit
+code. See [Destructive commands](review.md#destructive-commands) for the rules
+and for `destructive.production_markers`.
+
 `--verify-chain` checks the session's hash chain first, as [`verify`](#verify)
 does. If the chain is not intact, it prints the `verify` message, skips the
 policy audit and exits 1.
@@ -6071,8 +6099,8 @@ Without `--session`, mcp-scan scans every event it can read, in the sessions it 
 | `--session ID` | Scan one session by ID or prefix |
 | `--since DURATION_OR_DATE` | Scan recent sessions since a duration or ISO date (default: `7d`) |
 | `--watch` | Tail the selected/latest session and alert as new events arrive |
-| `--patterns FILE` | Read extra regex patterns from FILE instead of `~/.agent-strace/mcp-patterns.txt`. The built-in patterns always apply. A FILE that is missing, cannot be read or is not UTF-8, or a line that is not a valid regex, is refused with one line, such as `invalid --patterns file rules.txt: line 3 is not a valid regular expression (...)`, and exit 1 before the store is read |
-| `--project-root DIR` | Root used to detect writes outside the project (default: `.`) |
+| `--patterns FILE` | Read extra regex patterns from FILE instead of `~/.agent-strace/mcp-patterns.txt`. The built-in patterns always apply. A FILE that is missing, cannot be read or is not UTF-8, or a line that is not a valid regex, is refused with one line, such as `invalid --patterns file rules.txt: line 3 is not a valid regular expression (...)`, and exit 1 before the store is read. So is an empty FILE (`invalid --patterns file '': the name is empty`) and a `~user` path for a user this machine does not have |
+| `--project-root DIR` | Root used to detect writes outside the project (default: `.`). A write to a `~user` path for a user this machine does not have counts as outside; such a path used to stop the scan with a traceback |
 | `--format text\|json` | Output format (default: `text`) |
 
 `--since` is a duration as `N`, `Nd` or `Nh`, such as `7d` or `24h`, or an ISO
@@ -6107,7 +6135,7 @@ form remains an alias for `policy generate`.
 | `--days N` | Evaluate sessions started in the last N days (default: `30`) |
 | `--show-sessions` | List session IDs containing calls that would be blocked |
 | `--show-uncovered` | List calls that did not match an explicit rule |
-| `generate --output FILE`, `-o FILE` | Write the policy to FILE (default: `.agent-scope.json`), so `agent-strace policy` with no flags writes `.agent-scope.json` in the current directory. Before it replaces an existing file with other content, it saves that content as `FILE.agent-strace.bak`, such as `.agent-scope.json.agent-strace.bak`, with that file's mode, and prints `Backed up the previous policy file: FILE.agent-strace.bak` on standard error. A `FILE.bak` of your own is never touched. Each run that replaces the file replaces that backup too, so it holds the version just replaced. A file that already holds the same policy is left as it is, with no backup. A FILE you cannot write, such as a read-only one, is refused with exit 1, as before, and nothing is written. The file is written to a temporary file in the same folder, which then replaces it, and keeps its mode; a new file gets the mode your umask gives, such as `0644`. A symlinked FILE stays a link, and its target is replaced |
+| `generate --output FILE`, `-o FILE` | Write the policy to FILE (default: `.agent-scope.json`), so `agent-strace policy` with no flags writes `.agent-scope.json` in the current directory. Before it replaces an existing file with other content, it saves that content as `FILE.agent-strace.bak`, such as `.agent-scope.json.agent-strace.bak`, with that file's mode, and prints `Backed up the previous policy file: FILE.agent-strace.bak` on standard error. A `FILE.bak` of your own is never touched. Each run that replaces the file replaces that backup too, so it holds the version just replaced. A file that already holds the same policy is left as it is, with no backup. A FILE you cannot write, such as a read-only one, is refused with exit 1, as before, and nothing is written. The file is written to a temporary file in the same folder, which then replaces it, and keeps its mode; a new file gets the mode your umask gives, such as `0644`. A symlinked FILE stays a link, and its target is replaced, when the target is in the project: see [Policy file links](#policy-file-links) |
 | `generate --dry-run` | Print the suggested patterns and the policy JSON, and write no file, even with `--output` |
 | `--format text\|json` | Human-readable or machine-readable output |
 
@@ -6143,6 +6171,45 @@ not in the policy, so `audit` with that policy reports it as a violation.
 
 Backtesting is read-only and uses the same matching semantics as `audit`; it
 never enforces a policy or contacts a remote service.
+
+#### Policy file links
+
+`generate` follows every link on the way to FILE, then writes only when the
+file it would replace is inside FILE's project folder:
+
+- For a FILE in the current directory's git work tree, such as the default
+  `.agent-scope.json`, that is the work tree. Outside git it is the current
+  directory.
+- For any other FILE, it is the work tree around FILE, or FILE's folder outside
+  git.
+
+A worktree or a submodule is a work tree of its own, as in
+[Recorded setup](#recorded-setup). A work tree that is your home folder or a
+folder above it, such as a dotfiles repository in your home folder, does not
+count: the project folder is then the current directory, or FILE's folder.
+
+A FILE that leads out of its project folder, as a link to a file elsewhere or
+through a linked folder, is refused with exit 1. Nothing is read or written and
+no backup is made. One line on standard error names FILE and where it leads:
+
+```
+Not written: .agent-scope.json links to /home/me/notes/scope.json, outside /home/me/src/app
+```
+
+A link that does not resolve, such as a loop, is refused in the same way with
+`Not written: FILE is a link that does not resolve to a file`. So is a FILE in
+a linked folder that leads out, even when FILE links back in, since the backup
+would go beside FILE: `Not written: the folder of FILE links to ...`.
+
+A link whose target is inside, such as one to a policy shared across the
+repository, works as before: the target is replaced, and the backup goes beside
+the link. A link to a file that does not exist yet creates that file, inside
+only.
+
+`--output` follows the same rule, so naming a link does not let it lead out.
+To write a file outside the project, name that file itself. Earlier versions
+followed such a link, replaced the file it pointed to and copied that file's
+content into the backup beside the link, in the project folder.
 
 ### `verify`
 ```
@@ -6378,10 +6445,12 @@ Weekly spend digest: total cost, top sessions, cost by tool, watchdog savings.
 | Flag | Description |
 |---|---|
 | `--since DATE` | Start of the window: an ISO date or time, or a duration such as `7d` or `24h`. Default: 7 days before `--until` |
-| `--until DATE` | End of the window, in the same forms (default: now). For both flags, a date or time with no zone is local time |
+| `--until DATE` | End of the window, in the same forms (default: now). |
 | `--team TEAM` | Keep only sessions whose `team` metadata is exactly TEAM |
 | `--format text\|markdown\|json` | Output format (default: `text`) |
 | `--endpoint URL` | Accepted but not used: reading a remote collector is not implemented, so the report always reads the local store |
+
+`--since` and `--until` take a duration as `Nd`, `Nh`, `Nm` or `Ns`, such as `7d` or `24h`, or an ISO date or time. A date, or a time with no zone, is UTC, and the report shows its dates in UTC.
 
 ### `team-report`
 ```
@@ -6398,6 +6467,8 @@ A session's modified files are those its write calls and `file_write` events nam
 | `--by author\|branch\|pr` | Group by git author, active branch, or PR inferred from branch names like `pr-123` (default: `author`) |
 | `--export text\|csv\|json` | Output format (default: `text`). `csv` is intended for spreadsheets and finance workflows |
 | `--outlier-threshold N` | Flag sessions whose cost is above `N` times the report average; default is `2.0` |
+
+`--since` and `--until` take a duration as `Nd`, `Nh`, `Nm` or `Ns`, such as `7d` or `24h`, or an ISO date or time. A date, or a time with no zone, is UTC, and the report shows its dates in UTC.
 
 Session costs are `agent-strace cost` totals at the default model. A session
 that command refuses, or whose events cannot be read, is not priced: it is left
@@ -6620,7 +6691,7 @@ Assignments are stored in `rbac.json` in the global trace store (`--trace-dir`, 
 ```
 agent-strace apply [--config FILE] [--server URL] [--auth-key KEY] [--dry-run] [--dir DIR]
 ```
-Apply `.agent-strace.yaml` to the local store, or to a hosted collector with `--server URL` (authenticated with `--auth-key KEY`). A `--auth-key` with a character that is not printable ASCII, such as a newline, is refused before any request, also with `--dry-run`: `apply` prints `--auth-key holds a character that is not printable ASCII, such as a newline` on stderr and exits 1. The POSTs to `--server` do not follow redirects, so pass the final URL. The GET that lists the server's workspaces follows a redirect only to the same scheme, host and port. `apply` makes that GET only when the config declares a workspace with a name. If it fails, or its reply is not a list of workspaces with names, `apply` prints one `!` line, sends nothing else and exits 1, also with `--dry-run`. In the config, `workspaces`, `identities`, `team_budgets` and `rbac` each hold a list of `- key: value` items. The dashes of a list share one column, which may be indented or level with the section key, and the other keys of an item start in the column of its first key. Any other line in these sections, such as a nested map or list, a key in another column or a tab indent, is refused, and so is a section key in quotes, with an anchor or a tag, or with a value on its line, such as `rbac: []`: `apply` and `config-diff` print its line number on stderr, change nothing and exit 1. They also refuse a `<<` key, and a value that opens with a quote but does not end with the matching one, or that starts with `&`, `*` or `!` (an anchor, alias or tag); to start a value with one of these three, quote it. A config that is not UTF-8 is refused too. So is a config that holds, anywhere, a character other than CR and LF that Python's `str.splitlines()` ends a line at (U+000B, U+000C, U+001C to U+001E, NEL, U+2028 or U+2029), since lines end only at CRLF, CR or LF as in YAML: the error names the line and the character, such as `line 3: remove the U+000C character; YAML does not allow it`. Other sections are skipped. A `#` starts a comment only at the start of a line or after a space; to keep such a `#`, quote the whole value. Escaped quotes are not supported, and one with a ` #` after it is refused. Use `--dry-run` to preview changes without writing. The local store is `--dir DIR` when given, else the global trace store (`--trace-dir`, else `$AGENT_TRACE_DIR`, else `.agent-traces`).
+Apply `.agent-strace.yaml` to the local store, or to a hosted collector with `--server URL` (authenticated with `--auth-key KEY`). A `--auth-key` with a character that is not printable ASCII, such as a newline, is refused before any request, also with `--dry-run`: `apply` prints `--auth-key holds a character that is not printable ASCII, such as a newline` on stderr and exits 1. The POSTs to `--server` do not follow redirects, so pass the final URL. The GET that lists the server's workspaces follows a redirect only to the same scheme, host and port. `apply` makes that GET only when the config declares a workspace with a name. If it fails, or its reply is not a list of workspaces with names, `apply` prints one `!` line, sends nothing else and exits 1, also with `--dry-run`. In the config, `workspaces`, `identities`, `team_budgets` and `rbac` each hold a list of `- key: value` items. The dashes of a list share one column, which may be indented or level with the section key, and the other keys of an item start in the column of its first key. Any other line in these sections, such as a nested map or list, a key in another column or a tab indent, is refused, and so is a section key in quotes, with an anchor or a tag, or with a value on its line, such as `rbac: []`: `apply` and `config-diff` print its line number on stderr, change nothing and exit 1. They also refuse, in these sections, a `<<` key and a value that starts with `&`, `*` or `!` (an anchor, alias or tag); to start a value with one of these three, quote it. A value that opens with a quote must end with the matching one on the same line, in these sections and after any other top-level key, such as `version: "1"`, and a top-level key that opens with a quote must close it on the same line, before its `:`; if not, the config is refused. A config that is not UTF-8 is refused too. So is a config that holds, anywhere, a character other than CR and LF that Python's `str.splitlines()` ends a line at (U+000B, U+000C, U+001C to U+001E, NEL, U+2028 or U+2029), since lines end only at CRLF, CR or LF as in YAML: the error names the line and the character, such as `line 3: remove the U+000C character; YAML does not allow it`. The lines inside other sections are skipped. A `#` starts a comment only at the start of a line or after a space; to keep such a `#`, quote the whole value. Escaped quotes are not supported, and a quoted value or top-level key with a ` #` inside its quotes after an escaped one, such as `'it''s #1'`, is refused. A comment after the closing quote is fine. Use `--dry-run` to preview changes without writing. The local store is `--dir DIR` when given, else the global trace store (`--trace-dir`, else `$AGENT_TRACE_DIR`, else `.agent-traces`).
 
 ### `config-diff`
 ```
@@ -6694,6 +6765,14 @@ without `--dry-run`, before it deletes anything, with one line such as
 `[retention] cannot read --config file policy.yaml: No such file or directory`.
 A policy that
 cannot be used prints one `[retention]` line on stderr and exits 2.
+`max_sessions` must be a nonnegative integer, and `max_size_mb` and
+`max_age_days` finite numbers, with `max_size_mb` nonnegative, in a policy file
+or as a flag. Any other value, such as `max_sessions: abc`,
+`max_sessions: 10.0`, `max_size_mb: inf` or `--max-sessions -1`, stops `status`
+and `clean`, with or without `--dry-run`, before anything is deleted, with a
+line such as `[retention] max_sessions must be a nonnegative integer`. Before,
+a value that was not a number stopped them with a traceback, and a negative
+limit selected every closed session.
 `--config` is a `clean` flag only: `retention status`, `health` and
 `audit-readiness` read the project policy, and `retention hold` reads none.
 

@@ -62,6 +62,26 @@ class TestSummary(unittest.TestCase):
             summary = summarize(events[:2] + [between] + events[2:])
             self.assertEqual((summary["failed"], summary["passed"], summary["matched_retries"]), (1, 1, matched))
 
+    def test_a_runner_behind_a_wrapper_or_in_bash_c_is_counted(self):
+        # The runs review reads. The same wrapper both times can earn retry
+        # credit. A bash -c script cannot: it is one quoted word, so its
+        # arguments are not compared.
+        for command, matched in (
+            ("timeout 600 pytest private.py", 1),
+            ("sudo -u ci env CI=1 pytest private.py", 1),
+            ("bash -c 'pytest private.py'", 0),
+        ):
+            with self.subTest(command=command):
+                events = pair(command=command, exit_code=1) + pair(1, command, exit_code=0)
+                summary = summarize(events)
+                self.assertEqual((summary["failed"], summary["passed"], summary["matched_retries"]), (1, 1, matched))
+                self.assertEqual(summary["unclassified"], 0)
+        # pytest behind env is a second pytest run in the call, as is one in a script.
+        for command in ("pytest a.py && env pytest b.py", "bash -c 'pytest a.py && pytest b.py'"):
+            with self.subTest(command=command):
+                summary = summarize(pair(command=command, exit_code=0))
+                self.assertEqual((summary["passed"], summary["unclassified"]), (0, 1))
+
     def test_local_snapshot_diagnostics_do_not_change_the_report(self):
         clean = dict(version=1, duration_ms=5, base="a" * 40, tree="b" * 40, files=[])
         baseline = summarize(pair(exit_code=0))

@@ -358,9 +358,10 @@ agent-strace export SESSION_ID --anonymize --output trace-anon.json
 `--anonymize` writes one JSON file, to `--output` or to
 `session-<12-character session ID>-anon.json`. `--format ocsf` and
 `--format atif` write their own format, anonymized. Export refuses
-`--anonymize` with `--format aw-session`, `autofa`, `task`, `changes` or
-`changes-csv`, and with `--scores`, `--metrics` or `--backend`, which send the
-session as recorded.
+`--anonymize` with `--format csv`, `ndjson`, `otlp`, `otlp-genai`, `temporal`,
+`eu-ai-act`, `aw-session`, `autofa`, `task`, `changes` or `changes-csv`, also
+with `--dry-run`, and with `--scores`, `--metrics` or `--backend`, which send
+the session as recorded.
 
 Anonymized by default:
 - Home directory paths → `~/relative/path`
@@ -446,16 +447,20 @@ read first:
 
 ```yaml
 rules:
-  - pattern: "ACME Corp"
+  - pattern: 'ACME Corp'
     replacement: "<company>"
   - pattern: '192\.168\.\d+\.\d+'
     replacement: "<internal-ip>"
 ```
 
 The first of these files that exists is used, read as UTF-8 with or without
-a byte order mark. Each `pattern` is a Python
-regular expression, read as written: backslashes are not YAML escapes, so
-write `\.` in single quotes, not `"\\."`. A rule without `replacement` uses
+a byte order mark. Each `pattern` is a Python regular expression. Write it in
+single quotes, as above: there every backslash is read as written, as in YAML,
+and `''` is one quote, as in `'O''Brien'`. In double quotes, `\"` is a quote,
+and every other backslash is read as written, `\\` too, where YAML would read
+one backslash. So `"\b"` is a word boundary, not a YAML backspace, and
+`"192\\.168"` is `192`, a backslash and any character, then `168`, not
+`192.168`. A rule without `replacement` uses
 `<REDACTED>`, and a pattern that is not a valid regular expression is
 skipped. With these rules, `ACME Corp staging at 192.168.1.5` is exported as
 `<company> staging at <internal-ip>`. A `--anonymize-config` file that is
@@ -677,6 +682,13 @@ agent-strace policy SESSION_ID [SESSION_ID ...] --output .agent-scope.json
 `agent-strace policy` is short for `agent-strace policy generate`. To test a
 policy on recorded sessions before you enforce it, use `policy backtest`,
 `policy diff` and `policy coverage`; see [`policy`](commands.md#policy).
+
+A repository you clone can ship `.agent-scope.json` as a link. `policy` writes
+through a link only when its target is inside the project: the git work tree,
+or the current directory outside git. A link that points outside the project
+is refused with exit 1, so no file of yours outside it is replaced, and its
+content is never copied into a backup in the repository. The same holds for
+`--output`. See [Policy file links](commands.md#policy-file-links).
 
 ---
 

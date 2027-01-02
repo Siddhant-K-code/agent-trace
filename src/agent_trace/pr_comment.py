@@ -13,6 +13,7 @@ import http.client
 import json
 import os
 import re
+import string
 import subprocess
 import sys
 import urllib.error
@@ -774,14 +775,73 @@ def _safe_text(value: Any) -> str:
     return escaped.replace("@", "&#64;").replace("`", "&#96;")
 
 
-def _safe_code_text(value: Any) -> str:
-    """Escape text that will be wrapped in a single-backtick code span."""
+_BACKTICKS_RE = re.compile(r"`+")
 
-    return (
-        html.escape(inert(_normalise_display_text(value)), quote=False)
-        .replace("@", "&#64;")
-        .replace("`", "&#96;")
-    )
+
+def _code_span(value: Any, *, table: bool = False) -> str:
+    """Return trace-derived text as a Markdown code span that shows it as recorded.
+
+    GitHub and GitLab show the text of a code span as it is: an entity such
+    as ``&gt;`` shows as those characters, and no HTML, link or @-mention
+    is made. So the text is not escaped. It is made inert and kept on one
+    line, as other trace text is. The span's backticks are one more than the
+    longest run of backticks in the text, and a space pads text that starts
+    or ends with a backtick, which CommonMark strips again, so the text
+    cannot end the span. In a table cell a ``|`` ends the cell even inside a
+    code span, so *table* writes it as ``\\|``, which shows as ``|``.
+    """
+
+    text = inert(_normalise_display_text(value))
+    if not text:
+        return "` `"
+    if table:
+        text = text.replace("|", "\\|")
+    fence = "`" * (max((len(run) for run in _BACKTICKS_RE.findall(text)), default=0) + 1)
+    if text.startswith("`") or text.endswith("`"):
+        text = f" {text} "
+    return f"{fence}{text}{fence}"
+
+
+def _outside_code_spans(text: str, escape: Callable[[str], str]) -> str:
+    """Apply *escape* to the parts of one Markdown line that are not code spans.
+
+    Spans are found as CommonMark pairs backtick runs: a run of backticks
+    opens one when a later run of the same length closes it, and otherwise
+    the run is text. Outside a span, a backslash before a backtick makes it
+    text. A link or a GFM autolink can take a backtick before a span does,
+    so the text around the spans must hold no backtick of its own: only
+    spans from _code_span, fixed text, and text escaped by _safe_text.
+    """
+
+    parts: list[str] = []
+    start = index = 0
+    # The position after which no run of that length closes a span.
+    unclosed: dict[int, int] = {}
+    while index < len(text):
+        char = text[index]
+        if char == "\\" and index + 1 < len(text) and text[index + 1] in string.punctuation:
+            index += 2
+            continue
+        if char != "`":
+            index += 1
+            continue
+        end = _BACKTICKS_RE.match(text, index).end()
+        length = end - index
+        closer = None
+        if unclosed.get(length, len(text)) > end:
+            closer = next(
+                (run.end() for run in _BACKTICKS_RE.finditer(text, end) if len(run.group()) == length),
+                None,
+            )
+            if closer is None:
+                unclosed[length] = end
+        if closer is None:
+            index = end
+            continue
+        parts.extend((escape(text[start:index]), text[index:closer]))
+        start = index = closer
+    parts.append(escape(text[start:]))
+    return "".join(parts)
 
 
 def _table_text(value: Any) -> str:
@@ -820,7 +880,7 @@ def _display_path(value: str) -> str:
 
 
 def _format_path_preview(paths: list[str], limit: int = 8) -> str:
-    shown = [f"`{_safe_code_text(_display_path(path))}`" for path in paths[:limit]]
+    shown = [_code_span(_display_path(path)) for path in paths[:limit]]
     if len(paths) > limit:
         shown.append(f"+{len(paths) - limit} more")
     return ", ".join(shown)
@@ -867,7 +927,7 @@ def _session_table(summaries: list[SessionSummary], *, drop_uncaptured: bool = F
         lines = [
             "| | |",
             "|---|---|",
-            f"| **Session** | `{_table_text(summary.session_id)}` |",
+            f"| **Session** | {_code_span(summary.session_id, table=True)} |",
             f"| **Duration** | {_format_duration(summary.duration_seconds)} |",
         ]
         if show_cost:
@@ -895,7 +955,7 @@ def _session_table(summaries: list[SessionSummary], *, drop_uncaptured: bool = F
             _NOT_CAPTURED if summary.cost_usd is None else f"${summary.cost_usd:.4f}"
         )
         cells = [
-            f"`{_table_text(summary.session_id)}`",
+            _code_span(summary.session_id, table=True),
             _format_duration(summary.duration_seconds),
         ]
         if show_cost:
@@ -955,7 +1015,7 @@ def _activity_lines(summaries: list[SessionSummary]) -> list[str]:
     lines.extend(["", "### Flags"])
     if redundant_total:
         detail = ", ".join(
-            f"`{_safe_code_text(_display_path(path))}` read {count}×"
+            f"{_code_span(_display_path(path))} read {count}×"
             for path, count in redundant_files.most_common(3)
         )
         lines.append(
@@ -976,7 +1036,7 @@ def _activity_lines(summaries: list[SessionSummary]) -> list[str]:
     elif not lint_not_run:
         lines.append("- ✅ No lint violations")
     if lint_not_run:
-        names = ", ".join(f"`{_safe_code_text(rule)}`" for rule in lint_not_run)
+        names = ", ".join(_code_span(rule) for rule in lint_not_run)
         lines.append(
             f"- ⚠️ Lint could not run {len(lint_not_run)} "
             f"{_plural(len(lint_not_run), 'rule')}: {names}"

@@ -514,7 +514,8 @@ subagent start and stop events, and the session's working directory.
 The file holds the session's prompts, responses, tool inputs and outputs, as
 `export --format json` does. Text was redacted for secrets when it was
 captured, but local paths in tool inputs and outputs remain. `--anonymize`
-writes anonymized JSON only and is refused with `--format aw-session`.
+is refused with `--format aw-session`: it anonymizes only `--format json`,
+`ocsf` and `atif`.
 
 ### What gh-aw's graders return
 

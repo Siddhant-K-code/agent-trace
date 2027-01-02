@@ -24,11 +24,12 @@ from agent_trace.pr_comment import (
     PRCommentError,
     ReviewTarget,
     SessionSummary,
+    _code_span,
     _file_activity,
+    _outside_code_spans,
     _platform_token,
     _repo_from_remote,
     _request_json,
-    _safe_code_text,
     _safe_text,
     cmd_pr_comment,
     merge_group_range,
@@ -669,13 +670,111 @@ class TestRenderComment(unittest.TestCase):
 
         self.assertIn("- Modified:", body)
         self.assertIn("`…/private/src/auth.py`", body)
-        self.assertIn("reports/&lt;email&gt;", body)
+        self.assertIn("`reports/<email>`", body)
         self.assertNotIn("/home/alice", body)
         self.assertNotIn("/Users/alice", body)
         self.assertNotIn("@reviewers", body)
         self.assertNotIn("[click me](https://evil.example)", body)
         self.assertIn("&#64;reviewers", body)
         self.assertIn(r"\[click me\]\(https://evil.example\)", body)
+
+
+class TestCodeSpans(unittest.TestCase):
+    """Trace text in a code span reads as it was recorded.
+
+    GitHub and GitLab show a code span's text as it is: an entity shows as
+    its characters, and no HTML, link or mention is made. So the text is not
+    escaped, and its backticks cannot end the span.
+    """
+
+    def test_text_shows_as_recorded(self):
+        for value, expected in (
+            (">=2.32", "`>=2.32`"),
+            ("<2.0", "`<2.0`"),
+            ("a & b", "`a & b`"),
+            ("@scope/pkg", "`@scope/pkg`"),
+            ("@types/node", "`@types/node`"),
+            ("<img src=x>", "`<img src=x>`"),
+            ("&gt;", "`&gt;`"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(_code_span(value), expected)
+
+    def test_backticks_in_the_text_cannot_end_the_span(self):
+        for value, expected in (
+            ("a`b", "``a`b``"),
+            ("a``b", "```a``b```"),
+            ("a`b```c``d", "````a`b```c``d````"),
+            # CommonMark strips one space on each side, so the text starts
+            # and ends as recorded.
+            ("`lead", "`` `lead ``"),
+            ("trail`", "`` trail` ``"),
+            ("``both``", "``` ``both`` ```"),
+            ("`", "`` ` ``"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(_code_span(value), expected)
+
+    def test_a_pipe_is_escaped_only_in_a_table_cell(self):
+        self.assertEqual(_code_span("a|b"), "`a|b`")
+        self.assertEqual(_code_span("a|b", table=True), "`a\\|b`")
+        # GitHub drops the backslash before a pipe in a cell, so a recorded
+        # backslash before it stays.
+        self.assertEqual(_code_span("a\\|b", table=True), "`a\\\\|b`")
+        self.assertEqual(_code_span("|`", table=True), "`` \\|` ``")
+
+    def test_a_line_break_shows_as_a_space(self):
+        self.assertEqual(_code_span("one\ntwo\r\nthree\n"), "`one two  three`")
+        self.assertEqual(_code_span("a|\nb", table=True), "`a\\| b`")
+        # A line break does not hide a backtick or an entity in the text.
+        self.assertEqual(_code_span("x >=1\n<2`"), "`` x >=1 <2` ``")
+        self.assertEqual(_code_span("a`\nb&c", table=True), "``a` b&c``")
+
+    def test_a_long_value_is_kept_whole(self):
+        value = "x" * 5000 + "`" * 12 + "y"
+        self.assertEqual(_code_span(value), "`" * 13 + value + "`" * 13)
+
+    def test_empty_text_is_a_span_of_one_space(self):
+        self.assertEqual(_code_span(""), "` `")
+        self.assertEqual(_code_span("\n"), "` `")
+
+    def test_text_outside_the_spans_is_escaped(self):
+        escape = lambda part: part.replace("<", "&lt;")  # noqa: E731
+        for line, expected in (
+            ("a <b> `<c>` d", "a &lt;b> `<c>` d"),
+            ("``x`<y>`` <z>", "``x`<y>`` &lt;z>"),
+            ("`a` <b> `c`", "`a` &lt;b> `c`"),
+            # A run of backticks that no run of its length closes is text.
+            ("`open <a>", "`open &lt;a>"),
+            ("`foo``bar`` <x>", "`foo``bar`` &lt;x>"),
+            # Only a run of the same length closes a span, not a longer one,
+            # so the text after the span is escaped.
+            ("`a``<b>` <c> `", "`a``<b>` &lt;c> `"),
+            # A backslash before a backtick outside a span makes it text.
+            ("\\`not <a>`", "\\`not &lt;a>`"),
+            # Inside a span a backslash is text, so it does not stop the span.
+            ("`a\\` <b>", "`a\\` &lt;b>"),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(_outside_code_spans(line, escape), expected)
+
+    def test_comment_shows_paths_and_rules_as_recorded(self):
+        body = render_comment([_summary(
+            files_modified=["node_modules/@types/node/index.d.ts", "docs/a`b.md"],
+            redundant_reads={"src/<gen>&.py": 3},
+            lint_rules_not_run=["pin>=2"],
+        )])
+        self.assertIn("- Modified: ``docs/a`b.md``, `node_modules/@types/node/index.d.ts`\n", body)
+        self.assertIn("(`src/<gen>&.py` read 3×)", body)
+        self.assertIn("- ⚠️ Lint could not run 1 rule: `pin>=2`\n", body)
+        self.assertNotIn("&#64;", body)
+        self.assertNotIn("&#96;", body)
+
+    def test_session_id_in_the_table_shows_as_recorded(self):
+        body = render_comment([_summary("run_1|a*b")])
+        self.assertIn("| **Session** | `run_1\\|a*b` |", body)
+        body = render_comment([_summary("run_1|a"), _summary("two")])
+        self.assertIn("| `run_1\\|a` | 2 min 14 s |", body)
 
 
 class TestTargetResolution(unittest.TestCase):
@@ -1401,10 +1500,11 @@ class TestCommand(unittest.TestCase):
 # backslash before each backslash and bracket, so GitHub shows PAYLOAD_FREE.
 PAYLOAD_MARKDOWN = r"A\\x1b\]52;c;aWQK\\x07B\\x1b\[2K C D\\x9bE\\u202eF"
 
-# (label, helper, expected): how each Markdown helper shows PAYLOAD.
+# (label, helper, expected, form): how each Markdown helper shows PAYLOAD,
+# and the Markdown it writes around a text.
 HELPER_CASES = [
-    ("_safe_text", _safe_text, PAYLOAD_MARKDOWN),
-    ("_safe_code_text", _safe_code_text, _escapes.PAYLOAD_FREE),
+    ("_safe_text", _safe_text, PAYLOAD_MARKDOWN, "{}"),
+    ("_code_span", _code_span, _escapes.PAYLOAD_FREE, "`{}`"),
 ]
 
 # (label, expected, build): build(value) returns the summaries for
@@ -1427,9 +1527,9 @@ class TestTraceTextShowsAsText(unittest.TestCase):
     The comment shows the escapes as text and each line break as a space."""
 
     def test_each_helper_shows_escapes_as_text(self):
-        for label, helper, expected in HELPER_CASES:
+        for label, helper, expected, form in HELPER_CASES:
             with self.subTest(label):
-                self.assertEqual(helper(_escapes.PAYLOAD), expected)
+                self.assertEqual(helper(_escapes.PAYLOAD), form.format(expected))
 
     def test_each_value_shows_escapes_as_text(self):
         for label, expected, build in RENDER_COMMENT_CASES:
@@ -1442,16 +1542,16 @@ class TestTraceTextShowsAsText(unittest.TestCase):
                 )
 
     def test_plain_text_prints_unchanged(self):
-        for label, helper, _ in HELPER_CASES:
+        for label, helper, _, form in HELPER_CASES:
             with self.subTest(label):
-                self.assertEqual(helper(_escapes.PLAIN), _escapes.PLAIN)
+                self.assertEqual(helper(_escapes.PLAIN), form.format(_escapes.PLAIN))
         for label, _, build in RENDER_COMMENT_CASES:
             with self.subTest(label):
                 self.assertIn(_escapes.PLAIN, render_comment(build(_escapes.PLAIN)))
 
     def test_sgr_code_shows_as_text(self):
         self.assertEqual(_safe_text("a\x1b[8mhidden"), r"a\\x1b\[8mhidden")
-        self.assertEqual(_safe_code_text("a\x1b[8mhidden"), r"a\x1b[8mhidden")
+        self.assertEqual(_code_span("a\x1b[8mhidden"), r"`a\x1b[8mhidden`")
 
 
 class TestPayloadTrace(unittest.TestCase):

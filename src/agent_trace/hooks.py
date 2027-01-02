@@ -1155,19 +1155,32 @@ def _cut_deep_values(node: dict | list, depth: int = 1, limit: int = _MAX_PAYLOA
 def _read_stdin() -> dict | None:
     """Read the hook payload, a JSON object, from stdin.
 
+    The payload is read as bytes and decoded as UTF-8, as every agent sends
+    it, whatever the locale. Text stdin decodes with the locale's encoding:
+    on Windows without PYTHONUTF8 that is a code page such as cp1252, which
+    read a non-ASCII file name or prompt as other characters or failed on
+    it, so the event was wrong or not recorded. A stdin with no ``buffer``,
+    such as a test's StringIO, is read as the text it holds.
+
     Returns None when stdin holds no JSON object: a closed stdin or one
-    that cannot be read, input that is empty, that stdin cannot decode or
-    that is not JSON, JSON that json.loads cannot parse (too deep, or an
-    integer with more digits than int() reads), and JSON that is not an
-    object. Each object or array nested more than _MAX_PAYLOAD_DEPTH levels
-    becomes NESTED_TOO_DEEPLY, and _write_event cuts an event that still
-    nests too deeply to store, so the event records the rest of the payload.
+    that cannot be read, input that is empty, that is not UTF-8 or that is
+    not JSON, JSON that json.loads cannot parse (too deep, or an integer
+    with more digits than int() reads), and JSON that is not an object.
+    Each object or array nested more than _MAX_PAYLOAD_DEPTH levels becomes
+    NESTED_TOO_DEEPLY, and _write_event cuts an event that still nests too
+    deeply to store, so the event records the rest of the payload.
     """
-    if sys.stdin is None:
+    stdin = sys.stdin
+    if stdin is None:
         # Python sets it to None when the hook runs with stdin closed.
         return None
     try:
-        data = sys.stdin.read()
+        buffer = getattr(stdin, "buffer", None)
+        if buffer is None:
+            data = stdin.read()
+        else:
+            # None, not bytes, from a nonblocking stdin with nothing to read.
+            data = (buffer.read() or b"").decode("utf-8")
         if not data.strip():
             return None
         payload = json.loads(data)

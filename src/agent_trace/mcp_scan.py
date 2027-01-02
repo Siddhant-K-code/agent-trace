@@ -410,7 +410,13 @@ def _is_shadow_write(event: TraceEvent, project_root: str = "") -> bool:
     text = _target_text(event)
     if not text:
         return False
-    path = Path(text.split()[0]).expanduser()
+    try:
+        path = Path(text.split()[0]).expanduser()
+    except RuntimeError:
+        # ~user for a user this machine does not have: a home folder on the
+        # machine that recorded it, not a file in the project. It made the
+        # scan stop with a traceback.
+        return True
     if not path.is_absolute():
         return False
     root = Path(project_root or ".").resolve()
@@ -843,6 +849,24 @@ def _watch_session(
                 return 0
 
 
+def _patterns_path(given: str) -> Path:
+    """Return the file ``--patterns`` names, with ``~`` expanded.
+
+    Raises PatternFileError naming *given* as it was typed: an empty name,
+    which Path reads as the current directory, and a ``~user`` for a user
+    this machine does not have, which made expanduser raise RuntimeError.
+    """
+    if not given:
+        raise PatternFileError("invalid --patterns file '': the name is empty")
+    try:
+        return Path(given).expanduser()
+    except RuntimeError:
+        raise PatternFileError(
+            f"invalid --patterns file {inert(given)}: "
+            f"cannot find the home folder {inert(Path(given).parts[0])} names"
+        ) from None
+
+
 def cmd_mcp_scan(args: argparse.Namespace) -> int:
     since_seconds: float | None = None
     # --watch and --session do not read --since.
@@ -856,7 +880,7 @@ def cmd_mcp_scan(args: argparse.Namespace) -> int:
     # A --patterns file is checked before the store is opened too.
     try:
         if args.patterns is not None:
-            patterns = load_injection_patterns(Path(args.patterns).expanduser(), required=True)
+            patterns = load_injection_patterns(_patterns_path(args.patterns), required=True)
         else:
             patterns = load_injection_patterns(DEFAULT_PATTERN_FILE, warn=sys.stderr.write)
     except PatternFileError as exc:
