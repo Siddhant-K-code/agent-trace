@@ -14,7 +14,7 @@ Do not make one line wait for, inherit, or publish the other line.
 | Target | Requirement |
 |---|---|
 | GitHub core release | The `Release` workflow needs `contents: write` and `actions: write` for `GITHUB_TOKEN`. |
-| PyPI | The `pypi` GitHub environment must be a trusted publisher for the `agent-strace` project. No long-lived PyPI token is used. |
+| PyPI | The `pypi` GitHub environment must be a trusted publisher for the `agent-strace` project. No long-lived PyPI token is used. `publish.yml` grants `id-token: write` and `attestations: write` for Trusted Publishing, PEP 740 attestations, and build provenance attestations. |
 | MCP Registry | None. The `mcp-registry` job uses GitHub OIDC (`id-token: write`) for the `io.github.Siddhant-K-code` namespace. |
 | VS Code Marketplace | None. A Marketplace Trusted Publishing policy for publisher `Siddhant-K-code` trusts the `vscode-publish` environment of `publish-vscode.yml`. See [extension trusted publishing setup](#extension-trusted-publishing-setup). |
 | Open VSX | None. An Open VSX trusted publisher registration for `Siddhant-K-code.agent-strace` trusts the same workflow and environment. See [extension trusted publishing setup](#extension-trusted-publishing-setup). |
@@ -84,8 +84,8 @@ MCP server, never an older one. The release pull request sets both to `X.Y.Z`.
 6. The same workflow dispatches `Publish to PyPI` at the exact core tag. This
    explicit dispatch is required because a release created by `GITHUB_TOKEN`
    does not start a `release: published` workflow.
-7. Confirm the GitHub release includes the interoperability schema and Agent
-   Evidence Corpus ZIP.
+7. Confirm the GitHub release includes both the interoperability schema and Agent
+   Evidence Corpus ZIP and the CycloneDX SBOM (`agent-strace-X.Y.Z.cdx.json`).
 8. After the PyPI upload, the `mcp-registry` job publishes `server.json` to
    the MCP Registry. See [MCP Registry publishing](mcp.md#mcp-registry-publishing).
 9. Confirm the GitHub release, PyPI, and the MCP Registry all report the

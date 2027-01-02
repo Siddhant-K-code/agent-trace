@@ -16,6 +16,7 @@ collect it, and to check what it does hold:
 | Remove user names, host names and home paths from an export | [Trace anonymization](#trace-anonymization) |
 | Find reads of credential files, or fail CI on them | [Sensitive files](#sensitive-files) |
 | Keep sessions for an investigation, or delete old ones | [Retention and holds](#retention-and-holds) |
+| Verify a release package, provenance, and SBOM | [Release provenance and SBOM](#release-provenance-and-sbom) |
 
 Anonymous product telemetry is a separate, default-on data path. Neither client
 sends anything until its one-time notice has been shown or telemetry was
@@ -899,6 +900,33 @@ The scanner checks:
 Add custom regexes to `~/.agent-strace/mcp-patterns.txt`, one pattern per line, in UTF-8 with or without a byte order mark. A line that is not a valid regex is left out with a warning. `--patterns FILE` reads another file instead, and refuses one that is missing, cannot be read, is not UTF-8 or holds a line that is not a valid regex. The scan is local and deterministic; it does not call a remote reputation service.
 
 A store scan without `--session` never reports a clean result when it could not read every event: it names each session it did not read in full, with the reason, and exits 1. See [`mcp-scan`](commands.md#mcp-scan).
+
+---
+
+## Release provenance and SBOM
+
+Every core release publishes verifiable provenance and a Software Bill of Materials (SBOM):
+
+1. **PyPI PEP 740 attestations**: `publish.yml` uploads distributions through `pypa/gh-action-pypi-publish` with Trusted Publishing (`attestations: true`). You can inspect the published attestation for any distribution file via the PyPI integrity API at `https://pypi.org/integrity/agent-strace/<version>/<filename>/provenance`.
+2. **GitHub build provenance attestations**: `publish.yml` generates SLSA build provenance attestations for the built wheel and sdist using `actions/attest-build-provenance`. Verify downloaded artifacts locally with the GitHub CLI:
+
+```bash
+gh attestation verify agent_strace-<version>-py3-none-any.whl \
+  --repo Siddhant-K-code/agent-trace \
+  --signer-workflow Siddhant-K-code/agent-trace/.github/workflows/publish.yml
+
+gh attestation verify agent_strace-<version>.tar.gz \
+  --repo Siddhant-K-code/agent-trace \
+  --signer-workflow Siddhant-K-code/agent-trace/.github/workflows/publish.yml
+```
+
+3. **GitHub release CycloneDX SBOM**: Each core GitHub release attaches `agent-strace-<version>.cdx.json` (CycloneDX 1.5 JSON). Because `agent-strace` has zero runtime dependencies (marked by `agent-strace:runtime-dependencies: none`), the SBOM describes the `agent-strace` package itself alongside its `[build-system]` tools (`hatchling` and its transitive build dependencies, each tagged `agent-strace:dependency-scope: build`). Note that build tools are resolved during `release.yml` independently of `publish.yml`'s `uv build`, so the SBOM captures build-tool resolution at release time rather than a pinned capture of the publish runner. Download it from the release:
+
+```bash
+gh release download v<version> \
+  --repo Siddhant-K-code/agent-trace \
+  --pattern 'agent-strace-*.cdx.json'
+```
 
 ---
 

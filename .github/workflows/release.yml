@@ -193,15 +193,25 @@ jobs:
                   archive.writestr(info, path.read_bytes())
           PY
 
+      - name: Generate release SBOM
+        if: steps.check.outputs.exists == 'false'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python scripts/generate_release_sbom.py \
+            --version "$VERSION" \
+            --output "dist/agent-strace-${VERSION}.cdx.json"
+
       # GitHub's generated notes list each pull request with its author and
       # thank first-time contributors in a New Contributors section.
       - name: Create GitHub Release
         if: steps.check.outputs.exists == 'false'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.check.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
           PREVIOUS_TAG: ${{ steps.previous.outputs.tag }}
         run: |
-          TAG="${{ steps.check.outputs.tag }}"
           NOTES_START=()
           if [ -n "$PREVIOUS_TAG" ]; then
             NOTES_START=(--notes-start-tag "$PREVIOUS_TAG")
@@ -211,7 +221,8 @@ jobs:
             --generate-notes \
             "${NOTES_START[@]}" \
             --target "${{ github.sha }}" \
-            "dist/agent-strace-interoperability-v1.zip#agent-trace interoperability schemas and Agent Evidence Corpus"
+            "dist/agent-strace-interoperability-v1.zip#agent-trace interoperability schemas and Agent Evidence Corpus" \
+            "dist/agent-strace-${VERSION}.cdx.json#CycloneDX SBOM (package and build tools)"
 
       # Releases created with GITHUB_TOKEN don't fire `release: published`,
       # but GITHUB_TOKEN can trigger workflow_dispatch.

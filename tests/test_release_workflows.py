@@ -33,6 +33,8 @@ class TestReleaseWorkflows(unittest.TestCase):
         self.assertIn("GitLab component", workflow)
         self.assertIn("agent-strace-interoperability-v1.zip", workflow)
         self.assertIn("src/agent_trace/corpus/v1", workflow)
+        self.assertIn("scripts/generate_release_sbom.py", workflow)
+        self.assertIn("dist/agent-strace-${VERSION}.cdx.json", workflow)
 
     def test_core_release_runs_one_at_a_time(self):
         workflow = (WORKFLOWS / "release.yml").read_text()
@@ -93,6 +95,40 @@ class TestReleaseWorkflows(unittest.TestCase):
             workflow,
         )
 
+    def test_pypi_publish_attests_provenance_and_uses_trusted_publishing(self):
+        workflow = (WORKFLOWS / "publish.yml").read_text()
+        _, _, jobs = workflow.partition("\njobs:\n")
+        publish_job, _, _ = jobs.partition("\n  mcp-registry:\n")
+
+        self.assertIn(
+            "permissions:\n      contents: read\n      id-token: write\n      attestations: write\n",
+            publish_job,
+        )
+        self.assertIn("persist-credentials: false", publish_job)
+        self.assertIn("actions/attest-build-provenance@", publish_job)
+        self.assertIn("dist/*.whl", publish_job)
+        self.assertIn("dist/*.tar.gz", publish_job)
+        self.assertNotIn("subject-path: dist/*", publish_job)
+        self.assertIn("pypa/gh-action-pypi-publish@", publish_job)
+        self.assertIn("skip-existing: true", publish_job)
+        self.assertIn("attestations: true", publish_job)
+        self.assertLess(
+            publish_job.index("run: uv build"),
+            publish_job.index("actions/attest-build-provenance@"),
+        )
+        self.assertLess(
+            publish_job.index("actions/attest-build-provenance@"),
+            publish_job.index("pypa/gh-action-pypi-publish@"),
+        )
+
+    def test_security_docs_cover_release_provenance_and_sbom(self):
+        security_doc = (ROOT / "docs" / "security.md").read_text()
+
+        self.assertIn("PEP 740", security_doc)
+        self.assertIn("https://pypi.org/integrity/agent-strace/", security_doc)
+        self.assertIn("gh attestation verify", security_doc)
+        self.assertIn("agent-strace-<version>.cdx.json", security_doc)
+
     def test_mcp_registry_publish_follows_pypi_with_oidc(self):
         workflow = (WORKFLOWS / "publish.yml").read_text()
         header, _, jobs = workflow.partition("\njobs:\n")
@@ -104,6 +140,7 @@ class TestReleaseWorkflows(unittest.TestCase):
         self.assertIn("needs: publish", registry_job)
         self.assertIn("id-token: write", registry_job)
         self.assertNotIn("contents: write", registry_job)
+        self.assertNotIn("attestations: write", registry_job)
         self.assertIn("ref: ${{ env.PUBLISH_TAG }}", registry_job)
         self.assertIn("persist-credentials: false", registry_job)
         self.assertRegex(registry_job, r"MCP_PUBLISHER_VERSION: v\d+\.\d+\.\d+\n")
