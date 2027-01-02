@@ -1,8 +1,9 @@
 """Tool calls that write a file, for tests of the commands that count writes.
 
-lint's no-output rule, compaction's modified files and the team report each
-once kept their own list of write tools, and each missed some of these
-calls. The tests of each command, and of agent_trace.file_writes, use them.
+lint's no-output rule, compaction's modified files, the team report and
+oncall each once kept their own list of write tools, and each missed some of
+these calls. The tests of each command, and of agent_trace.file_writes, use
+them.
 """
 
 

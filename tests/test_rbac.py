@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 
@@ -384,6 +385,67 @@ class TestCLI(unittest.TestCase):
         rc, out = _run_cmd(["list", "--dir", self._tmp], self._tmp)
         self.assertEqual(rc, 0)
         self.assertIn("No role assignments", out)
+
+
+class TestUserOrGroup(unittest.TestCase):
+    """assign and revoke take --user or --group, as the usage line says."""
+
+    def setUp(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.store_dir = Path(tmp) / "store"
+        self.path = self.store_dir / "rbac.json"
+
+    def _run(self, *argv: str) -> tuple[int, str, str]:
+        from agent_trace.cli import build_parser
+        args = build_parser().parse_args(["--trace-dir", str(self.store_dir), "rbac", *argv])
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = cmd_rbac(args)
+        return rc, out.getvalue(), err.getvalue()
+
+    def _stored(self) -> list[tuple[str, str, str]]:
+        entries = json.loads(self.path.read_text(encoding="utf-8"))
+        return sorted((d["principal"], d["principal_type"], d["role"]) for d in entries)
+
+    def test_user_and_group_together_are_refused_and_change_nothing(self):
+        both = ("--user", "a@example.com", "--group", "eng")
+        rc, out, err = self._run("assign", *both, "--role", "viewer")
+        self.assertEqual((rc, out, err), (2, "", "error: use --user or --group, not both\n"))
+        self.assertFalse(self.store_dir.exists())
+
+        self.assertEqual(self._run("assign", "--user", "a@example.com", "--role", "admin")[0], 0)
+        before = self.path.read_bytes()
+        for argv in (("assign", *both, "--role", "viewer"), ("revoke", *both)):
+            with self.subTest(argv=argv):
+                rc, out, err = self._run(*argv)
+                self.assertEqual((rc, out, err), (2, "", "error: use --user or --group, not both\n"))
+                self.assertEqual(self.path.read_bytes(), before)
+
+    def test_a_user_is_never_stored_as_a_group(self):
+        self.assertEqual(
+            self._run("assign", "--user", "c@example.com", "--group", "ops", "--role", "viewer")[0], 2
+        )
+        self.assertEqual(self._run("assign", "--user", "c@example.com", "--role", "viewer")[0], 0)
+        self.assertEqual(self._run("assign", "--group", "ops", "--role", "member")[0], 0)
+        self.assertEqual(self._stored(), [
+            ("c@example.com", "user", "viewer"), ("ops", "group", "member"),
+        ])
+
+        # What earlier versions wrote for assign --user a@example.com --group eng
+        # stays as it is until that user is assigned again.
+        legacy = RoleAssignment("a@example.com", "group", "admin", assigned_at=1.0)
+        self.path.write_text(json.dumps([legacy.to_dict()]), encoding="utf-8")
+        self.assertEqual(self._run("assign", "--user", "b@example.com", "--role", "viewer")[0], 0)
+        self.assertEqual(self._stored(), [
+            ("a@example.com", "group", "admin"), ("b@example.com", "user", "viewer"),
+        ])
+        rc, out, _ = self._run("check", "--user", "a@example.com", "--action", "manage_policies")
+        self.assertEqual((rc, out.split()[-1]), (0, "allowed"))
+        self.assertEqual(self._run("assign", "--user", "a@example.com", "--role", "admin")[0], 0)
+        self.assertEqual(self._stored(), [
+            ("a@example.com", "user", "admin"), ("b@example.com", "user", "viewer"),
+        ])
 
 
 if __name__ == "__main__":

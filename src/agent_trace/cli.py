@@ -56,7 +56,7 @@ from .hook_config import claude_config_dir as _claude_config_dir
 from .hook_config import claude_managed_settings_dir as _claude_managed_settings_dir
 from .hook_config import codex_config_dir as _codex_config_dir
 from .hook_config import gemini_config_dir as _gemini_config_dir
-from .hooks import CODE_STATE_FLAG, METADATA_ONLY_FLAG, hook_main
+from .hooks import CODE_STATE_FLAG, HOOK_EVENTS, METADATA_ONLY_FLAG, hook_main
 from .http_proxy import HTTPProxyServer
 from .a2a import cmd_a2a_tree
 from .mcp_server import cmd_mcp
@@ -172,7 +172,7 @@ from .inert import escape_surrogates, inert
 from .models import EventType, SessionMeta, TraceEvent, usable_count
 from .otlp_proto import PROTOCOL_JSON, resolve_protocol
 from .proxy import MCPProxy
-from .replay import format_event, format_summary, list_sessions, replay_session
+from .replay import for_stream, format_event, format_summary, list_sessions, replay_session
 from .review_hint import maybe_print_review_hint
 from .style import Style, style_for
 from . import update as _update_notice
@@ -195,7 +195,7 @@ from .subagent import (
 
 def _print_live_event(event: TraceEvent) -> None:
     """Print event to stderr during recording."""
-    line = format_event(event)
+    line = for_stream(format_event(event), sys.stderr)
     sys.stderr.write(f"\r{line}\n")
     sys.stderr.flush()
 
@@ -295,7 +295,7 @@ def cmd_record(args: argparse.Namespace) -> int:
             f"agent-strace: {meta.tool_calls} tool calls, "
             f"{meta.llm_requests} llm requests, "
             f"{meta.errors} errors\n"
-            f"agent-strace: replay with: agent-trace replay {meta.session_id}\n"
+            f"agent-strace: replay with: agent-strace replay {meta.session_id}\n"
         )
 
     # The proxy writes these to the agent's stderr, never after session_end.
@@ -307,7 +307,9 @@ def cmd_record(args: argparse.Namespace) -> int:
         summary=None if args.quiet else summary,
     )
     if args.verbose:
-        proxy.on_event = lambda event: proxy.notice(f"\r{format_event(event)}\n")
+        proxy.on_event = lambda event: proxy.notice(
+            f"\r{for_stream(format_event(event), sys.stderr)}\n"
+        )
 
     # The session is created once the stop signal handlers are in, so a stop
     # signal never leaves it without an end.
@@ -438,11 +440,14 @@ def cmd_replay(args: argparse.Namespace) -> int:
         maybe_print_review_hint(store, session_id, args.trace_dir)
         return 0
 
+    # --live plays at the recorded pace unless --speed gives another; an
+    # explicit --speed 0 prints every event at once.
+    speed = 1.0 if args.speed is None else args.speed
     replay_session(
         store=store,
         session_id=session_id,
         event_filter=event_filter,
-        speed=args.speed,
+        speed=speed,
         live=args.live,
         limit=getattr(args, "limit", None),
     )
@@ -522,9 +527,11 @@ def _export_endpoint_not_used(args: argparse.Namespace) -> str | None:
                 f"--endpoint is not used with --{flag}; "
                 "use --langfuse-host, or --otlp-endpoint with --backend otlp"
             )
-    if getattr(args, "anonymize", False):
-        return "--endpoint is not used with --anonymize, which only writes a file; use --output"
     fmt = getattr(args, "format", "json")
+    if getattr(args, "anonymize", False):
+        # --output works only with the formats that --anonymize writes.
+        output = "--output" if fmt in _ANONYMIZE_FORMATS else "--output with --format json, ocsf or atif"
+        return f"--endpoint is not used with --anonymize, which only writes a file; use {output}"
     if fmt not in _ENDPOINT_FORMATS:
         return (
             f"--endpoint is not used with --format {fmt}; "
@@ -570,8 +577,30 @@ def _export_anonymize_not_used(args: argparse.Namespace) -> str | None:
         return None
     for flag in ("scores", "metrics", "backend"):
         if getattr(args, flag, None):
-            return f"--anonymize is not used with --{flag}; it writes anonymized JSON only"
+            return (
+                f"--anonymize is not used with --{flag}, which sends the session as recorded; "
+                "use --format json, ocsf or atif to write it anonymized"
+            )
     return None
+
+
+def _export_dry_run_problem(args: argparse.Namespace) -> str | None:
+    """Return why export cannot use --dry-run, or None.
+
+    --dry-run previews --anonymize: it prints what would be replaced and
+    writes nothing. Without --anonymize every path would write or send the
+    export, so the flag is refused instead. --format changes and changes-csv
+    refuse it in _export_changes_problem.
+    """
+    if not getattr(args, "dry_run", False) or getattr(args, "anonymize", False):
+        return None
+    for flag in ("scores", "metrics", "backend"):
+        if getattr(args, flag, None):
+            return f"--dry-run is not used with --{flag}, which does not take --anonymize; drop it"
+    fmt = getattr(args, "format", "json")
+    if fmt in _ANONYMIZE_FORMATS:
+        return f"--dry-run is not used with --format {fmt} without --anonymize; add --anonymize or drop --dry-run"
+    return f"--dry-run is not used with --format {fmt}, which does not take --anonymize; drop it"
 
 
 def _export_include_subagents_not_used(args: argparse.Namespace) -> str | None:
@@ -1290,6 +1319,11 @@ def cmd_export(args: argparse.Namespace) -> int:
     if problem:
         sys.stderr.write(f"{problem}\n")
         return 1
+    # After every other flag check, so each earlier refusal keeps its line.
+    problem = _export_dry_run_problem(args)
+    if problem:
+        sys.stderr.write(f"{problem}\n")
+        return 1
 
     # Route to Langfuse/OTLP export when --scores, --metrics, or --backend is set
     if getattr(args, "scores", False) or getattr(args, "metrics", False) or getattr(args, "backend", None):
@@ -1589,7 +1623,7 @@ def cmd_stats(args: argparse.Namespace) -> int:
             if duration:
                 tool_durations.setdefault(name, []).append(duration)
 
-    print(format_summary(meta))
+    print(for_stream(format_summary(meta), sys.stdout))
     print()
 
     if tool_counts:
@@ -2736,8 +2770,9 @@ def _setup_global(args: argparse.Namespace, cli: str) -> int:
         return 0
 
     sys.stderr.write(
-        "\nGlobal hooks record only inside git repositories, into each repository's "
-        ".agent-traces/ (which ignores itself in git). Where a repository has its own "
+        "\nGlobal hooks record only inside git repositories, into .agent-traces/ (which "
+        "ignores itself in git) in the agent's working directory: an agent started in a "
+        "subdirectory records there, not at the repository root. Where a repository has its own "
         "agent-strace hooks for an agent, the global copy for that agent steps aside.\n"
         "Turn them off for one repository with: agent-strace setup --disable-here\n"
         "See what records where with:           agent-strace setup --verify --global\n"
@@ -2874,6 +2909,10 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
                 ("--cli", getattr(args, "cli", None)),
                 ("--verify", verify),
                 ("--managed", getattr(args, "managed", False)),
+                # They change the hooks setup writes, and this writes none.
+                ("--redact", getattr(args, "redact", False)),
+                ("--no-redact", getattr(args, "no_redact", False)),
+                (CODE_STATE_FLAG, getattr(args, "code_state", False)),
             ) if given
         ]
         if others:
@@ -3474,8 +3513,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_replay = sub.add_parser("replay", help="replay a recorded session")
     p_replay.add_argument("session_id", nargs="?", help="session ID (default: latest)")
     p_replay.add_argument("--filter", "-f", help="comma-separated event types to show")
-    p_replay.add_argument("--speed", "-s", type=float, default=0, help="replay speed multiplier (0=instant)")
-    p_replay.add_argument("--live", "-l", action="store_true", help="replay with timing delays")
+    p_replay.add_argument("--speed", "-s", type=float, default=None,
+                          help="speed multiplier for --live (default: 1, the recorded pace; 0 = no pauses)")
+    p_replay.add_argument("--live", "-l", action="store_true",
+                          help="pause between events for the recorded time, divided by --speed")
     p_replay.add_argument("--limit", "-n", type=int, default=None, metavar="N",
                           help="cap output at N events (default: all); useful for quick inspection of large sessions")
     p_replay.add_argument("--format", choices=["terminal", "html"], default="terminal",
@@ -3483,7 +3524,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_replay.add_argument("--diff", metavar="SESSION_B",
                          help="generate side-by-side HTML diff against SESSION_B")
     p_replay.add_argument("--output", "-o", default="",
-                          help="output file path for --format html (default: session-<id>.html)")
+                          help="output file path for --format html "
+                               "(default: session-<first 12 characters of the ID>.html)")
     p_replay.add_argument("--expand-subagents", action="store_true",
                           help="inline subagent sessions under their parent tool_call")
     p_replay.add_argument("--tree", action="store_true",
@@ -3615,7 +3657,8 @@ def build_parser() -> argparse.ArgumentParser:
                                "otlp, otlp-genai and temporal without --endpoint, and --anonymize, "
                                "default to a file named from the session ID)")
     p_export.add_argument("--dry-run", action="store_true",
-                          help="show what would be anonymized without writing output (use with --anonymize)")
+                          help="with --anonymize: show what would be anonymized without writing output; "
+                               "refused without --anonymize")
     p_export.add_argument("--include-subagents", action="store_true",
                           help="with --format otlp or otlp-genai, export the session and its subagent "
                                "sessions as one trace, each subagent under the span that spawned it")
@@ -3627,7 +3670,10 @@ def build_parser() -> argparse.ArgumentParser:
                          help="roll up stats across all subagent sessions")
 
     # hook (called by agent CLI hooks systems)
-    p_hook = sub.add_parser("hook", help="handle an agent CLI hook event (internal)")
+    p_hook = sub.add_parser(
+        "hook", help="handle an agent CLI hook event (internal)",
+        epilog="Git invokes hook prepare-commit-msg <file> [source] [sha] after setup --git-trailer.",
+    )
     p_hook.add_argument("--provider", choices=list(HOOK_PROVIDERS), default="claude",
                         help="hook provider (default: claude)")
     p_hook.add_argument(
@@ -3646,11 +3692,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     # Written by `setup --global`; the hook then applies the global-scope rules.
     p_hook.add_argument("--scope", choices=list(HOOK_SCOPES), help=argparse.SUPPRESS)
-    p_hook.add_argument(
-        "event",
-        nargs="?",
-        help="hook event: session-start, session-end, pre-tool, post-tool, post-tool-failure, prepare-commit-msg",
-    )
+    p_hook.add_argument("event", nargs="?", help=f"hook event: {', '.join(HOOK_EVENTS)}")
     p_hook.add_argument("hook_args", nargs="*", help=argparse.SUPPRESS)
 
     # setup (generate agent CLI hooks config)
@@ -3944,7 +3986,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="generate a self-contained privacy-minimized HTML evidence packet",
     )
     p_share.add_argument("session_id", nargs="?", help="session ID or prefix (default: latest)")
-    p_share.add_argument("--output", "-o", help="output file path (default: session-<id>.html)")
+    p_share.add_argument("--output", "-o",
+                         help="output file path (default: session-<first 12 characters of the ID>.html)")
     p_share.add_argument("--stdout", action="store_true", help="write HTML to stdout instead of a file")
     p_share.add_argument("--open", action="store_true", help="open the HTML file in the browser after creation")
     p_share.add_argument(
@@ -4220,7 +4263,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--rules", metavar="FILE_OR_BUILTINS",
                          help="JSON or YAML rules file for rule-based kill switch (nanny mode), "
                               "or comma-separated built-in rules (mcp-poisoning, loop[:N[/W]], "
-                              "budget:N, timeout:D, cognitive-debt[:N]); watch refuses a value "
+                              "budget:N, timeout:D, cognitive-debt[:N], destructive); watch refuses a value "
                               "it cannot use")
     p_watch.add_argument("--dry-run", action="store_true", dest="dry_run",
                          help="evaluate rules without taking action (for testing)")
@@ -4575,7 +4618,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help="output format: text tree or OTLP-compatible JSON spans (default: text)")
 
     # oncall (on-call readiness report)
-    p_oncall = sub.add_parser("oncall", help="show agent-modified files you haven't reviewed before on-call")
+    p_oncall = sub.add_parser("oncall", help="list the files agents wrote recently, to read before on-call")
     p_oncall.add_argument("--rotation-start", required=True, dest="rotation_start",
                           metavar="DATE", help="on-call rotation start date (YYYY-MM-DD)")
     p_oncall.add_argument("--scope", default="**", help="file glob to limit scope (default: **)")
@@ -5687,6 +5730,11 @@ def main() -> None:
 
     if args.command == "telemetry":
         sys.exit(_product_telemetry.cmd_telemetry(args))
+
+    # A missing destination and a local status check must stay offline,
+    # including the update check and product telemetry.
+    if args.command == "login" and (args.status or not (args.endpoint or "").strip()):
+        sys.exit(cmd_login(args))
 
     # A standalone report must be the only possible request, even on refusal.
     if args.command == "push" and (args.evidence_only is not None or args.explain):

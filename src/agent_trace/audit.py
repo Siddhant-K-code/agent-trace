@@ -11,12 +11,13 @@ import fnmatch
 import json
 import re
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, NamedTuple, TextIO
 
 from .capture_config import CaptureConfigChange, capture_config_changes
+from .destructive import DestructiveCommand, destructive_commands, load_production_markers
 from .event_data import (
     EDIT_TOOLS,
     edited_paths,
@@ -254,6 +255,8 @@ class AuditReport:
     executed_own_scripts: list[OwnScriptRun] = field(default_factory=list)
     # Changes to the files that control capture. Not a policy violation.
     capture_config_changed: list[CaptureConfigChange] = field(default_factory=list)
+    # Destructive commands the session ran. Not a policy violation.
+    destructive: list[DestructiveCommand] = field(default_factory=list)
 
     @property
     def allowed(self) -> list[AuditEntry]:
@@ -649,9 +652,9 @@ def _audit_event(
 # Public API
 # ---------------------------------------------------------------------------
 
-# The policy check reads the data of every event of these types. own_script_runs
-# and capture_config_changes read other types too, but skip data that is not an
-# object.
+# The policy check reads the data of every event of these types. own_script_runs,
+# capture_config_changes and destructive_commands read other types too, but skip
+# data that is not an object.
 AUDIT_DATA_EVENT_TYPES = frozenset({EventType.TOOL_CALL})
 
 
@@ -665,13 +668,14 @@ def audit_session(
     A missing policy file means no policy, as for the default file.
     """
     events = store.load_events(session_id)
-    return _audit_events(session_id, events, Policy.load(policy_path))
+    return _audit_events(session_id, events, Policy.load(policy_path), load_production_markers("."))
 
 
 def _audit_events(
     session_id: str,
     events: list[TraceEvent],
     policy: Policy | None,
+    production_markers: Sequence[str] = (),
 ) -> AuditReport:
     """Audit the tool_call events in *events* against *policy*."""
     entries: list[AuditEntry] = []
@@ -691,6 +695,7 @@ def _audit_events(
         policy_loaded=policy is not None,
         executed_own_scripts=own_script_runs(events),
         capture_config_changed=capture_config_changes(events),
+        destructive=destructive_commands(events, production_markers),
     )
 
 
@@ -754,7 +759,20 @@ def format_audit(report: AuditReport, out: TextIO = sys.stdout) -> None:
               f"run in event #{run.run_index + 1} {inert(run.run_event_id)}{changed})\n")
         w("\n")
 
-    if not (report.denied or report.sensitive_accesses or report.capture_config_changed):
+    if report.destructive:
+        w(f"💥 Destructive commands ({len(report.destructive)}):\n")
+        for found in report.destructive:
+            steps = "".join(
+                f", {label} event #{step.event_index + 1} {inert(step.event_id)}"
+                for label, step in found.steps()
+            )
+            w(f"  {found.rule}  {found.severity}  "
+              f"(event #{found.event_index + 1} {inert(found.event_id)}{steps})\n")
+        w("\n")
+
+    if not (
+        report.denied or report.sensitive_accesses or report.capture_config_changed or report.destructive
+    ):
         w("No violations found.\n\n")
 
 
@@ -1016,7 +1034,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
 
     if policy_arg is None:
         policy = Policy.load(DEFAULT_POLICY_PATH)
-    report = _audit_events(full_id, events, policy)
+    report = _audit_events(full_id, events, policy, load_production_markers("."))
     format_audit(report)
 
     # Exit 1 if there are violations so CI can catch them

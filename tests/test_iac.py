@@ -276,6 +276,42 @@ class TestParseYaml(unittest.TestCase):
                     {"note": expected, "rbac": [{"user": "bob", "role": "viewer"}]},
                 )
 
+    def test_top_level_key_without_its_closing_quote_is_refused(self):
+        rbac = "rbac:\n  - user: bob\n    role: admin\n"
+        for name, (number, yaml) in {
+            "single quote": (1, f"'note: x\n{rbac}"),
+            "double quote": (1, f'"note: x\n{rbac}'),
+            "closed in a later block": (1, f"'note: x\n{rbac}end': y\n"),
+            "escaped quote before the colon": (1, f'"note\\": x\n{rbac}'),
+            "escaped single quote": (1, f"'it''s: x\n{rbac}"),
+            "escaped single quote before the colon": (1, f"'note'': x\n{rbac}"),
+            "# after an escaped quote": (1, f"'it''s #1': x\n{rbac}"),
+            "after a section": (4, f"{rbac}'note: x\n"),
+            "no colon": (1, f'"note\n{rbac}'),
+        }.items():
+            with self.subTest(name):
+                with self.assertRaisesRegex(
+                    ConfigError,
+                    f"^line {number}: expected the closing quote at the end of the key$",
+                ):
+                    _parse_yaml(yaml)
+
+    def test_value_after_a_quoted_key_with_a_colon_must_close_its_quote(self):
+        for line in ('"a:b": "see', "'a:b': 'see", '"a\\":b": "see', "'it''s:b': \"see"):
+            with self.subTest(line):
+                with self.assertRaisesRegex(
+                    ConfigError, "^line 1: expected the closing quote at the end of the value$"
+                ):
+                    _parse_yaml(f"{line}\nrbac:\n  - user: bob\n    role: admin\n")
+
+    def test_valid_quoted_top_level_keys_are_kept(self):
+        for key in ('"http:"', '"a:b"', "'a: b'", "'it''s: b'", '"a\\": b"', '"a #b"', '"rbac: x"'):
+            with self.subTest(key):
+                self.assertEqual(
+                    _parse_yaml(f"{key}: x\nrbac:\n  - user: bob\n    role: viewer\n"),
+                    {key: "x", "rbac": [{"user": "bob", "role": "viewer"}]},
+                )
+
     def test_bare_dash_starts_a_new_item(self):
         yaml = "rbac:\n  - user: alice\n    role: admin\n  -\n    user: bob\n"
         self.assertEqual(_parse_yaml(yaml)["rbac"],
@@ -547,14 +583,15 @@ class TestCLIApply(unittest.TestCase):
 
     def test_unclosed_top_level_quote_applies_nothing_and_exits_1(self):
         # YAML reads the first config as one note string without an rbac key,
-        # and refuses the second, but apply made bob an admin and exited 0.
+        # and refuses the others, but apply made bob an admin and exited 0.
         cfg_file = Path(self._tmp) / "config.yaml"
         store = Path(self._tmp) / "store"
         store.mkdir()
         args = {"config": str(cfg_file), "server": "", "auth_key": "",
                 "dry_run": False, "dir": str(store)}
         rbac = "rbac:\n  - user: bob\n    role: admin\n"
-        for text in (f'note: "see\n{rbac}retention: "\n', f'version: "1\n{rbac}'):
+        for text in (f'note: "see\n{rbac}retention: "\n', f'version: "1\n{rbac}',
+                     f"'note: x\n{rbac}", f'"a:b": "see\n{rbac}'):
             cfg_file.write_text(text)
             for cmd in (cmd_apply, cmd_config_diff):
                 with self.subTest(cmd.__name__, text=text):

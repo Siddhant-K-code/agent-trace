@@ -15,7 +15,8 @@ from .file_writes import written_paths
 from .health import reply_state, tool_evidence_for
 from .models import EventType, TraceEvent
 from .opencode_shell import shell_evidence
-from .runner_summary import NoPass, output_text, summary_evidence
+from .read_context import OUTPUT_COUNTS_KEY
+from .runner_summary import NO_TESTS_FOUND_RE, NoPass, counted_outcome, output_text, summary_evidence
 from .session_outcome import tool_result_status
 from .session_paths import command_text, normalise_path, runs_command, session_cwd
 from .shell_split import changed_paths, has_quoted_operator, simple_commands
@@ -286,7 +287,7 @@ def _empty_run(label: str, result: TraceEvent) -> bool:
         return bool(counts) and all(n == "0" for n in counts)
     if label in ("jest", "vitest", "npm test", "pnpm test", "yarn test"):
         # Also "No tests found related to files changed since last commit."
-        return bool(re.search(r"(?im)^no test(?:s| files) found\b", output_text(result) or ""))
+        return bool(NO_TESTS_FOUND_RE.search(output_text(result) or ""))
     if label == "rspec":
         # "0 examples, 0 failures", or every example pending.
         found = re.search(r"(?m)^(\d+) examples?, 0 failures(?:, (\d+) pending)?\s*$", output_text(result) or "")
@@ -316,6 +317,28 @@ def _outcome(shape: ShellShape, label: str, result: TraceEvent, *, summary_only:
     if summary:
         return summary, "runner_summary"
     return "unknown", "none"
+
+
+def _cut_outcome(shape: ShellShape, label: str, result: TraceEvent, *, summary_only: bool) -> tuple[str, str]:
+    """Return the outcome and source for a reply that a hook cut (ADR-0019)."""
+    # A command can print an exit line of its own, so only the tool's report makes a cut reply a failure.
+    reported = tool_result_status(result, read_exit_text=False)[0] == "failed"
+    status, code, reason = tool_result_status(result, read_exit_text=True)
+    # The hook counts only a result, so counts on an error are not its own.
+    saved = result.data.get(OUTPUT_COUNTS_KEY) if result.event_type == EventType.TOOL_RESULT else None
+    counted = counted_outcome(label, saved)
+    if counted and (status != "unknown" or reason == "no exit status"):
+        if status != "unknown" and status != counted and (shape.single or (shape.and_chain and code == 0)):
+            return "unknown", "conflict"
+        owns_failure = reported and shape.single and code is not None and not summary_only
+        return counted, "exit_code" if owns_failure else "runner_summary"
+    if result.redacted:
+        return "unknown", "none"
+    outcome, source = _outcome(shape, label, result, summary_only=summary_only)
+    # Without counts, a cut reply can hide that no test ran, so it never shows a pass.
+    if (outcome, source) != ("failed", "exit_code") or not reported:
+        return "unknown", "none"
+    return outcome, source
 
 
 def verification_for(events: Sequence[TraceEvent], seqs: Sequence[int]) -> dict[int, dict]:
@@ -389,13 +412,10 @@ def verification_for(events: Sequence[TraceEvent], seqs: Sequence[int]) -> dict[
                    reader.ran_in.get(label), _setup(command, label), shell, test_edits)
         reply = link.reply or reply_state(result)
         outcome, source = "unknown", "none"
-        if reply in ("recorded", "truncated") and not result.redacted:
+        if reply == "truncated":
+            outcome, source = _cut_outcome(shape, label, result, summary_only=summary_only)
+        elif reply == "recorded" and not result.redacted:
             outcome, source = _outcome(shape, label, result, summary_only=summary_only)
-            # A cut reply can hide that no test ran, so it never shows a pass. It shows a failure only
-            # when the tool reported one, because a command can print an exit line of its own.
-            if reply == "truncated" and ((outcome, source) != ("failed", "exit_code")
-                                         or tool_result_status(result, read_exit_text=False)[0] != "failed"):
-                outcome, source = "unknown", "none"
         if summary_only and source != "runner_summary":
             continue
         previous[label] = run

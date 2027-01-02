@@ -144,7 +144,7 @@ def _git(repo: Path, *args: str, since: str = "") -> str:
         pass
     try:
         result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=30
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
         )
         return result.stdout
     except Exception:
@@ -152,7 +152,7 @@ def _git(repo: Path, *args: str, since: str = "") -> str:
 
 
 def _git_log(repo: Path, since: str, fmt: str, extra: list[str] | None = None) -> list[str]:
-    args = ["log", f"--format={fmt}"]
+    args = ["log", "--encoding=UTF-8", f"--format={fmt}"]
     if since:
         args.append(f"--since={since}")
     if extra:

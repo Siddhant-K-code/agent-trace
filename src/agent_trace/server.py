@@ -531,6 +531,11 @@ def _accept_names_html(values: Iterable[str]) -> bool:
 # memory that request bodies can take.
 DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024
 MAX_BODY_BYTES_ENV = "AGENT_STRACE_MAX_BODY_BYTES"
+# Where the limit on a POST /evidence body comes from, for its 413 message.
+_EVIDENCE_LIMIT_NOTE = (
+    f"for /evidence: the evidence contract caps a report at "
+    f"{evidence_contract.MAX_BYTES} bytes, and --max-body-bytes can only lower that"
+)
 
 _CONTENT_LENGTH = re.compile(r"[0-9]+")
 _SEND_A_LENGTH = "send the body with a Content-Length header"
@@ -569,7 +574,12 @@ class BodyRefused(Exception):
 
 
 def read_request_body(
-    headers: Message, rfile: BinaryIO, limit: int, *, reader: str
+    headers: Message,
+    rfile: BinaryIO,
+    limit: int,
+    *,
+    reader: str,
+    limit_note: str = "set with --max-body-bytes",
 ) -> bytes:
     """Read a request body of at most *limit* bytes, or raise BodyRefused.
 
@@ -583,7 +593,8 @@ def read_request_body(
     - More than one Content-Length, or one that is not digits, such as
       ``-1``, ``+5``, ``5_0`` or ``0x10``, gets 400.
     - A length over *limit* gets 413. *reader* names the server in its
-      message, such as ``collector``.
+      message, such as ``collector``, and *limit_note* says in brackets
+      where the limit comes from.
     - A body that ends before the length gets 400.
 
     The caller closes the connection after each refusal, so a body left
@@ -609,7 +620,7 @@ def read_request_body(
         raise BodyRefused(
             413,
             "request body too large",
-            f"this {reader} accepts at most {limit} bytes (set with --max-body-bytes)",
+            f"this {reader} accepts at most {limit} bytes ({limit_note})",
         )
     length = int(digits or "0")
     body = rfile.read(length) if length else b""
@@ -800,10 +811,15 @@ class CollectorHandler(BaseHTTPRequestHandler):
         next request.
         """
         limit = self._max_body_bytes
+        note = "set with --max-body-bytes"
         if urlparse(self.path).path.rstrip("/") == "/evidence":
+            # The contract fixes the cap; --max-body-bytes can only lower it.
             limit = min(limit, evidence_contract.MAX_BYTES)
+            note = _EVIDENCE_LIMIT_NOTE
         try:
-            return read_request_body(self.headers, self.rfile, limit, reader="collector")
+            return read_request_body(
+                self.headers, self.rfile, limit, reader="collector", limit_note=note
+            )
         except BodyRefused as refusal:
             return self._refuse_body(refusal.status, {"error": refusal.message})
 
@@ -1452,6 +1468,34 @@ def _make_handler(
 # Server lifecycle
 # ---------------------------------------------------------------------------
 
+# The routes that do_POST and do_GET serve, in the order they check them,
+# for the banner. do_GET checks the dashboard's, when it is on, after
+# GET /evidence/<case code> and before the rest.
+API_ROUTES = (
+    "POST /evidence",
+    "POST /events",
+    "POST /sessions",
+    "GET /evidence/<case code>",
+    "GET /health",
+    "GET /sessions",
+    "GET /sessions/<id>/events",
+    "GET /sessions/<id>",
+)
+DASHBOARD_ROUTES = (
+    "GET /",
+    "GET /cost",
+    "GET /violations",
+    "GET /health (Accept: text/html)",
+    "GET /session/<id>",
+    "GET /api/sessions",
+    "GET /api/sessions/<id>/events",
+    "GET /api/sessions/<id>/review",
+    "GET /api/sessions/<id>/compare",
+    "GET /api/sessions/<id>/share",
+    "GET /api/sessions/<id>/otlp",
+)
+
+
 def run_server(
     port: int,
     storage_dir: str,
@@ -1484,6 +1528,9 @@ def run_server(
     server = HTTPServer((host, port), handler_class)
     auth_note = " (auth enabled)" if auth_key else " (no auth)"
     dash_note = f"\n[agent-strace server] dashboard: http://{host}:{port}/" if dashboard else ""
+    ui_routes = (
+        f"[agent-strace server] ui      : {'  '.join(DASHBOARD_ROUTES)}\n" if dashboard else ""
+    )
     sys.stderr.write(
         f"[agent-strace server] listening on {host}:{port}{auth_note}\n"
         f"[agent-strace server] storage: {Path(storage_dir).resolve()}\n"
@@ -1492,7 +1539,8 @@ def run_server(
         f"\n"
         f"[agent-strace server] purpose : collect traces from remote agents\n"
         f"[agent-strace server] usage   : set AGENT_STRACE_ENDPOINT=http://<this-host>:{port} on each agent machine\n"
-        f"[agent-strace server] api     : POST /events  POST /sessions  GET /sessions  GET /sessions/<id>/events\n"
+        f"[agent-strace server] api     : {'  '.join(API_ROUTES)}\n"
+        f"{ui_routes}"
         f"[agent-strace server] inspect : agent-strace list / replay / export  (reads the same storage dir)\n"
         f"[agent-strace server] html    : agent-strace replay --format html    (shareable single-file viewer)\n"
         f"[agent-strace server] otlp    : agent-strace export --format otlp --endpoint <collector-url>\n"

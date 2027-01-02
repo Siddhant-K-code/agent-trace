@@ -413,6 +413,8 @@ def _git(cwd: str | Path, *args: str) -> str:
             ["git", "-C", str(cwd), *args],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=3,
         )
     except (OSError, subprocess.SubprocessError):

@@ -414,7 +414,8 @@ class TestToolCallsWithoutToolEvents(NumberTest):
                 kind="json",
             ),
         ]
-        self.assert_reads_as_missing(self.write, runs, 7, not_a_count(7), shown='"total_tool_calls": 7.0')
+        # JSON writes a whole count as an integer.
+        self.assert_reads_as_missing(self.write, runs, 7, not_a_count(7), shown='"total_tool_calls": 7,')
 
     def test_pr_comment(self):
         runs = [Run(["pr-comment", FIRST, "--dry-run"])]

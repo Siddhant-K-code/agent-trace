@@ -722,6 +722,8 @@ def metadata_tier_event(record: dict, seq: int | None, session_id: str, tenant_i
     # Only paired analysis can populate these reserved objects.
     sent.pop("verification", None)
     sent.pop("verification_revision", None)
+    # The label is made from these counts here, so the key would say nothing more.
+    sent.pop("output_counts", None)
     # log_decision's reason is the agent's own words even when it is one word.
     if record.get("event_type") == EventType.DECISION.value and isinstance(sent.get("reason"), str) and sent["reason"]:
         sent["reason"] = "[OMITTED]"

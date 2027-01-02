@@ -29,14 +29,16 @@ Tool output can include file paths, commands, and arguments recorded in your tra
 
 | Tool | Arguments |
 |---|---|
-| `list_sessions` | `limit` (default 20), `agent`: a case-insensitive substring of the agent name |
+| `list_sessions` | `limit` (default 20, at least 1), `agent`: a case-insensitive substring of the agent name |
 | `get_session` | `session_id` (required), `event_types`: a list such as `["tool_call", "error"]`. Empty returns every event |
-| `search_events` | `session_id` (omit for every session), `tool_name`, `file_path`, `exit_code`, `has_error`, `limit` (default 50) |
+| `search_events` | `session_id` (omit for every session), `tool_name`, `file_path`, `exit_code`, `has_error`, `limit` (default 50, at least 1) |
 | `get_session_summary` | `session_id` (required) |
 | `diff_sessions` | `session_a` (before) and `session_b` (after), both required |
 | `health` | `session_id` (omit for the latest session) |
 | `skills` | `session_id` (omit to aggregate), `since` (default `30d`), `workspace`, `skills_dirs`, `min_sessions` (default 5, at least 1) |
 | `review` | See [review](#review) |
+
+`limit` and `min_sessions` are whole numbers of at least 1, as their `inputSchema` says with `"minimum": 1`. A value below 1, such as `0` or `-1`, returns `{"error": "limit must be at least 1"}` with `isError: true`, and a value that is not an integer, such as `2.5`, `"5"` or `true`, returns `{"error": "limit must be an integer"}`. For `min_sessions` the message names `min_sessions`. A number with no fraction, such as `2.0`, counts as an integer. An omitted or `null` value takes the default. There is no upper limit.
 
 A session ID can be a unique prefix. The `search_events` filters combine, and each one keeps a single event type: `tool_name` matches `tool_call` events by case-insensitive substring, `file_path` matches the path of `file_read` and `file_write` events, `exit_code` matches `tool_result` events, and `has_error` keeps `error` events. So `tool_name` with `exit_code` finds nothing. Of the agent hooks, only Cursor's record `file_write` events, and none record `file_read`: the others put paths in tool arguments (see the [capture matrix](capture-matrix.md)). Find those with `tool_name` or `get_session`. Each event `search_events` returns also has `_session_id`.
 

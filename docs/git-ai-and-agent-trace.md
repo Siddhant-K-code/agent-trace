@@ -184,7 +184,7 @@ to the reviewability check and to cognitive debt, and
 - uses: actions/checkout@v4
   with:
     fetch-depth: 0
-- uses: Siddhant-K-code/agent-trace@v0.164.0
+- uses: Siddhant-K-code/agent-trace@v0.166.0
   with:
     review-commits: origin/${{ github.base_ref }}..HEAD
     review-agent-trace-records: agent-trace.jsonl

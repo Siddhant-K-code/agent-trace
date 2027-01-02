@@ -1710,15 +1710,91 @@ class TestHooksRedactBeforeCut(unittest.TestCase):
             hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest(),
         )
 
+    def counts(self, output, command="pytest", *, failed=False, **tool_input):
+        payload = {"tool_name": "Bash", "tool_response": output, "tool_input": {"command": command, **tool_input}}
+        err = io.StringIO()
+        with redirect_stderr(err):
+            handle_post_tool(payload, failed=failed)
+        return self.last_result(self.session_id).data.get("output_counts")
+
+    def test_a_cut_test_result_records_its_counts(self):
+        text = "private output\n" * 200 + "212 passed in 4.10s\n" + "private output\n" * 200
+        counted = {"found": 1, "summaries": [{"runner": "pytest", "counts": {"passed": 212}}]}
+        for output in (text, {"stdout": text, "stderr": "", "interrupted": False, "isImage": False},
+                       {"stdout": "", "stderr": text}):
+            self.assertEqual(self.counts(output), counted)
+        # The summary is in the part that the cut drops.
+        self.assertNotIn("212 passed", json.dumps(self.last_result(self.session_id).data))
+        # A package script can run any runner.
+        self.assertEqual(self.counts(text, "cd app && npm test"), counted)
+        for command in ("bash -c 'pytest -q'", "bash -lc 'timeout 60 pytest'", "timeout 600 pytest", "env FOO=1 pytest"):
+            self.assertEqual(self.counts(text, command), counted)
+        self.assertEqual(self.counts("x" * 5000), {"found": 0, "summaries": []})
+        # A secret elsewhere in the output is redacted, and the counts stay.
+        self.assertEqual(self.counts(GITHUB_TOKEN + "\n" + text), counted)
+        self.assertTrue(self.last_result(self.session_id).redacted)
+        with patch.dict(os.environ, {"AGENT_TRACE_NO_REDACT": "1"}):
+            self.assertEqual(self.counts(text), counted)
+
+    def test_other_results_record_no_counts(self):
+        text = "private output\n" * 200 + "212 passed in 4.10s"
+        for output, command, failed in [
+            ("212 passed in 4.10s", "pytest", False),
+            (text, "pytest", True),
+            (text, "cat log.txt", False),
+            (text, "ruff check .", False),
+            (text, "bash -c 'ruff check .'", False),
+            (text, "sudo -l pytest", False),
+            (text, "", False),
+            (text + "\n...", "pytest", False),
+            ({"stdout": text, "truncated": True}, "pytest", False),
+            ([text], "pytest", False),
+        ]:
+            with self.subTest(command=command, failed=failed, output=str(output)[-20:]):
+                self.assertIsNone(self.counts(output, command, failed=failed))
+        with patch("agent_trace.runner_summary.count_summaries", side_effect=RuntimeError):
+            self.assertIsNone(self.counts(text))
+        self.assertEqual(self.last_result(self.session_id).data["output_chars"], len(text))
+
+    def test_a_failing_exit_code_in_the_output_leaves_no_counts(self):
+        # The cut drops the code, and the counts alone would read as a pass.
+        text = "private output\n" * 200 + "212 passed in 4.10s\n" + "private output\n" * 200
+        for output, counted in [
+            ({"output": text, "exit_code": 1}, False),
+            ({"output": text, "exit_code": "1"}, False),
+            ({"output": text, "is_error": True, "exit_code": 0}, False),
+            (text + "Exit code: 1", False),
+            ("Exit code 1\n" + text, False),
+            ({"output": text, "exit_code": 0}, True),
+            (text + "Exit code: 0", True),
+        ]:
+            with self.subTest(output=str(output)[-30:]):
+                self.assertEqual(self.counts(output) is not None, counted)
+
+    def test_a_cut_file_read_does_not_load_the_command_sorter(self):
+        code = (
+            "import sys; from agent_trace import hooks;"
+            "hooks._output_counts('Read', {'file_path': 'a.py'}, 'x' * 5000);"
+            "read = set(sys.modules); hooks._output_counts('Bash', {'command': 'pytest'}, 'x' * 5000);"
+            "print(*sorted({'agent_trace.validation_commands', 'agent_trace.runner_summary'} & read),"
+            " 'agent_trace.verification' in sys.modules)"
+        )
+        env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent.parent / "src")}
+        ran = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(ran.stdout.strip(), "False", ran.stderr)
+
     def test_metadata_only_records_the_length_without_a_digest(self):
         sid = "metaonlycut00001"
         self.hook(["--metadata-only", "session-start"], {"session_id": sid, "source": "startup"})
         text = "build output line\n" * 200
-        self.hook(["--metadata-only", "post-tool"], {"session_id": sid, "tool_name": "Bash", "tool_response": text})
+        self.hook(["--metadata-only", "post-tool"], {
+            "session_id": sid, "tool_name": "Bash", "tool_response": text, "tool_input": {"command": "pytest"},
+        })
         data = self.last_result(sid).data
         self.assertEqual(data["result"], "[OMITTED]")
         self.assertEqual(data["output_chars"], len(text))
         self.assertNotIn("output_sha256", data)
+        self.assertNotIn("output_counts", data)
 
     def post_in(self, workspace, output, failed=False):
         err = io.StringIO()
@@ -3269,6 +3345,39 @@ class TestHooksPayloadOnStdin(unittest.TestCase):
                             self.assertEqual(self.events(self.SESSION, EventType.TOOL_CALL), calls)
                         else:
                             self.assertEqual(self.last().data, parsed)
+
+
+class TestHookEventLists(unittest.TestCase):
+    """The usage line and `hook --help` name every event the hook handles."""
+
+    def hook_error(self, args):
+        err = io.StringIO()
+        with redirect_stderr(err), patch.object(sys, "stdin", io.StringIO("{}")):
+            with self.assertRaises(SystemExit) as ctx:
+                hook_main(args)
+        self.assertEqual(ctx.exception.code, 1)
+        return err.getvalue()
+
+    def test_usage_and_help_list_the_events_the_hook_takes(self):
+        import argparse
+
+        from agent_trace.cli import build_parser
+
+        handled = self.hook_error(["no-such-event"]).split("Valid events: ", 1)[1].strip().split(", ")
+        usage = self.hook_error([]).split("Events: ", 1)[1].strip().split(", ")
+        # `agent-strace hook` with no event: the CLI always passes --provider.
+        cli_usage = self.hook_error(["--provider", "claude"]).split("Events: ", 1)[1].strip().split(", ")
+        commands = next(
+            action for action in build_parser()._actions
+            if isinstance(action, argparse._SubParsersAction)
+        )
+        event = next(action for action in commands.choices["hook"]._actions if action.dest == "event")
+        listed = event.help.split("hook event: ", 1)[1].split(", ")
+
+        self.assertIn("file-write", handled)
+        self.assertEqual(usage, handled)
+        self.assertEqual(cli_usage, handled)
+        self.assertEqual(listed, handled)
 
 
 if __name__ == "__main__":

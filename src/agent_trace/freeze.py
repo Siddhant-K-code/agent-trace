@@ -397,9 +397,10 @@ def cmd_regression(args: argparse.Namespace) -> int:
         return 1
 
     store = TraceStore(args.trace_dir)
-    session_id = _resolve_session(store, getattr(args, "session_id", None))
+    requested = getattr(args, "session_id", None)
+    session_id = _resolve_session(store, requested)
     if not session_id:
-        sys.stderr.write(_NO_SESSION)
+        sys.stderr.write(f"Session not found: {requested}\n" if requested else _NO_SESSION)
         return 1
 
     try:

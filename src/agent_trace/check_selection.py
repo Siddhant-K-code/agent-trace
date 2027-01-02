@@ -47,7 +47,6 @@ _FILTERS = {"pytest": frozenset({"-k", "-m"}), "unittest": frozenset({"-k"})}
 # The runner did not start, was called wrongly, or found no tests. That is not
 # a failed test, so it cannot be one that a later pass hides.
 _NO_TESTS_RAN = {"pytest": frozenset({4, 5, 126, 127}), "unittest": frozenset({5, 126, 127})}
-_NO_RUNNER_RE = re.compile(r"No module named '?pytest(?![\w.])")
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 # eval, source or . where a command can start, in a call the parser does not
 # split, such as an if, a loop or a case arm.
@@ -238,9 +237,14 @@ def ran_no_tests(label: str, exit_code: int | None, result: TraceEvent | None) -
     """True when a failed run says that its runner executed no test."""
     if exit_code in _NO_TESTS_RAN.get(label, ()):
         return True
+    if label != "pytest":
+        return False
+    # Hooks load this module before every check and never call this.
+    from .runner_summary import NO_RUNNER_RE
+
     data = result.data if result is not None and isinstance(result.data, Mapping) else {}
-    return label == "pytest" and any(
-        isinstance(text := data.get(key), str) and _NO_RUNNER_RE.search(text) is not None
+    return any(
+        isinstance(text := data.get(key), str) and NO_RUNNER_RE.search(text) is not None
         for key in ("error", "result", "output", "stderr")
     )
 

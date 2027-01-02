@@ -329,16 +329,23 @@ def can(
 # ---------------------------------------------------------------------------
 
 def cmd_rbac(args: argparse.Namespace) -> int:
+    sub = getattr(args, "rbac_cmd", None)
+    # assign and revoke take one principal. Given both, earlier versions of
+    # assign stored the --user value as a group and dropped --group, and
+    # revoke dropped --group.
+    if sub in ("assign", "revoke") and args.user and getattr(args, "group", ""):
+        sys.stderr.write("error: use --user or --group, not both\n")
+        return 2
+
     base_dir = getattr(args, "dir", None) or resolve_trace_dir(getattr(args, "trace_dir", None))
     store = RBACStore(base_dir)
-    sub = getattr(args, "rbac_cmd", None)
 
     if sub == "assign":
         principal = args.user or args.group
         if not principal:
             sys.stderr.write("error: --user or --group required\n")
             return 1
-        principal_type = "group" if args.group else "user"
+        principal_type = "user" if args.user else "group"
         workspace_id = getattr(args, "workspace", "") or ""
         try:
             a = store.assign(

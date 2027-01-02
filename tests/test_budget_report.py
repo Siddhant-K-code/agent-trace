@@ -479,6 +479,33 @@ class TestCmdBudgetReport(unittest.TestCase):
         result = cmd_budget_report(args)
         self.assertEqual(result, 0)
 
+    def test_endpoint_is_accepted_with_one_warning(self):
+        store, _ = _make_store()
+        _add_session(store, time.time() - 3600)
+        runs = {}
+        for endpoint in (None, "http://127.0.0.1:9/"):
+            args = self._args(store.base_dir, fmt="json")
+            args.endpoint = endpoint
+            out, err = io.StringIO(), io.StringIO()
+            with patch("sys.stdout", out), patch("sys.stderr", err):
+                runs[endpoint] = (cmd_budget_report(args), out.getvalue(), err.getvalue())
+        self.assertEqual(runs[None][0::2], (0, ""))
+        code, out, err = runs["http://127.0.0.1:9/"]
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "budget-report: --endpoint is not used yet; reading the local store\n")
+        # The report is the local one, with or without --endpoint.
+        self.assertEqual(json.loads(out)["session_count"], 1)
+        self.assertEqual(json.loads(out)["session_count"], json.loads(runs[None][1])["session_count"])
+        # A refused date keeps its exit code and its Error line.
+        args = self._args(store.base_dir, since="bogus")
+        args.endpoint = "http://127.0.0.1:9/"
+        err = io.StringIO()
+        with patch("sys.stdout", io.StringIO()), patch("sys.stderr", err):
+            self.assertEqual(cmd_budget_report(args), 1)
+        self.assertEqual(err.getvalue().splitlines()[0],
+                         "budget-report: --endpoint is not used yet; reading the local store")
+        self.assertTrue(err.getvalue().splitlines()[1].startswith("Error: "))
+
     def test_returns_0_with_sessions(self):
         store, _ = _make_store()
         now = time.time()

@@ -83,7 +83,7 @@ Paste the `review` output into the pull request body as printed, including a
 trailer evidence and also links sessions that wrote the files those commits
 change. `share --dry-run` prints category counts and writes nothing.
 `share` then writes the metadata-only packet to the `--output` path, or to
-`session-<id>.html` in the current directory. Send that file to the reviewer;
+`session-<first 12 characters of the ID>.html` in the current directory. Send that file to the reviewer;
 the review table lists it as a local file, not uploaded. With no linked
 session, every finding is `inconclusive` at `low` confidence and the table
 says no session is linked. Paste that result too.
