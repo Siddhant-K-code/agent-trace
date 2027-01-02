@@ -1500,7 +1500,7 @@ The MCP `review` tool takes the same report as its `coverage` argument.
 | `explicit` | Session IDs were named on the command line |
 | `branch` | The session's recorded git branch matches the PR branch. When the PR's [changed files](#the-prs-changed-files) are known, one of these sessions also wrote one of them while the PR was made. |
 | `file_overlap` | No `branch` link stands. The session wrote files the PR changes while the PR was made, on the PR branch or in a session recorded in this repository. |
-| `commit_trailer` | An `Agent-Strace-Session` trailer in the final trailer block of a reviewed commit named a session present in the local trace store (exact ID match). Installed opt-in via [`setup --git-trailer`](commands.md#setup). |
+| `commit_trailer` | An `Agent-Strace-Session` trailer in the final trailer block of a reviewed commit named a local session (exact ID match) that wrote a file changed by that commit. Installed opt-in via [`setup --git-trailer`](commands.md#setup). |
 | `file_overlap_other_branch` | As `file_overlap`, but the session was recorded on another branch |
 | `file_overlap_unverified` | The session wrote files the PR changes, but its repository and branch are not known |
 | `branch_unverified` | The session was on the PR branch, by its recorded branch or a git command it ran, but no session wrote a file the PR changes while the PR was made |
@@ -1517,13 +1517,15 @@ session has a usable start time, `latest` is used.
 
 For `commit_trailer`, commits are read from `--commits RANGE` when given,
 otherwise from the PR's changed-files range (converted from `...` to `..`),
-otherwise `HEAD` alone. Known trailer sessions stay strongly linked across
-branches and cherry-picks without applying the PR time window to their
-written files. When every reviewed commit has a known trailer, only those
-sessions are linked; when only some commits have known trailers, they are
-merged (deduplicated) with strong branch or `file_overlap` links and never
-mixed with weak links. Unknown or malformed `Agent-Strace-Session` trailers
-are never trusted or added to `sessions`.
+otherwise `HEAD` alone. Each trailer must name a local session that wrote
+at least one file changed by **that commit**. Writes by its subagents count.
+A write elsewhere in the same PR is insufficient. Valid links survive
+branch changes and cherry-picks without applying the PR time window.
+Review keeps independent strong `branch` and `file_overlap` links even when
+every commit has a valid trailer. It lists each session once and omits
+weak matches when a valid trailer is present. Missing IDs, malformed
+values and sessions without a matching write are reported as unknown.
+A trailer alone cannot establish who made a change.
 
 In a pull request job, `commit_time` uses the PR head commit that the CI
 system names (see the table below), not the synthetic merge commit that
@@ -1742,9 +1744,8 @@ session linked by `commit_time`, `latest`, `file_overlap_other_branch`,
 PR branch that wrote none of its files, such as a reviewer that checked the
 branch out, is `branch_unverified`. The report lists it as refused and does
 not review it, and JSON adds `strict_links: true` and `refused_sessions`, each
-with `session_id` and `link`. Unknown or malformed `Agent-Strace-Session`
-trailers are never trusted or linked into `sessions` or `refused_sessions`;
-they are reported separately (`Unknown:` in text, **Unknown trailer sessions**
+with `session_id` and `link`. Unverified `Agent-Strace-Session`
+trailers do not establish a link. They are reported separately (`Unknown:` in text, **Unknown trailer sessions**
 in Markdown, the optional `unknown_trailer_sessions` key in JSON, and under
 the `evidence` finding's `facts`), downgrade a `present` evidence finding to
 `partial`, and do not change pass/fail under the default `fail_on: [missing]`
@@ -1957,7 +1958,7 @@ failed, `2` bad config or unknown session.
 | `note` | with `--from-note`, the [review note](#review-notes) lookup |
 | `delegated_reviews` | [recommendations from delegated reviewers](#recommendations-from-delegated-reviewers), when there are any |
 | `checkpoint_signatures` | with `--entire`, the [checkpoint signatures](#checkpoint-signatures) |
-| `unknown_trailer_sessions` | omitted when empty; lists each unknown or malformed `Agent-Strace-Session` trailer `session_id` and the `commits` that contained it |
+| `unknown_trailer_sessions` | omitted when empty; lists each unverified `Agent-Strace-Session` trailer `session_id` and the `commits` that contained it |
 
 Each finding always has these `facts`, once a session is linked. The sections
 above add the others.

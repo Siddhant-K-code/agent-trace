@@ -741,11 +741,39 @@ Print or install hooks config for supported agent CLIs. `--cli claude` prints Cl
 | `--enable-here` | off | Remove `--disable-here` for the current git repository, setting `agent-trace.enabled` to `true` when a settings rule or global git config would still turn it off. Outside a git repository, exits 1. Cannot be combined with `--global`, `--cli`, `--verify`, `--managed`, `--redact`, `--no-redact` or `--code-state` (exit 2); earlier versions ignored the last three |
 | `--managed` | off | Print machine-wide hooks for Copilot CLI policy (`/etc/github-copilot/policy.d/agent-strace.json`, or `C:\ProgramData\GitHub\Copilot\policy.d\` on Windows) or a Claude Code managed settings drop-in (`managed-settings.d/agent-strace.json`), and print the target path on standard error. Writes nothing. Hooks run an absolute `agent-strace` path in exec form with `hook --metadata-only`. Requires `--cli copilot` or `--cli claude`; `--no-redact` is rejected. With `--verify`, read-only check of the installed managed files: root ownership and permissions (POSIX), one metadata-only hook per event, managed `disableAllHooks`, and the executable version; warns on user-level agent-trace hooks and an enabled agent-trace Copilot CLI plugin. `--live` works with `--cli claude` only. See [Platform-team install](platform-install.md) |
 | `--executable PATH` | `agent-strace` on `PATH` | With `--managed`, the absolute path the hooks run |
-| `--git-trailer` | off | Opt-in: install a git `prepare-commit-msg` hook in the current git repository that appends an `Agent-Strace-Session: <session-id>` trailer for each active session in this worktree that wrote a staged file (see [How sessions are linked](review.md#how-sessions-are-linked)). Respects `core.hooksPath` (relative paths resolve against the current worktree root) and linked worktrees, chains an existing non-agent-strace hook to `prepare-commit-msg.pre-agent-strace` (refusing to rename a git-tracked hook), and is idempotent on repeat runs. Set `AGENT_STRACE_BIN` if GUI or IDE commits run without `agent-strace` on `PATH` (on Windows, use a forward-slash path to the executable or wrapper script). With `--verify`, checks read-only whether the hook is installed (exit 0 installed, 1 otherwise). Plain `setup --cli claude --verify`, `setup --cli codex --verify`, and `setup --verify --global` also print a `git trailer:` status line without changing their exit codes. Outside a git repository exits 1; combining with `--global`, `--managed`, `--disable-here`, `--enable-here`, `--live`, `--cli`, `--redact`, `--no-redact`, or `--code-state` exits 2 |
+| `--git-trailer` | off | Opt-in: install a git `prepare-commit-msg` hook in the current git repository that appends an `Agent-Strace-Session: <session-id>` trailer for each active session in this worktree that wrote a staged file (see [How sessions are linked](review.md#how-sessions-are-linked)). Installs in the repository's Git directory, shared by linked worktrees by default. See the installation and removal notes below. Set `AGENT_STRACE_BIN` if GUI or IDE commits run without `agent-strace` on `PATH` (on Windows, use a forward-slash path to the executable or wrapper script). With `--verify`, checks read-only whether the hook is installed (exit 0 installed, 1 otherwise). Plain `setup --cli claude --verify`, `setup --cli codex --verify`, and `setup --verify --global` also print a `git trailer:` status line without changing their exit codes. Outside a git repository exits 1; combining with `--global`, `--managed`, `--disable-here`, `--enable-here`, `--live`, `--cli`, `--redact`, `--no-redact`, or `--code-state` exits 2 |
 
 `setup` exits 0 on success, 1 when it cannot write or merge a file or a check fails,
 and 2 when flags conflict, such as `--live` without `--verify` or
 `--managed --cli codex`.
+
+**Commit trailers and privacy.** The trailer is part of the commit message.
+Once you push the branch, anyone who can read the repository can see the
+session ID. In a public repository the ID is public. Removing the hook
+leaves existing IDs in Git history. `git commit --no-verify` does **not**
+skip `prepare-commit-msg`.
+
+The hook looks for sessions named by `.active-session*` markers in
+`.agent-traces/` at the worktree root and in directories leading to staged
+files. Set `AGENT_TRACE_DIR` to use a single store instead. An ended
+session is ignored even if its marker remains.
+
+`setup --git-trailer` runs an existing executable hook first and is safe to
+repeat. It exits 1 for global or system `core.hooksPath` settings and for
+hook directories outside this repository's Git metadata, including
+working-tree paths such as `.husky` and `.husky/_`. For a hook manager,
+add this line to your own repository hook (for Husky, the user script
+`.husky/prepare-commit-msg`, not a generated stub).
+
+```sh
+agent-strace hook prepare-commit-msg "$@"
+```
+
+To turn it off, remove that line if you added it by hand. For an automatic
+installation, find the hooks directory with `git rev-parse --git-path hooks`
+from the worktree root. Delete the installed `prepare-commit-msg` there and,
+if present, rename `prepare-commit-msg.pre-agent-strace` back to
+`prepare-commit-msg`.
 
 Use the full live verification after recording one harmless local session:
 

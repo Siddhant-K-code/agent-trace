@@ -23,7 +23,6 @@ except ImportError:  # pragma: no cover - run as a package module
     from tests import _no_telemetry  # noqa: F401
     from tests._no_telemetry import without_telemetry
 
-from agent_trace import __version__
 from agent_trace.blame import blame, blame_line
 from agent_trace.cli import (
     _claude_hooks_config,
@@ -64,6 +63,7 @@ SRC_DIR = Path(__file__).resolve().parent.parent / "src"
 
 def _clean_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = without_telemetry(os.environ)
+    env.pop("AGENT_TRACE_DIR", None)
     for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX"):
         env.pop(key, None)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -295,14 +295,14 @@ class HookInstallAndVerifyTests(unittest.TestCase):
 
     def test_install_respects_relative_and_absolute_hooks_path_with_spaces(self):
         repo = _init_repo(self.root / "repo_rel")
-        _git(repo, "config", "core.hooksPath", "my hooks/dir")
+        _git(repo, "config", "core.hooksPath", ".git/my hooks/dir")
         res = install_git_trailer_hook(repo)
-        self.assertEqual(res.hook_path.resolve(), (repo / "my hooks" / "dir" / HOOK_NAME).resolve())
-        self.assertEqual(res.hooks_path_configured, "my hooks/dir")
+        self.assertEqual(res.hook_path.resolve(), (repo / ".git" / "my hooks" / "dir" / HOOK_NAME).resolve())
+        self.assertEqual(res.hooks_path_configured, ".git/my hooks/dir")
         self.assertTrue(verify_git_trailer_hook(repo).installed)
 
         repo_abs = _init_repo(self.root / "repo_abs")
-        abs_hooks = self.root / "shared hooks dir"
+        abs_hooks = repo_abs / ".git" / "custom hooks dir"
         _git(repo_abs, "config", "core.hooksPath", str(abs_hooks))
         res_abs = install_git_trailer_hook(repo_abs)
         self.assertEqual(res_abs.hook_path.resolve(), (abs_hooks / HOOK_NAME).resolve())
@@ -322,11 +322,97 @@ class HookInstallAndVerifyTests(unittest.TestCase):
         self.assertTrue(verify_git_trailer_hook(wt).installed)
         self.assertTrue(verify_git_trailer_hook(repo).installed)
 
-        # Relative core.hooksPath resolves against the current worktree root.
         _git(wt, "config", "core.hooksPath", ".githooks")
-        res_wt = install_git_trailer_hook(wt)
-        self.assertEqual(res_wt.hook_path.resolve(), (wt / ".githooks" / HOOK_NAME).resolve())
-        self.assertTrue(verify_git_trailer_hook(wt).installed)
+        with self.assertRaisesRegex(GitTrailerError, "working tree"):
+            install_git_trailer_hook(wt)
+        self.assertFalse((wt / ".githooks").exists())
+
+    def test_refuses_shared_and_external_hooks_paths(self):
+        repo = _init_repo(self.root / "first")
+        other = _init_repo(self.root / "second")
+        shared = self.root / "shared hooks"
+        config = self.root / "config"
+        parser = build_parser()
+        for scope in ("global", "system", "local"):
+            with self.subTest(scope=scope), _chdir(repo), patch.dict(os.environ, {
+                "GIT_CONFIG_SYSTEM": os.devnull, "GIT_CONFIG_GLOBAL": os.devnull,
+            }):
+                if scope == "local":
+                    _git(repo, "config", "core.hooksPath", str(shared))
+                else:
+                    os.environ.pop("GIT_CONFIG_NOSYSTEM", None)
+                    os.environ[f"GIT_CONFIG_{scope.upper()}"] = str(config)
+                    # The scope alone must block installation even for an in-repo path.
+                    path = ".git/hooks" if scope == "system" else shared.as_posix()
+                    config.write_text(f"[core]\n hooksPath = {path}\n", encoding="utf-8")
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    rc = cmd_setup(parser.parse_args(["setup", "--git-trailer"]))
+                self.assertEqual(rc, 1)
+                self.assertIn(scope if scope != "local" else "outside the repository", err.getvalue())
+                self.assertIn('agent-strace hook prepare-commit-msg "$@"', err.getvalue())
+                self.assertFalse(shared.exists())
+                self.assertFalse((repo / ".git/hooks" / HOOK_NAME).exists())
+                self.assertFalse(verify_git_trailer_hook(other).installed)
+
+    def test_husky_user_hook_and_stub_are_untouched(self):
+        repo = _init_repo(self.root / "husky")
+        husky = repo / ".husky"
+        husky.mkdir()
+        (husky / "pre-commit").write_bytes(b"#!/bin/sh\nexit 0\n")
+        _git(repo, "add", ".husky")
+        _git(repo, "config", "core.hooksPath", ".husky")
+        with self.assertRaisesRegex(GitTrailerError, "working tree"):
+            install_git_trailer_hook(repo)
+        self.assertFalse((husky / HOOK_NAME).exists())
+
+        _git(repo, "config", "core.hooksPath", ".husky/_")
+        stub = husky / "_" / HOOK_NAME
+        stub.parent.mkdir()
+        script = b'#!/bin/sh\nf=".husky/$(basename "$0")"\n[ ! -f "$f" ] || sh "$f" "$@"\n'
+        stub.write_bytes(script)
+        stub.chmod(0o755)
+        (husky / HOOK_NAME).write_bytes(b'#!/bin/sh\necho custom >> "$1"\n')
+        with self.assertRaisesRegex(GitTrailerError, "working tree") as ctx:
+            install_git_trailer_hook(repo)
+        self.assertIn('agent-strace hook prepare-commit-msg "$@"', str(ctx.exception))
+        self.assertEqual(stub.read_bytes(), script)
+        _git(repo, "hook", "run", HOOK_NAME, "--", "msg", "message")
+        self.assertEqual((repo / "msg").read_text().strip(), "custom")
+
+    def test_shell_skips_replays_after_chaining_without_starting_python(self):
+        repo = _init_repo(self.root / "skip")
+        hook = repo / ".git/hooks" / HOOK_NAME
+        hook.write_bytes(b'#!/bin/sh\necho chained >> log\nexit "$CHAIN_STATUS"\n')
+        hook.chmod(0o755)
+        install_git_trailer_hook(repo)
+        probe = repo / "probe"
+        probe.write_bytes(b"#!/bin/sh\necho python >> log\n")
+        probe.chmod(0o755)
+        env = {"AGENT_STRACE_BIN": probe.as_posix(), "CHAIN_STATUS": "0"}
+
+        def run(source):
+            return _git(repo, "hook", "run", HOOK_NAME, "--", "msg", source, env=env, check=False)
+
+        for source in ("commit", "merge", "squash"):
+            self.assertEqual(run(source).returncode, 0)
+        for name in ("rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD"):
+            state = repo / ".git" / name
+            if name.startswith("rebase"):
+                state.mkdir()
+            else:
+                state.touch()
+            self.assertEqual(run("message").returncode, 0)
+            if state.is_dir():
+                state.rmdir()
+            else:
+                state.unlink()
+        self.assertEqual((repo / "log").read_text().splitlines(), ["chained"] * 7)
+        self.assertEqual(run("message").returncode, 0)
+        self.assertEqual((repo / "log").read_text().splitlines()[-2:], ["chained", "python"])
+        env["CHAIN_STATUS"] = "7"
+        self.assertNotEqual(run("commit").returncode, 0)
+        self.assertEqual((repo / "log").read_text().splitlines()[-1], "chained")
 
     def test_chain_existing_hook_passes_args_and_propagates_nonzero_exit(self):
         repo = _init_repo(self.root / "chained_repo")
@@ -413,7 +499,7 @@ class HookInstallAndVerifyTests(unittest.TestCase):
 
         with self.assertRaises(GitTrailerError) as ctx:
             install_git_trailer_hook(repo)
-        self.assertIn("tracked by git", str(ctx.exception))
+        self.assertIn("working tree", str(ctx.exception))
         self.assertEqual(_git(repo, "status", "--short").stdout.strip(), "")
 
     def test_refuses_when_chained_path_already_exists(self):
@@ -497,7 +583,7 @@ class HookInstallAndVerifyTests(unittest.TestCase):
             self.assertEqual((rc, err.getvalue()), (0, ""))
             self.assertIn("git trailer: installed", out.getvalue())
 
-    def test_verify_paths_report_git_trailer_immune_to_subprocess_run_mock(self):
+    def test_verify_paths_report_git_trailer(self):
         repo = _init_repo(self.root / "verify_repo")
         claude_dir = self.root / "claude_cfg"
         codex_dir = self.root / "codex_cfg"
@@ -522,13 +608,6 @@ class HookInstallAndVerifyTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        fake_probe = subprocess.CompletedProcess(
-            args=["/bin/agent-strace", "--version"],
-            returncode=0,
-            stdout=f"agent-strace {__version__}\n",
-            stderr="",
-        )
-
         def snapshot(directory: Path):
             return {p: p.read_bytes() for p in directory.rglob("*") if p.is_file()}
 
@@ -537,8 +616,7 @@ class HookInstallAndVerifyTests(unittest.TestCase):
                 os.environ,
                 {"CLAUDE_CONFIG_DIR": str(claude_dir), "CODEX_HOME": str(codex_dir)},
             ),
-            patch("agent_trace.setup_verify.shutil.which", return_value="/bin/agent-strace"),
-            patch("agent_trace.setup_verify.subprocess.run", return_value=fake_probe),
+            patch("agent_trace.setup_verify._check_executable", return_value=([], "/bin/agent-strace")),
             _chdir(repo),
         ):
             before_repo = snapshot(repo)
@@ -559,7 +637,7 @@ class HookInstallAndVerifyTests(unittest.TestCase):
             self.assertIn("git trailer: not installed\n", out.getvalue())
             self.assertEqual(snapshot(repo), before_repo)
 
-            # Install hook and re-verify all three paths under the same subprocess.run mock.
+            # Install hook and re-verify all three paths with real git calls.
             install_git_trailer_hook(repo)
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -597,14 +675,14 @@ class PrepareCommitMsgTests(unittest.TestCase):
         install_git_trailer_hook(repo)
         store = TraceStore(repo / ".agent-traces")
 
-        # Two active sessions: s2 via marker, s1 via meta.ended_at is None only (earlier timestamp).
+        # Two active sessions with separate provider markers.
         _create_session(
             store, "sess-b-late", cwd=repo, written_files=["b.py"],
             started_at=2000.0, write_marker=True, marker_suffix="-claude",
         )
         _create_session(
             store, "sess-a-early", cwd=repo, written_files=["a.py"],
-            started_at=1000.0, write_marker=False,
+            started_at=1000.0, write_marker=True, marker_suffix="-codex",
         )
         # Ended session via meta.ended_at with stale marker must be ignored.
         _create_session(
@@ -614,17 +692,17 @@ class PrepareCommitMsgTests(unittest.TestCase):
         # Ended session via SESSION_END event only must be ignored.
         _create_session(
             store, "sess-ended-event", cwd=repo, written_files=["a.py"],
-            started_at=700.0, ended_at=None, end_event=True,
+            started_at=700.0, ended_at=None, end_event=True, write_marker=True, marker_suffix="-end",
         )
         # Unrelated active session touching another file must be ignored.
         _create_session(
             store, "sess-unrelated", cwd=repo, written_files=["other.py"],
-            started_at=800.0,
+            started_at=800.0, write_marker=True, marker_suffix="-other",
         )
         # Parent session + subagent writing c.py -> only parent ID should appear.
         _create_session(
             store, "sess-parent", cwd=repo, written_files=[],
-            started_at=1500.0,
+            started_at=1500.0, write_marker=True,
         )
         _create_session(
             store, "sess-child", cwd=repo, written_files=["c.py"],
@@ -651,6 +729,35 @@ class PrepareCommitMsgTests(unittest.TestCase):
             ],
         )
 
+        known, unknown = resolve_commit_trailers(store, cwd=repo)
+        self.assertEqual(known["sess-parent"], {"c.py"})
+        self.assertEqual(unknown, ())
+
+    def test_never_ended_session_without_marker_does_not_claim_human_edit(self):
+        repo = _init_repo(self.root / "stale")
+        install_git_trailer_hook(repo)
+        _create_session(TraceStore(repo / ".agent-traces"), "sess-stale0001", cwd=repo,
+                        written_files=["c.py"], started_at=time.time() - 40 * 86400)
+        (repo / "c.py").write_text("manual\n")
+        _git(repo, "add", "c.py")
+        _git(repo, "commit", "-m", "human edit", env={"AGENT_STRACE_BIN": self.shim})
+        self.assertNotIn(TRAILER_KEY, _git(repo, "log", "-1", "--format=%B").stdout)
+
+    def test_subdirectory_store_and_commit_all_temporary_index(self):
+        repo = _init_repo(self.root / "subdir")
+        sub = repo / "pkg"
+        path = sub / "src" / "app.py"
+        path.parent.mkdir(parents=True)
+        path.write_text("base\n")
+        _git(repo, "add", "pkg")
+        _git(repo, "commit", "-m", "base")
+        install_git_trailer_hook(repo)
+        _create_session(TraceStore(sub / ".agent-traces"), "sess-sub", cwd=sub,
+                        written_files=["src/app.py"], write_marker=True)
+        path.write_text("changed\n")
+        _git(repo, "commit", "-am", "change", env={"AGENT_STRACE_BIN": self.shim})
+        self.assertIn(f"{TRAILER_KEY}: sess-sub", _git(repo, "log", "-1", "--format=%B").stdout)
+
     def test_worktree_isolation_and_subdir_cwd_matching(self):
         repo = _init_repo(self.root / "wt_main")
         (repo / "src").mkdir()
@@ -667,9 +774,11 @@ class PrepareCommitMsgTests(unittest.TestCase):
         store = TraceStore(shared_traces)
 
         # Session active in wt2 writing relative `src/app.py` must NOT match commit in wt_main.
-        _create_session(store, "sess-other-wt", cwd=wt2, written_files=["src/app.py"], started_at=1000.0)
+        _create_session(store, "sess-other-wt", cwd=wt2, written_files=["src/app.py"],
+                        started_at=1000.0, write_marker=True, marker_suffix="-other")
         # Session active in wt_main/src writing relative `app.py` MUST match `src/app.py`.
-        _create_session(store, "sess-subdir", cwd=repo / "src", written_files=["app.py"], started_at=1100.0)
+        _create_session(store, "sess-subdir", cwd=repo / "src", written_files=["app.py"],
+                        started_at=1100.0, write_marker=True)
 
         (repo / "src" / "app.py").write_text("v2\n", encoding="utf-8")
         _git(repo, "add", "src/app.py")
@@ -917,6 +1026,78 @@ class ReviewAndBlameIntegrationTests(unittest.TestCase):
             self.assertEqual(scope_finding["facts"]["pr_files_not_written"], [])
             self.assertEqual(scope_finding["facts"]["pr_files_not_written_count"], 0)
 
+    def test_fully_trailered_range_preserves_branch_and_file_overlap(self):
+        repo = _init_repo(self.root / "covered")
+        _git(repo, "commit", "--allow-empty", "-m", "base")
+        _git(repo, "checkout", "-b", "feature")
+        (repo / "feature.py").write_text("change\n")
+        _git(repo, "add", "feature.py")
+        _git(repo, "commit", "-m", f"change\n\n{TRAILER_KEY}: sess-trailer")
+        now = time.time()
+        with _chdir(repo):
+            changed = pr_changed_files("main..HEAD")
+            for branch, expected in (("feature", "branch"), ("", "file_overlap")):
+                with self.subTest(expected=expected):
+                    store = TraceStore(self.root / expected)
+                    _create_session(store, "sess-trailer", cwd=repo, written_files=["feature.py"],
+                                    branch="other", started_at=now - 300, ended_at=now - 200)
+                    _create_session(store, "sess-independent", cwd=repo, written_files=["feature.py"],
+                                    branch=branch, started_at=now - 100, ended_at=now - 30)
+                    linked = link_sessions(store, branch="feature", changed_files=changed, commits="main..HEAD")
+                    self.assertEqual([(s.session_id, s.link) for s in linked],
+                                     [("sess-trailer", TRAILER_LINK), ("sess-independent", expected)])
+
+    def test_wrong_commit_and_unknown_ids_keep_branch_and_downgrade_evidence(self):
+        repo = _init_repo(self.root / "forged")
+        _git(repo, "commit", "--allow-empty", "-m", "base")
+        _git(repo, "checkout", "-b", "feature")
+        store = TraceStore(repo / ".agent-traces")
+        now = time.time()
+        for sid, paths, branch in (("sess-A", ["feature.py", "other.py"], "feature"),
+                                   ("sess-B", ["other.py"], "other")):
+            _create_session(store, sid, cwd=repo, written_files=paths, branch=branch,
+                            prompt="Edit feature.py and other.py", end_event=True,
+                            started_at=now - 100, ended_at=now - 30)
+        # B wrote a file in the range, but not in the commit that names it.
+        (repo / "other.py").write_text("other\n")
+        _git(repo, "add", "other.py")
+        _git(repo, "commit", "-m", "other")
+        (repo / "feature.py").write_text("feature\n")
+        _git(repo, "add", "feature.py")
+        ids = ["sess-B", *(f"missing-{i}" for i in range(6))]
+        trailers = "\n".join(f"{TRAILER_KEY}: {sid}" for sid in ids)
+        _git(repo, "commit", "-m", f"feature\n\n{trailers}")
+        head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+        with _chdir(repo):
+            parser = build_parser()
+
+            def render(fmt):
+                args = parser.parse_args([
+                    "--trace-dir", str(store.base_dir), "review", "--commits", "main..HEAD",
+                    "--strict-links", "--format", fmt,
+                ])
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(cmd_review(args), 0, out.getvalue())
+                return out.getvalue()
+
+            payload = json.loads(render("json"))
+            self.assertEqual(payload["sessions"], [{"session_id": "sess-A", "link": "branch"}])
+            self.assertEqual(payload["unknown_trailer_sessions"],
+                             [{"session_id": sid, "commits": [head]} for sid in ids])
+            evidence = next(f for f in payload["findings"] if f["name"] == "evidence")
+            self.assertEqual(evidence["facts"]["sessions"][0]["status"], "healthy", evidence)
+            self.assertEqual(evidence["status"], "partial")
+            text = render("text")
+            self.assertEqual(text.count("Unknown:"), 5)
+            self.assertIn("+2 more", text.split("Evidence:")[0])
+            section = render("markdown").split("**Unknown trailer sessions**", 1)[1].split("\n\n", 2)[1]
+            self.assertIn("- `sess-B`: ", section)
+            self.assertIn("+2 more", section)
+            for preview in (text, section):
+                self.assertNotIn("missing-4", preview)
+                self.assertNotIn("missing-5", preview)
+
     def test_multi_commit_merge_with_strong_links_only_never_weak(self):
         repo = _init_repo(self.root / "multi_repo")
         (repo / "base.py").write_text("b = 0\n", encoding="utf-8")
@@ -1045,11 +1226,10 @@ class ReviewAndBlameIntegrationTests(unittest.TestCase):
                     self.assertIn("unknown_trailer_sessions", ev["facts"])
 
             # Verify prefix `abcdef` is also treated as unknown against the store holding `abcdef123456`.
-            known, unknowns, covered = resolve_commit_trailers(
+            known, unknowns = resolve_commit_trailers(
                 store, commits="main..HEAD", cwd=repo
             )
-            self.assertEqual(known, [])
-            self.assertFalse(covered)
+            self.assertEqual(known, {})
             self.assertIn("abcdef", [u.session_id for u in unknowns])
 
             # Verify pr-comment --review --dry-run and MCP _tool_review carry unknown trailers.

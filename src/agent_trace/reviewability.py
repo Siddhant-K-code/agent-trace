@@ -2882,62 +2882,6 @@ class _LinkContext:
         return 1, "file_overlap_unverified"
 
 
-def _trailer_written_files(
-    store: TraceStore,
-    session_id: str,
-    changed_files: Sequence[str] | None,
-    cwd: str | Path,
-) -> frozenset[str] | None:
-    """Return the subset of *changed_files* written by a trailer-linked session.
-
-    Computed without the PR time window or branch filter so cross-branch or
-    cherry-picked sessions linked by commit trailer are not falsely reported
-    under ``pr_files_not_written``.
-    """
-    if changed_files is None:
-        return None
-    events = _session_events(store, session_id)
-    if not events:
-        return frozenset()
-    working_dir = ""
-    try:
-        meta = store.load_meta(session_id)
-        attribution = usable_object(meta.attribution)
-        raw_wd = attribution.get("working_dir")
-        if isinstance(raw_wd, str):
-            working_dir = raw_wd
-    except (OSError, ValueError, TypeError):
-        pass
-    eff_cwd = _session_cwd(events) or working_dir
-    checkout = _checkout_for(changed_files, cwd)
-    roots = [r for r in (checkout.root, *(wt for wt, _ in checkout.worktrees)) if r]
-    changed_set = set(changed_files)
-    cwd_in_known_root = bool(eff_cwd) and any(
-        _inside(_real(eff_cwd), _real(root)) for root in roots if _real(eff_cwd) and _real(root)
-    )
-    matched: set[str] = set()
-    for raw in _written_paths(events):
-        if _is_absolute(raw):
-            abs_path = raw
-        elif eff_cwd and cwd_in_known_root:
-            abs_path = os.path.normpath(os.path.join(eff_cwd, raw))
-        else:
-            abs_path = ""
-        if abs_path:
-            for root in roots:
-                rel = _repo_path(abs_path, root)
-                if rel and rel in changed_set:
-                    matched.add(rel)
-                    break
-        else:
-            rel = raw.replace("\\", "/")
-            while rel.startswith("./"):
-                rel = rel[2:]
-            if rel in changed_set:
-                matched.add(rel)
-    return frozenset(matched)
-
-
 def link_sessions(
     store: TraceStore,
     requested: Iterable[str] = (),
@@ -2954,7 +2898,7 @@ def link_sessions(
     When given, a link by branch or by time is checked against them (see
     :func:`link_by_changed_files`). With no *branch*, the current branch is
     used for both steps. When *commits* is not ``None``, reviewed commits are
-    also inspected for ``Agent-Strace-Session`` trailers; known IDs link as
+    also inspected for ``Agent-Strace-Session`` trailers. Matching writes link as
     ``commit_trailer`` and unknown or malformed values are appended to
     *unknown_trailers* without being linked.
     """
@@ -2969,50 +2913,27 @@ def link_sessions(
                 linked.append(LinkedSession(session_id, "explicit"))
         return linked
 
-    known_ids: list[str] = []
-    all_covered = False
+    trailers: dict[str, frozenset[str]] = {}
     if commits is not None:
-        known_ids, found_unknown, all_covered = resolve_commit_trailers(
-            store, commits=commits or "", changed_files=changed_files, cwd=cwd,
+        trailers, found_unknown = resolve_commit_trailers(
+            store, commits=commits, changed_files=changed_files, cwd=cwd,
         )
-        if unknown_trailers is not None and found_unknown:
+        if unknown_trailers is not None:
             unknown_trailers.extend(found_unknown)
-
-    if known_ids:
-        trailer_linked = [
-            LinkedSession(
-                sid,
-                _TRAILER_LINK,
-                _trailer_written_files(store, sid, changed_files, cwd),
-            )
-            for sid in known_ids
-        ]
-        if all_covered:
-            return trailer_linked
-        known_set = set(known_ids)
-        if store.list_sessions():
-            branch = branch or current_branch()
-            ids, link = select_sessions_with_link(store, branch=branch)
-            base_linked = [LinkedSession(session_id, link) for session_id in ids]
-            base_linked = link_by_changed_files(
-                store, base_linked, changed_files, branch=branch, cwd=cwd,
-            )
-            return [
-                *trailer_linked,
-                *(
-                    item
-                    for item in base_linked
-                    if item.link in _STRONG_LINKS and item.session_id not in known_set
-                ),
-            ]
-        return trailer_linked
 
     if not store.list_sessions():
         return []
     branch = branch or current_branch()
     ids, link = select_sessions_with_link(store, branch=branch)
     linked = [LinkedSession(session_id, link) for session_id in ids]
-    return link_by_changed_files(store, linked, changed_files, branch=branch, cwd=cwd)
+    base = link_by_changed_files(store, linked, changed_files, branch=branch, cwd=cwd)
+    if not trailers:
+        return base
+    # Even a fully trailered range must retain independent strong evidence.
+    return [
+        *(LinkedSession(sid, _TRAILER_LINK, files) for sid, files in trailers.items()),
+        *(item for item in base if item.link in _STRONG_LINKS and item.session_id not in trailers),
+    ]
 
 
 def strict_link_split(
@@ -3695,8 +3616,10 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
     for linked in report.refused:
         label = LINK_LABELS.get(linked.link, linked.link)
         w(f"{s.red('Refused:')}   {inert(linked.session_id)} ({inert(label)}; --strict-links)\n")
-    for unknown in report.unknown_trailer_sessions:
+    for unknown in report.unknown_trailer_sessions[:_PATH_PREVIEW]:
         w(f"Unknown:   {s.dim(inert(unknown.session_id))} (unknown Agent-Strace-Session trailer, not linked)\n")
+    if len(report.unknown_trailer_sessions) > _PATH_PREVIEW:
+        w(f"           +{len(report.unknown_trailer_sessions) - _PATH_PREVIEW} more\n")
     w(f"Evidence:  {report.evidence}\n")
     w(f"Threshold: {report.threshold.describe().replace('`', '')} ({report.threshold.source})\n\n")
     if detail and not headline:
@@ -3918,7 +3841,7 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
         lines.append("")
     if report.unknown_trailer_sessions:
         lines.extend(["**Unknown trailer sessions**", ""])
-        for unknown in report.unknown_trailer_sessions:
+        for unknown in report.unknown_trailer_sessions[:_PATH_PREVIEW]:
             shas = ", ".join(_code_span(sha[:12]) for sha in unknown.commits[:_PATH_PREVIEW])
             more = (
                 f" (+{len(unknown.commits) - _PATH_PREVIEW} more)"
@@ -3927,10 +3850,12 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
             )
             where = f" in {shas}{more}" if shas else ""
             lines.append(
-                f"- {_code_span(unknown.session_id)} — "
+                f"- {_code_span(unknown.session_id)}: "
                 f"{_markdown_line('unknown Agent-Strace-Session trailer (not trusted, not linked)')}"
                 f"{where}"
             )
+        if len(report.unknown_trailer_sessions) > _PATH_PREVIEW:
+            lines.append(f"- +{len(report.unknown_trailer_sessions) - _PATH_PREVIEW} more")
         lines.append("")
     if report.checkpoint_signatures:
         lines.extend(_signature_lines(report.checkpoint_signatures))

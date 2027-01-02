@@ -10,7 +10,7 @@ The hook never rewrites existing commits (amends, merges, squashes, rebases,
 cherry-picks, and reverts are skipped) and never blocks a commit when reading
 trace data or writing trailers fails.
 
-``agent-strace review`` resolves known ``Agent-Strace-Session`` trailers as
+``agent-strace review`` checks local writes before accepting ``Agent-Strace-Session`` trailers as
 strong ``commit_trailer`` links and reports unknown or malformed trailers
 without trusting or linking them.
 
@@ -21,13 +21,12 @@ from __future__ import annotations
 
 import os
 import re
-import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .external_evidence import MAX_COMMITS, final_trailer_block
+from .external_evidence import MAX_COMMITS, _git, final_trailer_block
 from .fileutil import has_untrusted_symlink, write_atomic
 from .models import EventType, SessionMeta, usable_object, usable_text, usable_time
 from .session_paths import session_cwd
@@ -46,10 +45,6 @@ HOOK_NAME = "prepare-commit-msg"
 HOOK_MARKER = "# agent-strace:git-trailer"
 CHAINED_SUFFIX = ".pre-agent-strace"
 _MAX_LINK_SCAN = 200
-_GIT_TIMEOUT = 10.0
-
-# Git environment variables that redirect repository/index discovery.
-_GIT_REPO_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX")
 
 # Commit sources where the commit already exists or is a merge/squash.
 _SKIP_SOURCES = frozenset({"commit", "merge", "squash"})
@@ -67,6 +62,11 @@ _HOOK_SCRIPT = (
     'if [ -x "$chained" ]; then\n'
     '    "$chained" "$@" || exit $?\n'
     "fi\n"
+    'case "$2" in commit|merge|squash) exit 0 ;; esac\n'
+    'git_dir=$(git rev-parse --absolute-git-dir) || exit 0\n'
+    f"for state in {' '.join(_REPLAY_STATE_MARKERS)}; do\n"
+    '    if [ -e "$git_dir/$state" ]; then exit 0; fi\n'
+    "done\n"
     'if [ -n "${AGENT_STRACE_BIN:-}" ]; then\n'
     '    "${AGENT_STRACE_BIN}" hook prepare-commit-msg "$@" || true\n'
     "elif command -v agent-strace >/dev/null 2>&1; then\n"
@@ -77,6 +77,10 @@ _HOOK_SCRIPT = (
 
 class GitTrailerError(Exception):
     """Installing or resolving the git trailer hook failed."""
+
+
+class _OutsideRepository(GitTrailerError):
+    """Git could not identify the current worktree."""
 
 
 @dataclass(frozen=True)
@@ -106,7 +110,7 @@ class GitTrailerStatus:
 
 @dataclass(frozen=True)
 class UnknownTrailerSession:
-    """An ``Agent-Strace-Session`` trailer that did not match any local session."""
+    """A trailer without a matching local write in the named commit."""
 
     session_id: str
     commits: tuple[str, ...]
@@ -119,55 +123,6 @@ class UnknownTrailerSession:
 
 
 # ---------------------------------------------------------------------------
-# Git subprocess helper (Popen only — immune to subprocess.run test patches)
-# ---------------------------------------------------------------------------
-
-def _git_env(*, clean_env: bool) -> dict[str, str] | None:
-    if not clean_env:
-        return None
-    env = dict(os.environ)
-    for key in _GIT_REPO_ENV:
-        env.pop(key, None)
-    return env
-
-
-def _run_git(
-    args: Sequence[str],
-    *,
-    cwd: str | Path | None = None,
-    clean_env: bool = True,
-    timeout: float = _GIT_TIMEOUT,
-) -> tuple[int, str]:
-    """Run ``git`` via ``subprocess.Popen`` and return ``(returncode, stdout)``."""
-    cmd = ["git", *args]
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(cwd) if cwd is not None else None,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=_git_env(clean_env=clean_env),
-            encoding="utf-8",
-            errors="surrogateescape",
-        )
-    except OSError:
-        return 127, ""
-    try:
-        stdout, _ = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        try:
-            proc.communicate(timeout=2.0)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-        return 124, ""
-    except OSError:
-        return 127, ""
-    return proc.returncode if proc.returncode is not None else 1, stdout or ""
-
-
-# ---------------------------------------------------------------------------
 # Hook installation and read-only verification
 # ---------------------------------------------------------------------------
 
@@ -177,34 +132,30 @@ def resolve_hooks_dir(cwd: str | Path = ".") -> tuple[Path, Path, str | None]:
     Raises :class:`GitTrailerError` when *cwd* is not inside a git repository
     or git cannot resolve the hooks directory.
     """
-    rc, top_out = _run_git(["rev-parse", "--show-toplevel"], cwd=cwd, clean_env=True)
-    top_text = top_out.strip()
-    if rc != 0 or not top_text:
-        raise GitTrailerError("Not inside a git repository.")
-    toplevel = Path(top_text)
-
-    rc_cfg, cfg_out = _run_git(
-        ["config", "--path", "--get", "core.hooksPath"],
-        cwd=toplevel,
-        clean_env=True,
-    )
-    configured = cfg_out.strip() if rc_cfg == 0 and cfg_out.strip() else None
-    if configured is not None:
-        raw_path = Path(configured)
-        hooks_dir = raw_path if raw_path.is_absolute() else toplevel / raw_path
-        return toplevel, hooks_dir, configured
-
-    rc_hooks, hooks_out = _run_git(
-        ["rev-parse", "--git-path", "hooks"],
-        cwd=toplevel,
-        clean_env=True,
-    )
-    hooks_text = hooks_out.strip()
-    if rc_hooks != 0 or not hooks_text:
+    top = _git(["rev-parse", "--show-toplevel"], cwd, clean_repo=True)
+    if not top:
+        raise _OutsideRepository("Not inside a git repository.")
+    toplevel = Path(top.rstrip("\n"))
+    config = _git(["config", "--show-scope", "--path", "--get", "core.hooksPath"],
+                  toplevel, clean_repo=True)
+    paths = _git(["rev-parse", "--path-format=absolute", "--git-common-dir", "--git-path", "hooks"],
+                 toplevel, clean_repo=True)
+    if not paths or len(paths.splitlines()) != 2:
         raise GitTrailerError("Could not resolve git hooks directory.")
-    raw_hooks = Path(hooks_text)
-    hooks_dir = raw_hooks if raw_hooks.is_absolute() else toplevel / raw_hooks
-    return toplevel, hooks_dir, None
+    common, hooks_dir = map(Path, paths.splitlines())
+    # Linked worktrees share the common Git directory, which can be
+    # outside this checkout. Never move a hook manager's working files.
+    manual = 'Add this line to your own prepare-commit-msg hook manually: agent-strace hook prepare-commit-msg "$@"'
+    scope, _, configured = (config or "").rstrip("\n").partition("\t")
+    if not config and hooks_dir != common / "hooks":
+        raise GitTrailerError(f"Cannot determine core.hooksPath scope. {manual}")
+    if config and scope not in {"local", "worktree"}:
+        raise GitTrailerError(f"Refusing {scope} core.hooksPath. {manual}")
+    resolved = hooks_dir.resolve()
+    if not resolved.is_relative_to(common.resolve()):
+        location = "in the working tree" if resolved.is_relative_to(toplevel.resolve()) else "outside the repository"
+        raise GitTrailerError(f"Refusing hooks directory {location}: {hooks_dir}. {manual}")
+    return toplevel, hooks_dir, configured or None
 
 
 def _is_executable(path: Path) -> bool:
@@ -216,30 +167,9 @@ def _is_executable(path: Path) -> bool:
         return False
 
 
-def _is_tracked_in_repo(path: Path, toplevel: Path) -> str | None:
-    """Return the repo-relative POSIX path when *path* is tracked by git, else None."""
-    real_top = real_path(str(toplevel))
-    real_target = real_path(str(path))
-    if not real_top or not real_target:
-        return None
-    try:
-        common = os.path.commonpath([real_target, real_top])
-    except ValueError:
-        return None
-    if os.path.normcase(common) != os.path.normcase(real_top):
-        return None
-    rel = os.path.relpath(real_target, real_top).replace(os.sep, "/")
-    if rel == "." or rel.startswith("../"):
-        return None
-    rc, out = _run_git(["ls-files", "--cached", "--", rel], cwd=toplevel, clean_env=True)
-    if rc == 0 and out.strip():
-        return rel
-    return None
-
-
 def install_git_trailer_hook(cwd: str | Path = ".") -> HookInstallResult:
     """Install or update the opt-in ``prepare-commit-msg`` git hook in *cwd*."""
-    toplevel, hooks_dir, configured = resolve_hooks_dir(cwd)
+    _, hooks_dir, configured = resolve_hooks_dir(cwd)
     resolved_dir = hooks_dir.resolve()
     if has_untrusted_symlink(resolved_dir):
         raise GitTrailerError(f"Refusing to write into an untrusted symlinked directory: {hooks_dir}")
@@ -291,14 +221,6 @@ def install_git_trailer_hook(cwd: str | Path = ".") -> HookInstallResult:
                 "Remove or merge it manually before running `agent-strace setup --git-trailer`."
             )
 
-        tracked_rel = _is_tracked_in_repo(hook_path, toplevel)
-        if tracked_rel is not None:
-            raise GitTrailerError(
-                f"Existing {HOOK_NAME} hook is tracked by git ({tracked_rel}); refusing to rename it. "
-                'Add `agent-strace hook prepare-commit-msg "$@"` to your tracked hook manually, '
-                "or untrack the hook before re-running `agent-strace setup --git-trailer`."
-            )
-
         os.replace(hook_path, chained_path)
         try:
             write_atomic(hook_path, _HOOK_SCRIPT, mode=0o755)
@@ -332,15 +254,15 @@ def verify_git_trailer_hook(cwd: str | Path = ".") -> GitTrailerStatus:
     """Inspect whether the git trailer hook is installed in *cwd* without writing."""
     try:
         _, hooks_dir, configured = resolve_hooks_dir(cwd)
-    except GitTrailerError:
+    except GitTrailerError as exc:
         return GitTrailerStatus(
-            in_repo=False,
+            in_repo=not isinstance(exc, _OutsideRepository),
             installed=False,
             hook_path=None,
             chained_path=None,
             hooks_path_configured=None,
             executable=False,
-            reason="outside a git repository",
+            reason=str(exc),
         )
 
     resolved_dir = hooks_dir.resolve()
@@ -669,17 +591,12 @@ def prepare_commit_msg(
     if not msg_path.is_file():
         return []
 
-    rc_top, top_out = _run_git(["rev-parse", "--show-toplevel"], cwd=cwd, clean_env=False)
-    top_text = top_out.strip()
-    if rc_top != 0 or not top_text:
+    top = _git(["rev-parse", "--show-toplevel"], cwd)
+    git_dir_text = _git(["rev-parse", "--absolute-git-dir"], cwd)
+    if not top or not git_dir_text:
         return []
-    worktree_root = Path(top_text)
-
-    rc_gd, gd_out = _run_git(["rev-parse", "--absolute-git-dir"], cwd=cwd, clean_env=False)
-    gd_text = gd_out.strip()
-    if rc_gd != 0 or not gd_text:
-        return []
-    git_dir = Path(gd_text)
+    worktree_root = Path(top.rstrip("\n"))
+    git_dir = Path(git_dir_text.rstrip("\n"))
 
     for marker in _REPLAY_STATE_MARKERS:
         if (git_dir / marker).exists():
@@ -696,129 +613,66 @@ def prepare_commit_msg(
         if first_line.startswith('Revert "'):
             return []
 
-    rc_diff, diff_out = _run_git(
+    # Keep Git's temporary GIT_INDEX_FILE, in particular for git commit -a.
+    diff_out = _git(
         ["diff", "--cached", "--name-only", "--no-renames", "--no-ext-diff", "-z", "--"],
-        cwd=worktree_root,
-        clean_env=False,
+        worktree_root,
     )
-    if rc_diff != 0 or not diff_out:
+    if not diff_out:
         return []
     staged = {entry for entry in diff_out.split("\x00") if entry}
     if not staged:
         return []
 
-    raw_store = (
-        trace_dir
-        if trace_dir is not None
-        else (os.environ.get(TRACE_DIR_ENV) or DEFAULT_TRACE_DIR)
-    )
-    store_path = Path(raw_store)
-    if not store_path.is_absolute():
-        store_path = worktree_root / store_path
-    if not store_path.is_dir():
-        return []
-
-    try:
-        store = TraceStore(store_path, read_only=True)
-    except Exception:
-        return []
-
-    try:
-        listed_metas = store.list_sessions()
-    except Exception:
-        listed_metas = []
-
-    parent_map: dict[str, list[SessionMeta]] = {}
-    for meta in listed_metas:
-        parent_id = usable_text(meta.parent_session_id)
-        if parent_id:
-            parent_map.setdefault(parent_id, []).append(meta)
-
-    candidate_ids: list[str] = []
-    seen_candidates: set[str] = set()
-    for sid in _marker_candidates(store):
-        if sid not in seen_candidates:
-            seen_candidates.add(sid)
-            candidate_ids.append(sid)
-    for meta in listed_metas[:_MAX_LINK_SCAN]:
-        if meta.ended_at is None and meta.session_id not in seen_candidates:
-            seen_candidates.add(meta.session_id)
-            candidate_ids.append(meta.session_id)
-        if len(candidate_ids) >= _MAX_LINK_SCAN:
-            break
-    candidate_ids = candidate_ids[:_MAX_LINK_SCAN]
-    if not candidate_ids:
-        return []
-
     worktree_real = real_path(str(worktree_root))
     if not worktree_real:
         return []
+    explicit = trace_dir if trace_dir is not None else os.environ.get(TRACE_DIR_ENV)
+    if explicit:
+        stores = {worktree_root / explicit}
+    else:
+        # Agent hooks record relative to the agent's working directory.
+        # Check only ancestors of staged files, never scan the whole tree.
+        stores = {
+            worktree_root / parent / DEFAULT_TRACE_DIR
+            for name in staged for parent in Path(name).parents
+        }
 
     matched: dict[str, float] = {}
+    for path in stores:
+        if not path.is_dir() or (not explicit and not _path_inside_worktree(str(path), worktree_real)):
+            continue
+        try:
+            store = TraceStore(path, read_only=True)
+            _match_active_sessions(store, worktree_real, staged, matched)
+        except (OSError, ValueError):
+            continue
+    if not matched:
+        return []
+    ordered_ids = sorted(matched, key=lambda sid: (matched[sid], sid))
+    comment_char = _git(["config", "--get", "core.commentChar"], worktree_root)
+    return append_session_trailers(msg_path, ordered_ids, comment_char=(comment_char or "").strip() or "#")
+
+
+def _match_active_sessions(
+    store: TraceStore, worktree_real: str, staged: set[str], matched: dict[str, float],
+) -> None:
+    # A missing end event alone cannot distinguish a live session from a crash.
+    candidate_ids = _marker_candidates(store)[:_MAX_LINK_SCAN]
+    if not candidate_ids:
+        return
+    parent_map = _children_by_parent(store)
     for sid in candidate_ids:
         try:
             meta = store.load_meta(sid)
-        except Exception:
-            continue
-        if meta.ended_at is not None:
-            continue
-
-        attribution = usable_object(meta.attribution)
-        working_dir = attribution.get("working_dir")
-        if not isinstance(working_dir, str):
-            working_dir = ""
-        if working_dir and not _path_inside_worktree(working_dir, worktree_real):
-            continue
-
-        try:
             events = store.load_events(sid)
-        except Exception:
+        except (OSError, ValueError, TypeError):
             continue
-
-        if _session_ended_in_events(events):
+        if meta.ended_at is not None or _session_ended_in_events(events):
             continue
-
-        ev_cwd = session_cwd(events)
-        if ev_cwd and not _path_inside_worktree(ev_cwd, worktree_real):
-            continue
-        eff_cwd = ev_cwd or working_dir
-        if not eff_cwd:
-            continue
-
-        try:
-            written = _session_repo_writes(events, eff_cwd, worktree_real)
-        except Exception:
-            written = set()
-
-        # Fold in writes from subagent sessions belonging to this worktree.
-        queue = list(parent_map.get(sid, ()))
-        visited_children = {sid}
-        while queue:
-            child_meta = queue.pop(0)
-            cid = child_meta.session_id
-            if cid in visited_children:
-                continue
-            visited_children.add(cid)
-            queue.extend(parent_map.get(cid, ()))
-            try:
-                child_attr = usable_object(child_meta.attribution)
-                child_wd = child_attr.get("working_dir")
-                if not isinstance(child_wd, str):
-                    child_wd = ""
-                if child_wd and not _path_inside_worktree(child_wd, worktree_real):
-                    continue
-                child_events = store.load_events(cid)
-                child_ev_cwd = session_cwd(child_events)
-                if child_ev_cwd and not _path_inside_worktree(child_ev_cwd, worktree_real):
-                    continue
-                child_cwd = child_ev_cwd or child_wd or eff_cwd
-                written.update(_session_repo_writes(child_events, child_cwd, worktree_real))
-            except Exception:
-                continue
-
+        written = _tree_writes(store, meta, events, parent_map, worktree_real)
         if not (written & staged):
             continue
-
         target_meta = _resolve_root_session(store, meta)
         if target_meta is None or target_meta.ended_at is not None:
             continue
@@ -831,18 +685,43 @@ def prepare_commit_msg(
         if target_id not in matched or started < matched[target_id]:
             matched[target_id] = started
 
-    if not matched:
-        return []
 
-    ordered_ids = [sid for sid, _ in sorted(matched.items(), key=lambda item: (item[1], item[0]))]
+def _children_by_parent(store: TraceStore) -> dict[str, list[SessionMeta]]:
+    parent_map: dict[str, list[SessionMeta]] = {}
+    for meta in store.list_sessions():
+        parent_id = usable_text(meta.parent_session_id)
+        if parent_id:
+            parent_map.setdefault(parent_id, []).append(meta)
 
-    rc_cc, cc_out = _run_git(
-        ["config", "--get", "core.commentChar"],
-        cwd=worktree_root,
-        clean_env=False,
-    )
-    comment_char = cc_out.strip() if rc_cc == 0 and cc_out.strip() else "#"
-    return append_session_trailers(msg_path, ordered_ids, comment_char=comment_char)
+    return parent_map
+
+
+def _tree_writes(
+    store: TraceStore, meta: SessionMeta, events: list[Any],
+    parent_map: dict[str, list[SessionMeta]], root: str,
+) -> set[str]:
+    """Use the same worktree and subagent rules for writing and checking a trailer."""
+    from .reviewability import _session_events
+
+    written: set[str] = set()
+    queue = [(meta, events, "")]
+    seen: set[str] = set()
+    while queue:
+        current, stream, inherited = queue.pop()
+        if current.session_id in seen:
+            continue
+        seen.add(current.session_id)
+        working_dir = usable_text(usable_object(current.attribution).get("working_dir"))
+        ev_cwd = session_cwd(stream)
+        if any(path and not _path_inside_worktree(path, root) for path in (working_dir, ev_cwd)):
+            continue
+        directory = ev_cwd or working_dir or inherited
+        if not directory:
+            continue
+        written.update(_session_repo_writes(stream, directory, root))
+        for child in parent_map.get(current.session_id, ()):
+            queue.append((child, _session_events(store, child.session_id), directory))
+    return written
 
 
 # ---------------------------------------------------------------------------
@@ -946,24 +825,14 @@ def _read_commit_messages(
             spec = "HEAD"
             max_count = 1
 
-    rc, out = _run_git(
-        ["log", "--reverse", f"--max-count={max_count}", "--format=%x1e%H%x00%B", spec, "--"],
-        cwd=cwd,
-        clean_env=True,
+    # NUL separates fields so a record separator in prose cannot invent a commit.
+    out = _git(
+        ["log", "--reverse", "-z", f"--max-count={max_count}", "--format=%H%x00%B",
+         "--end-of-options", spec, "--"],
+        cwd, clean_repo=True,
     )
-    if rc != 0 or not out:
-        return []
-
-    records: list[tuple[str, str]] = []
-    for chunk in out.split("\x1e"):
-        if not chunk:
-            continue
-        sha, sep, body = chunk.partition("\x00")
-        sha = sha.strip()
-        if not sep or not sha:
-            continue
-        records.append((sha, body))
-    return records
+    fields = (out or "").split("\x00")
+    return list(zip(fields[::2], fields[1::2]))
 
 
 def resolve_commit_trailers(
@@ -972,55 +841,49 @@ def resolve_commit_trailers(
     commits: str = "",
     changed_files: Sequence[str] | None = None,
     cwd: str | Path = ".",
-) -> tuple[list[str], tuple[UnknownTrailerSession, ...], bool]:
-    """Resolve ``Agent-Strace-Session`` trailers in the reviewed commits.
+) -> tuple[dict[str, frozenset[str]], tuple[UnknownTrailerSession, ...]]:
+    """Check each trailer against that commit's paths, never the whole PR diff."""
+    from .reviewability import _checkout_for, _session_events
 
-    Returns ``(known_ids, unknown_trailers, all_commits_covered)``.
-
-    *known_ids* contains exact matches in *store* (no prefix matching).
-    *unknown_trailers* contains missing or malformed trailer values grouped by
-    value with the commit SHAs where they appeared. *all_commits_covered* is
-    True when at least one commit was read and every commit had at least one
-    known trailer session.
-    """
     records = _read_commit_messages(commits=commits, changed_files=changed_files, cwd=cwd)
-    if not records:
-        return [], (), False
-
-    known_ids: list[str] = []
-    seen_known: set[str] = set()
-    unknown_commits: dict[str, list[str]] = {}
-    all_covered = True
-
+    writes: dict[str, frozenset[str]] = {}
+    linked: dict[str, frozenset[str]] = {}
+    unknown: dict[str, list[str]] = {}
+    roots: set[str] = set()
+    children = None
     for sha, message in records:
         valid_ids, malformed = extract_session_trailers(message)
-        commit_has_known = False
+        paths = None
         for sid in valid_ids:
-            try:
-                exists = store.session_exists(sid)
-            except (ValueError, OSError):
-                exists = False
-            if exists:
-                commit_has_known = True
-                if sid not in seen_known:
-                    seen_known.add(sid)
-                    known_ids.append(sid)
+            if sid not in writes:
+                try:
+                    meta = store.load_meta(sid)
+                except (OSError, ValueError, TypeError):
+                    writes[sid] = frozenset()
+                else:
+                    if children is None:
+                        checkout = _checkout_for(changed_files or (), cwd)
+                        roots = {checkout.root, *(wt for wt, _ in checkout.worktrees)}
+                        children = _children_by_parent(store)
+                    events = _session_events(store, sid)
+                    writes[sid] = frozenset(
+                        path for root in roots if root
+                        for path in _tree_writes(store, meta, events, children, root)
+                    )
+            if writes[sid] and paths is None:
+                names = _git(
+                    ["show", "--format=", "--name-only", "--no-renames", "--diff-merges=first-parent",
+                     "-z", sha, "--"], cwd, clean_repo=True,
+                )
+                paths = set((names or "").split("\x00"))
+            if paths and not writes[sid].isdisjoint(paths):
+                linked[sid] = writes[sid]
             else:
-                shas = unknown_commits.setdefault(sid, [])
-                if sha not in shas:
-                    shas.append(sha)
+                unknown.setdefault(sid, []).append(sha)
         for bad in malformed:
-            shas = unknown_commits.setdefault(bad, [])
-            if sha not in shas:
-                shas.append(sha)
-        if not commit_has_known:
-            all_covered = False
+            unknown.setdefault(bad, []).append(sha)
 
-    unknown_trailers = tuple(
-        UnknownTrailerSession(session_id=sid, commits=tuple(shas))
-        for sid, shas in unknown_commits.items()
-    )
-    return known_ids, unknown_trailers, all_covered
+    return linked, tuple(UnknownTrailerSession(sid, tuple(shas)) for sid, shas in unknown.items())
 
 
 __all__ = [
