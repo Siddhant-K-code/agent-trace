@@ -884,6 +884,7 @@ def _review_log(cwd: str, path: str, since_ts: float, rev: str | None = "HEAD") 
                 "-C",
                 cwd,
                 "log",
+                "--encoding=UTF-8",
                 rev,
                 f"--since={since}",
                 "--format=%H%x00%ct%x00%ae%x00%an%x00%s%x00%b%x1e",

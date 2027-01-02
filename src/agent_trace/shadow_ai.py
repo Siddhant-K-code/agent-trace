@@ -152,7 +152,7 @@ def _git(repo: Path, *args: str, since: str = "") -> str:
 
 
 def _git_log(repo: Path, since: str, fmt: str, extra: list[str] | None = None) -> list[str]:
-    args = ["log", f"--format={fmt}"]
+    args = ["log", "--encoding=UTF-8", f"--format={fmt}"]
     if since:
         args.append(f"--since={since}")
     if extra:

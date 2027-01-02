@@ -2837,7 +2837,8 @@ The hook reads the payload as UTF-8, whatever the locale. On Windows without
 so a non-ASCII file name or prompt was recorded as other characters or not at
 all. Under the C locale or in UTF-8 mode, they recorded bytes that are not
 UTF-8 as lone surrogates, such as `\udce9`; such a payload is now not recorded,
-as under a UTF-8 locale.
+as under a UTF-8 locale. Commands read the output of git as UTF-8 too, whatever
+the locale.
 
 A payload the hook cannot use is not recorded in any session: text that is not
 JSON, JSON that is not an object, bytes that are not valid UTF-8, JSON nested
