@@ -488,9 +488,37 @@ class TestSetupGlobal(_SetupTest):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             cli.build_parser().parse_args(["setup", "--disable-here", "--enable-here"])
 
+    def test_message_names_the_store_the_hooks_write(self):
+        code, _, err = self.setup_cmd("--global", "--cli", "codex")
+        self.assertEqual(code, 0, err)
+        self.assertIn("in the agent's working directory: an agent started in a subdirectory "
+                      "records there, not at the repository root.", err)
+        self.assertNotIn("each repository's", err)
+
+        # An agent started in a subdirectory records there, not at the root.
+        repo = self.make_repo()
+        sub = repo / "sub"
+        sub.mkdir()
+        payload = {"session_id": "aaaa0000-glob", "source": "startup", "cwd": str(sub)}
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
+                contextlib.redirect_stderr(io.StringIO()):
+            hook_main(["--provider", "codex", "--scope", "user", "session-start"])
+        self.assertTrue((sub / ".agent-traces" / "aaaa0000-glob").is_dir())
+        self.assertFalse((repo / ".agent-traces").exists())
+
 
 @unittest.skipUnless(GIT, "git is not installed")
 class TestHereFlags(_SetupTest):
+    def test_refuses_the_hook_options_it_would_ignore(self):
+        repo = self.make_repo()
+        for flag in ("--disable-here", "--enable-here"):
+            for other in ("--redact", "--no-redact", "--code-state"):
+                with self.subTest(flag=flag, other=other):
+                    self.assertEqual(self.setup_cmd(flag, other, cwd=repo),
+                                     (2, "", f"setup {flag} cannot be combined with {other}.\n"))
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.git(repo, "config", "--local", "--get", "agent-trace.enabled")
+
     def test_disable_and_enable_here(self):
         repo = self.make_repo()
         code, _, err = self.setup_cmd("--disable-here", cwd=repo)

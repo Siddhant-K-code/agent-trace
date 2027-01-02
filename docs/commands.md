@@ -210,7 +210,7 @@ Most of them never change a status. Each section says when one does.
 | `--cognitive-debt FILE` | JSON from `cognitive-debt --format json`. Reads `schema_version` 1 and `status`. `unknown` is unavailable, never a pass. |
 | `--cognitive-debt-mode report\|check` | `report` adds the result. `check` also fails unless the result is a pass (default: `report`). |
 | `--artifact-url URL` | https URL of the uploaded artifact. Without it, files are shown as not uploaded. |
-| `--commits RANGE` | Git revision range to read `Entire-Checkpoint`, `Agent-Logs-Url`, `Claude-Session`, `Amp-Thread-ID`, `Assisted-by`, `Generated-by` and `Made-with` trailers, agent co-authors, Copilot cloud agent and Google Jules authors, and aider name suffixes from |
+| `--commits RANGE` | Git revision range to read `Entire-Checkpoint`, `Agent-Logs-Url`, `Claude-Session`, `Amp-Thread-ID`, `Assisted-by`, `Generated-by` and `Made-with` trailers, agent co-authors, Copilot cloud agent authors, Google Jules authors and committers, and aider name suffixes from |
 | `--otel-logs FILE` | Claude Code OpenTelemetry logs export, OTLP JSON or JSON Lines, to read `safety_event` from |
 | `--agent-trace-records FILE` | [Agent Trace](git-ai-and-agent-trace.md) records to read line attribution from: one JSON record, a JSON array, or JSON Lines |
 | `--publish-note` | Write the findings to a git note on HEAD in `refs/notes/agent-strace`. Needs a session named on the command line or matched by branch. A branch match whose sessions wrote none of the pull request's files (`branch_unverified`) is refused: name the session. See [review notes](review.md#review-notes). |
@@ -736,8 +736,8 @@ Print or install hooks config for supported agent CLIs. `--cli claude` prints Cl
 | `--no-redact` | off | Disable automatic secret redaction in generated hook commands |
 | `--code-state` | off | Also record which code each test or check ran on. Adds `--code-state` to the hook that runs before a tool. See [Code state around checks](setup.md#code-state-around-checks). Not allowed with `--managed` or `--cli copilot-cloud`, and not applied where an agent-trace plugin registers the hooks |
 | `--global` | off | Install hooks for every agent, or the `--cli` agent, at user level with `hook --scope user`. They record only inside git repositories, skip repositories that are turned off or have their own agent-strace hooks, and drop an event another agent-strace hook for that agent just recorded. Merges into `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`) and `~/.cursor/hooks.json` (`CURSOR_CONFIG_DIR` is ignored) and backs each up once as `<name>.agent-strace.bak`; writes nothing if any file cannot be merged. Cannot be combined with `--managed`, `--cli copilot-cloud` or `--live`. See [Global setup](setup.md#global-setup) |
-| `--disable-here` | off | Turn global hooks off in the current git repository with `git config --local agent-trace.enabled false`. Outside a git repository, exits 1 and prints a `folders` rule to add instead. Also exits 1 when a rule that takes precedence keeps global hooks on. Cannot be combined with `--global`, `--cli`, `--verify` or `--managed` (exit 2) |
-| `--enable-here` | off | Remove `--disable-here` for the current git repository, setting `agent-trace.enabled` to `true` when a settings rule or global git config would still turn it off. Outside a git repository, exits 1. Cannot be combined with `--global`, `--cli`, `--verify` or `--managed` (exit 2) |
+| `--disable-here` | off | Turn global hooks off in the current git repository with `git config --local agent-trace.enabled false`. Outside a git repository, exits 1 and prints a `folders` rule to add instead. Also exits 1 when a rule that takes precedence keeps global hooks on. Cannot be combined with `--global`, `--cli`, `--verify`, `--managed`, `--redact`, `--no-redact` or `--code-state` (exit 2); earlier versions ignored the last three |
+| `--enable-here` | off | Remove `--disable-here` for the current git repository, setting `agent-trace.enabled` to `true` when a settings rule or global git config would still turn it off. Outside a git repository, exits 1. Cannot be combined with `--global`, `--cli`, `--verify`, `--managed`, `--redact`, `--no-redact` or `--code-state` (exit 2); earlier versions ignored the last three |
 | `--managed` | off | Print machine-wide hooks for Copilot CLI policy (`/etc/github-copilot/policy.d/agent-strace.json`, or `C:\ProgramData\GitHub\Copilot\policy.d\` on Windows) or a Claude Code managed settings drop-in (`managed-settings.d/agent-strace.json`), and print the target path on standard error. Writes nothing. Hooks run an absolute `agent-strace` path in exec form with `hook --metadata-only`. Requires `--cli copilot` or `--cli claude`; `--no-redact` is rejected. With `--verify`, read-only check of the installed managed files: root ownership and permissions (POSIX), one metadata-only hook per event, managed `disableAllHooks`, and the executable version; warns on user-level agent-trace hooks and an enabled agent-trace Copilot CLI plugin. `--live` works with `--cli claude` only. See [Platform-team install](platform-install.md) |
 | `--executable PATH` | `agent-strace` on `PATH` | With `--managed`, the absolute path the hooks run |
 
@@ -794,7 +794,7 @@ declares known gaps, so their sessions are at least `partial`.
 |---|---|
 | `--format text\|json` | Output format (default: `text`) |
 | `--tool-evidence` | List each tool call, its linked result or error, and whether the trace kept the reply |
-| `--commits RANGE` | Git revision range, such as `origin/main..HEAD`, to read `Entire-Checkpoint`, `Agent-Logs-Url`, `Claude-Session`, `Amp-Thread-ID`, `Assisted-by`, `Generated-by` and `Made-with` trailers, agent co-authors, Copilot cloud agent and Google Jules authors, and aider name suffixes from |
+| `--commits RANGE` | Git revision range, such as `origin/main..HEAD`, to read `Entire-Checkpoint`, `Agent-Logs-Url`, `Claude-Session`, `Amp-Thread-ID`, `Assisted-by`, `Generated-by` and `Made-with` trailers, agent co-authors, Copilot cloud agent authors, Google Jules authors and committers, and aider name suffixes from |
 | `--otel-logs FILE` | Claude Code OpenTelemetry logs export (OTLP JSON or JSON Lines) to read `safety_event` from |
 | `--agent-trace-records FILE` | [Agent Trace](git-ai-and-agent-trace.md) records (one record, a JSON array, or JSON Lines) to read line attribution from |
 
@@ -1016,7 +1016,7 @@ This mode skips import, storage and telemetry. Only this mode accepts
 produced, including unavailable measurements.
 Unreadable or invalid input exits 1. Conflicting import modes exit 2.
 
-`--discover` lists available sessions in `~/.claude/projects/` (`--claude-dir`), Copilot's `session-state/<id>/events.jsonl` files (`--copilot-dir`, default `$COPILOT_HOME` or `~/.copilot`) and Codex rollouts under `sessions/` and `archived_sessions/` (`--codex-dir`, default `$CODEX_HOME` or `~/.codex`). It reads only each Copilot and Codex file's first line, lists the session's working directory and path, and leaves out Codex Guardian review threads. It lists only regular files, or symlinks to them, and skips entries it cannot read, such as a broken symlink. For a Claude Code session it lists the start of the session ID, the size and the project directory. It does not list Amp threads: export one with `amp threads export`. When it finds no session, it prints `No Claude Code, GitHub Copilot or Codex sessions found.` and exits 1. The imported session starts with a `session_start` event, which holds the `cwd` when the log records a working directory.
+`--discover` lists available sessions in `~/.claude/projects/` (`--claude-dir`), Copilot's `session-state/<id>/events.jsonl` files (`--copilot-dir`, default `$COPILOT_HOME` or `~/.copilot`) and Codex rollouts under `sessions/` and `archived_sessions/` (`--codex-dir`, default `$CODEX_HOME` or `~/.codex`). It reads only each Copilot and Codex file's first line, lists the session's working directory and path, and leaves out Codex Guardian review threads. It lists only regular files, or symlinks to them, and skips entries it cannot read, such as a broken symlink. For a Claude Code session it lists the first 12 characters of the session ID, as the Copilot and Codex lines do, the size and the path of the `.jsonl` file. Earlier versions listed a project directory guessed from the folder name, which was wrong for a path with a `-` in it, and no file path. It does not list Amp threads: export one with `amp threads export`. When it finds no session, it prints `No Claude Code, GitHub Copilot or Codex sessions found.` and exits 1. `--discover` cannot be combined with a path, `--enrich` or `--with-text` (exit 2); earlier versions ignored them. The imported session starts with a `session_start` event, which holds the `cwd` when the log records a working directory.
 
 A file whose first character is `[` and that parses as a Claude Code Action
 execution file is read as one, whatever it is called; see
@@ -1093,9 +1093,20 @@ These errors print one line to stderr, exit 1 and write nothing:
   an `aw_session.jsonl` file has a missing, invalid or unsupported
   `session.format` header (see [The header](gh-aw.md#the-header)) or an
   invalid `session.checkpoint` (see [The checkpoint](gh-aw.md#the-checkpoint)).
-- `--with-text needs --enrich`: `--with-text` was given without `--enrich`.
 
 With no path and no mode, `import` prints its usage lines and exits 1.
+
+Flags that cannot work together are usage errors: `import` prints one line
+to stderr, exits 2 and writes nothing. `import: --with-text needs --enrich`
+is one; earlier versions exited 1 for it.
+
+Exit codes of `import`, other than `--entire` (see [Entire checkpoints](#entire-checkpoints)):
+
+| Code | Meaning |
+|---|---|
+| `0` | The session was imported or enriched, or was already imported; `--discover` listed a session; or `--grade-firewall` printed a report |
+| `1` | No path and no mode, or `--enrich` with no path; a log that is missing, cannot be read, imported or enriched; `--discover` found no session; or `--grade-firewall` input that cannot be read or is invalid |
+| `2` | Flags that cannot work together: `--with-text` without `--enrich`; `--discover` with a path, `--enrich` or `--with-text`; `--claude-action` with a path or another mode; `--commits` without `--entire`; `--format` without `--grade-firewall`, or `--grade-firewall` with no path or another mode. Also a flag `import` does not know |
 
 For an `aw_session.jsonl` file, the summary also prints whether its
 checkpoint verified (`Checkpoint verified: sha256 a3632efd898f…, 721

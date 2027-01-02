@@ -128,8 +128,8 @@ class _Case(unittest.TestCase):
         return path
 
     def cli(self, path=None, **flags):
-        values = {"trace_dir": str(self.trace), "discover": False, "path": str(path),
-                  "enrich": False, "with_text": False}
+        values = {"trace_dir": str(self.trace), "discover": False,
+                  "path": None if path is None else str(path), "enrich": False, "with_text": False}
         values.update(flags)
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
@@ -752,12 +752,13 @@ class TestEnrich(_Case):
             (rollout, {"enrich": True}, "Codex hooks already record response text"),
             (transcript, {"enrich": True}, f"no session {DENIED_SID} in the store; "
                                            "import it without --enrich"),
-            (transcript, {"with_text": True}, "--with-text needs --enrich"),
         ):
             with self.subTest(message=message):
                 code, _, err = self.cli(path, **flags)
                 self.assertEqual(code, 1)
                 self.assertIn(message, err)
+        # A usage error, as --commits without --entire is.
+        self.assertEqual(self.cli(transcript, with_text=True), (2, "", "import: --with-text needs --enrich\n"))
 
         with self.assertRaises(ati.TranscriptImportError) as ctx:
             ati.enrich_session(self.store, transcript, session_id="other-session-01")

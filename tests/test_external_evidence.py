@@ -1111,5 +1111,28 @@ class TestActionPassthrough(unittest.TestCase):
         self.assertIn('fetch_mode="${REVIEW_FETCH_AGENT_REFS:-auto}"', script)
 
 
+class TestCommitsHelp(unittest.TestCase):
+    def test_names_every_source_read_from_the_commits(self):
+        import argparse
+
+        from agent_trace import external_evidence as ee
+
+        commands = next(
+            action for action in build_parser()._actions
+            if isinstance(action, argparse._SubParsersAction)
+        )
+        for command in ("health", "review", "pr-comment"):
+            with self.subTest(command=command):
+                commits = next(action for action in commands.choices[command]._actions
+                               if "--commits" in action.option_strings)
+                for source in (
+                    ee.ENTIRE_TRAILER, ee.COPILOT_TRAILER, ee.CLAUDE_SESSION_TRAILER,
+                    ee.AMP_THREAD_TRAILER, ee.ASSISTED_BY_TRAILER, ee.GENERATED_BY_TRAILER,
+                    ee.MADE_WITH_TRAILER, "agent co-authors", "Copilot cloud agent authors",
+                    "Google Jules authors and committers", '"(aider)" name suffix', "refs/notes/ai",
+                ):
+                    self.assertIn(source, commits.help)
+
+
 if __name__ == "__main__":
     unittest.main()
