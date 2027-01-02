@@ -1487,7 +1487,9 @@ stops `login` the same way: it saves nothing, and says the collector may
 have made a key.
 
 `login` then checks the key once with `GET /sessions`, and stops with the
-collector's answer if it is not `200`. Those are the only requests it makes.
+collector's answer if it is not `200`. These are the only requests to the
+collector. With an explicit endpoint, the CLI may also check for updates
+and send product telemetry, depending on your settings.
 For an `http` endpoint it uses no proxy, so `http_proxy` cannot send the key
 to another host in clear text. For `https` it uses the proxy settings, as the
 hooks do.
