@@ -2500,7 +2500,7 @@ artifact's lifetime, [save a copy during the run](#keeping-the-change-record).
 |---|---|
 | `schema`, `generated_by` | `agent-strace-change-record/v1`, and the `tool`, `version` and `command` that wrote the record |
 | `change` | forge, CI system, repository, pull or merge request ID and URL, source and target branch, head SHA, event and pipeline URL. Read from GitHub Actions, GitLab CI, Bitbucket Pipelines, Azure Pipelines or a Jenkins Gerrit Trigger job. The repository is named as its host names it: `owner/repo` on GitHub, the project path on GitLab, `workspace/repo` on Bitbucket, and on Azure Repos the path before `/_git/` in `BUILD_REPOSITORY_URI` (organization and project) and the repository name. A merge queue run names its pull request but no head SHA, because the queue tests a temporary merge commit. Its source branch is the pull request's head branch that review read to link sessions (see [merge queues](#merge-queues)). When review did not read it, because the API call failed or `--branch` was given, it is the queue's branch, and `limits` says so. A GitLab merge request from a fork is named in the target project, which owns its ID. The branches and head SHA come from the variables in [how sessions are linked](#how-sessions-are-linked), so they match what the review linked: an abbreviated Bitbucket head is expanded, and an Azure pull request build without `SYSTEM_PULLREQUEST_SOURCECOMMITID` names no head SHA rather than its merge commit. Outside CI, only the head SHA. |
-| `agent_involvement` | the linked branch, the evidence state and each linked session: how it was linked and whether that link is strong, where its evidence came from (`trace`, `review_note` or `entire_checkpoint`), the agent, start and end, `driven_by`, its [`tickets`](#tickets), and `source_trace_sha256`. A session from a review note gives the note's commit, match, event count and digests instead; one from Entire gives its checkpoint IDs. With [`--strict-links`](#strict-links), `strict_links` is `true` and `refused_sessions` lists each refused session and its link. |
+| `agent_involvement` | the linked branch, the evidence state and each linked session: how it was linked and whether that link is strong, where its evidence came from (`trace`, `review_note` or `entire_checkpoint`), the agent, its version and models, the digest of its [recorded setup](#setup-in-the-change-record), start and end, `driven_by`, its [`tickets`](#tickets), and `source_trace_sha256`. A session from a review note gives the note's commit, match, event count and digests instead; one from Entire gives its checkpoint IDs. With [`--strict-links`](#strict-links), `strict_links` is `true` and `refused_sessions` lists each refused session and its link. |
 | `evidence` | `request`, `scope`, `testing`, `human_oversight` and `evidence_health`, each from one review finding: its `finding` name, the `question` it answers, such as `Was the original request captured?`, and its `status`, `confidence`, `source`, `detail`, `facts` and `fails_gate`. With [`--ci-checks`](#check-test-claims-against-ci), `testing` holds the CI read on the head commit, and `limits` says CI was read. |
 | `dependencies` | the [dependency changes](#dependency-changes) of the change, moved here from the facts of `evidence.scope`. `null` when review did not know the change's commits. `name`, `new_version` and `purl` fit a CycloneDX component. Take the exact version from the lockfile when the manifest has a range. |
 | `network` | the [network activity](#network-activity) recorded in the linked sessions (hosts, remote MCP servers, uploads, and high-severity alerts), moved here from the facts of `evidence.scope`. `null` when no network activity was recorded or when the report came from a review note. |
@@ -2523,6 +2523,11 @@ ran with `AGENT_STRACE_TICKET=PAY-1432`. Its session reads:
   "link_strength": "strong",
   "evidence_source": "trace",
   "agent": "claude-code",
+  "agent_version": "2.1.358",
+  "models": ["claude-opus-5-6"],
+  "inventory_sha256": "b41c09d7e5f2486aa3d0c7719e62f580",
+  "inventory_complete": true,
+  "inventory_changed": false,
   "started_at": "2026-12-30T09:30:00Z",
   "ended_at": "2026-12-30T09:45:00Z",
   "driven_by": "dev@example.com",
@@ -2532,6 +2537,27 @@ ran with `AGENT_STRACE_TICKET=PAY-1432`. Its session reads:
   "review_note": null
 }
 ```
+
+<a id="setup-in-the-change-record"></a>
+
+These fields say what the session ran with:
+
+- `agent_version` is the version that the latest start to report one has.
+- `models` are the distinct models that the session's events name, as the agent
+  wrote them, in the order they first appear. Two names can be the same model.
+- `inventory_sha256` is the digest of the
+  [recorded setup](commands.md#recorded-setup): the first 32 hex digits of a
+  SHA-256, equal to `inventory_digest` in the session's `meta.json`. Two
+  sessions with the same value started with the same instruction files, skills,
+  plugins, hooks and MCP server settings. `list --loaded` takes it.
+- `inventory_complete` is `false` when part of the setup could not be read.
+- `inventory_changed` is `true` when the session was resumed or compacted with
+  another setup. `inventory_sha256` is then the latest one. `limits` names each
+  such session and each incomplete one.
+
+A value that was not recorded is `null`, and `models` is then an empty list. The
+setup is recorded for Claude Code, Codex and Copilot CLI. A session from a
+review note has none of these, and one from an Entire checkpoint has no setup.
 
 `source_trace_sha256` equals the value in that session's evidence packet
 manifest, so the record, the packet and the trace can be matched later. It is

@@ -17,6 +17,8 @@ The row uses AutoFA's names:
   ``fail`` is ``false`` and 0.0. Without a label both are left out and AutoFA
   treats the outcome as unknown.
 - ``question`` is the first user prompt.
+- ``agent`` has the agent's name and version, and ``config_inventory`` the
+  setup the session started with, as names and digests, when hooks recorded it.
 - ``steps`` is the trajectory, in trace order: ``user`` and ``agent``
   messages, an ``agent`` step per tool call with the call's result or error
   as its ``observation``, and an ``environment`` step per error that is not a
@@ -44,6 +46,7 @@ from .correlation import correlate_tool_events
 from .fileutil import write_atomic
 from .models import EventType, SessionMeta, TraceEvent
 from .pairing import event_model
+from .recorded_setup import export_setup, session_agent_version
 
 SCHEMA_VERSION = "agent-strace-autofa/0"
 BENCHMARK = "agent-strace"
@@ -316,8 +319,9 @@ def session_to_autofa(
     summary = builder.summary
     summary.label = label
     agent: dict[str, Any] = {"name": builder.agent_name or "unknown"}
-    if builder.agent_version:
-        agent["version"] = builder.agent_version
+    version = builder.agent_version or session_agent_version(events, meta)
+    if version:
+        agent["version"] = version
     row: dict[str, Any] = {
         "model_id": builder.model or "unknown",
         "benchmark": BENCHMARK,
@@ -331,6 +335,7 @@ def session_to_autofa(
         "question": builder.question,
         "schema_version": SCHEMA_VERSION,
         "agent": agent,
+        **export_setup(events),
         "steps": builder.steps,
     })
     row = _clean(row, summary.replaced)

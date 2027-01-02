@@ -59,6 +59,7 @@ from .event_data import event_id_of, parent_id_of, tool_arguments
 from .failures import ERROR_TYPE_OTHER, error_text, llm_failure
 from .models import EventType, SessionMeta, TraceEvent, usable_number, usable_time
 from .pairing import event_model
+from .recorded_setup import export_setup, session_agent_version
 from .session_outcome import (
     SESSION_END_REASON_KEYS,
     final_session_end,
@@ -1289,6 +1290,15 @@ def _trajectory_times(steps: Sequence[Mapping[str, Any]]) -> tuple[str | None, s
     )
 
 
+def _without_nulls(value: Any) -> Any:
+    """Return *value*, a recorded setup's fields, without the null ones."""
+    if isinstance(value, Mapping):
+        return {key: _without_nulls(item) for key, item in value.items() if item is not None}
+    if isinstance(value, list):
+        return [_without_nulls(item) for item in value if item is not None]
+    return value
+
+
 def session_to_atif(
     events: Sequence[TraceEvent],
     meta: SessionMeta | None = None,
@@ -1333,7 +1343,7 @@ def session_to_atif(
     if meta is not None and isinstance(meta.attribution, dict):
         attribution = meta.attribution
     if not agent_version:
-        agent_version = _text(attribution.get("agent_version")).strip()
+        agent_version = session_agent_version(events, meta)
     status, status_error = builder._status()
     summary.status = status
     reported_cost = None
@@ -1412,6 +1422,8 @@ def session_to_atif(
             tickets = getattr(meta, "tickets", None) if meta is not None else None
             if isinstance(tickets, list) and tickets:
                 extension["tickets"] = tickets
+            # ATIF treats a null and a missing field alike, and leaves it out.
+            extension.update(_without_nulls(export_setup(events)))
             if extension:
                 body["extensions"] = {EXTENSION_NAMESPACE: extension}
         bodies.append((

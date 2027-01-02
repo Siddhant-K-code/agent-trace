@@ -14,7 +14,7 @@ import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, NamedTuple, TextIO
+from typing import TYPE_CHECKING, Literal, NamedTuple, TextIO
 
 from .capture_config import CaptureConfigChange, capture_config_changes
 from .event_data import (
@@ -45,6 +45,9 @@ from .sensitive_paths import (  # noqa: F401  re-exported for callers and tests
 from .session_paths import runs_command
 from .skills import READ_TOOLS
 from .store import TraceStore
+
+if TYPE_CHECKING:
+    from .recorded_setup import UnpinnedServer
 
 
 Verdict = Literal["allowed", "denied", "no_policy"]
@@ -254,6 +257,8 @@ class AuditReport:
     executed_own_scripts: list[OwnScriptRun] = field(default_factory=list)
     # Changes to the files that control capture. Not a policy violation.
     capture_config_changed: list[CaptureConfigChange] = field(default_factory=list)
+    # MCP servers that can run other code at the next start. Not a policy violation.
+    unpinned_mcp_servers: list[UnpinnedServer] = field(default_factory=list)
 
     @property
     def allowed(self) -> list[AuditEntry]:
@@ -674,6 +679,9 @@ def _audit_events(
     policy: Policy | None,
 ) -> AuditReport:
     """Audit the tool_call events in *events* against *policy*."""
+    # Imported here: it loads the hook modules, which importers of audit may not need.
+    from .recorded_setup import unpinned_mcp_servers
+
     entries: list[AuditEntry] = []
     tool_call_count = 0
 
@@ -691,6 +699,7 @@ def _audit_events(
         policy_loaded=policy is not None,
         executed_own_scripts=own_script_runs(events),
         capture_config_changed=capture_config_changes(events),
+        unpinned_mcp_servers=unpinned_mcp_servers(events),
     )
 
 
@@ -752,6 +761,16 @@ def format_audit(report: AuditReport, out: TextIO = sys.stdout) -> None:
             w(f"  {inert(run.path)}  "
               f"(written in event #{run.written_index + 1} {inert(run.written_event_id)}, "
               f"run in event #{run.run_index + 1} {inert(run.run_event_id)}{changed})\n")
+        w("\n")
+
+    if report.unpinned_mcp_servers:
+        w(f"📌 MCP servers not pinned to a version ({len(report.unpinned_mcp_servers)}):\n")
+        for server in report.unpinned_mcp_servers:
+            package = " ".join(filter(None, (server.program, server.package)))
+            version = "version unknown" if server.version in ("", "unknown") else server.version
+            detail = ", ".join(filter(None, (package, version)))
+            w(f"  {inert(server.name or 'unnamed')}  "
+              f"({inert(server.scope or 'unknown scope')}: {inert(detail)})\n")
         w("\n")
 
     if not (report.denied or report.sensitive_accesses or report.capture_config_changed):

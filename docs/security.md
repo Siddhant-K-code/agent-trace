@@ -586,7 +586,7 @@ integrity references. Source traces remain unchanged.
 
 ## Policy files
 
-Audit and restrict what the agent is allowed to do. `audit` exits 1 on violations, so it can gate CI. It lists [sensitive files](#sensitive-files) the session read or edited even without a policy, but they do not change the exit code.
+Audit and restrict what the agent is allowed to do. `audit` exits 1 on violations, so it can gate CI. It lists [sensitive files](#sensitive-files) the session read or edited even without a policy, but they do not change the exit code. It also lists the MCP servers that were [not pinned to a version](commands.md#audit).
 
 ```bash
 agent-strace audit                          # latest session, no policy required

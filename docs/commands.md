@@ -2416,12 +2416,14 @@ lines posts it.
 
 ### `list`
 ```
-agent-strace list [--tenant ID] [--ticket ID]
+agent-strace list [--tenant ID] [--ticket ID] [--loaded SHA256]
 ```
 List all captured sessions with ID, timestamp, duration, tool calls, and errors.
 `--tenant ID` performs an exact tenant match before listing metadata.
 `--ticket ID` lists the sessions that name the ticket. It compares whole IDs and
 ignores letter case.
+`--loaded SHA256` lists the sessions that [started with a file](#sessions-that-started-with-a-file)
+in their setup. With more than one filter, a session must match all of them.
 
 To give a session its tickets, set `AGENT_STRACE_TICKET` before the agent
 starts, with a comma between IDs:
@@ -2459,6 +2461,34 @@ these.
 - Only the IDs are kept from the prompt, and secrets are redacted before the search. With `--metadata-only` or a remote collector (`AGENT_STRACE_ENDPOINT`), hooks search only the branch. `record` and `record-http` see no prompts.
 - [`review --commits`](review.md#tickets) searches the commit subjects with the same patterns.
 - A search that takes more than 5 seconds is stopped. A pattern that cannot be used, is empty or is longer than 200 characters is skipped, and only the first 20 patterns are used. Each of these prints a line on stderr.
+
+<a id="sessions-that-started-with-a-file"></a>
+
+After a bad edit to an instruction file, skill or plugin, `--loaded` finds the
+sessions that started with it:
+
+```bash
+git show BAD_COMMIT:CLAUDE.md | sha256sum
+agent-strace list --loaded 3f2a...   # all 64 digits, or the first 32
+```
+
+It compares the digest with each file, skill and plugin in the
+[recorded setup](#recorded-setup) of every start of the session, and with the
+digest of the setup as a whole.
+
+- A setup lists what was present, not what the agent loaded.
+- A text file's digest counts CRLF as LF. `git show` prints the file as it is
+  in the repository, most often with LF.
+- A skill's or plugin's digest covers its whole folder, so `sha256sum` cannot
+  give it. Take it from `config_inventory` in `agent-strace inspect` of a
+  session that had the skill.
+- An MCP server has no digest of its own. Take the `digest` of a whole setup
+  that had the server to find the sessions with that same setup.
+- Lines that start with `Cannot tell` count the sessions that may have had the
+  file although they are not listed: those with no recorded setup, such as a
+  session of an older release, of another agent or sent as metadata only,
+  those whose setup could not be read in full, and those whose events cannot
+  be read.
 
 A `meta.json` written by an older collector can hold a start time or end time
 that is not a usable number, such as text, a list, an object, `true`, `null`,
@@ -2988,6 +3018,10 @@ latest start as `inventory_digest`.
   as a name, path, package, version, `transport` or `program`, is
   `[OMITTED]`. The metadata tier that `push` and `hook --metadata-only` send
   has no digest either.
+- [`list --loaded`](#sessions-that-started-with-a-file) finds the sessions with
+  a file, [`audit`](#audit) lists the servers that are not pinned, the
+  [change record](review.md#change-record) has the digest and version, and the
+  ATIF and AutoFA [exports](#export) carry the setup.
 - An MCP server's arguments, environment and URL are never recorded, since they
   can hold a token. `pinned` is `true` for an exact version (`npx pkg@1.2.3`,
   `uvx pkg==1.2.3`, an image with a `sha256` digest) and `false` for one that
@@ -3383,6 +3417,11 @@ The row has AutoFA's identity columns (`model_id`, `benchmark` `agent-strace`,
 result or error as the `observation`, and one environment step per error
 that is not a tool's. A step has `is_error` only when a failure was recorded
 and `exit_code` only when one was, and no step says a call succeeded.
+`agent` has the agent's name and version. When hooks recorded the
+[setup](#recorded-setup) the session started with, the row has it as
+`config_inventory`, by the same rules as [ATIF](atif.md#recorded-setup).
+AutoFA's generic JSONL loader does not read it; it is there for your own
+comparison of rows.
 `--label pass` or `--label fail` writes `is_correct` and `reward` (true and
 1.0, or false and 0.0). Without `--label` the outcome is unknown to AutoFA,
 and discovery needs failed rows. `--label` is refused with any other format,
@@ -5949,6 +5988,14 @@ the table above. The list is headed `Changed files that control capture` and
 names the event that made each change. It does not change the exit code. See
 [Changes to the files that control capture](review.md#changes-to-the-files-that-control-capture)
 for what counts as a change.
+
+`audit` also lists the MCP servers that the session's
+[recorded setup](#recorded-setup) marks as not pinned to an exact version, such
+as `npx pkg` or `uvx pkg>=1`, under `MCP servers not pinned to a version`. Such
+a server can run other code at the next start with no change to the settings.
+It does not change the exit code. A local program or a remote server is not
+listed, since its settings do not tell. Neither is a server of a session with
+no recorded setup.
 
 `--verify-chain` checks the session's hash chain first, as [`verify`](#verify)
 does. If the chain is not intact, it prints the `verify` message, skips the

@@ -461,7 +461,15 @@ def cmd_list(args: argparse.Namespace) -> int:
         except ValueError as exc:
             sys.stderr.write(f"Error: {exc}\n")
             return 1
-    list_sessions(store, tenant_id=tenant_id, ticket=getattr(args, "ticket", None))
+    loaded = getattr(args, "loaded", None)
+    if loaded is not None:
+        from .recorded_setup import parse_digest
+        try:
+            loaded = parse_digest(loaded)
+        except ValueError as exc:
+            sys.stderr.write(f"Error: --loaded: {exc}\n")
+            return 1
+    list_sessions(store, tenant_id=tenant_id, ticket=getattr(args, "ticket", None), loaded=loaded)
     return 0
 
 
@@ -3446,6 +3454,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_list = sub.add_parser("list", help="list all recorded sessions")
     p_list.add_argument("--tenant", metavar="ID", help="show only sessions for this tenant")
     p_list.add_argument("--ticket", metavar="ID", help="show only sessions that name this ticket")
+    p_list.add_argument("--loaded", metavar="SHA256",
+                        help="show only sessions that started with this file, skill or plugin in their setup")
 
     # inspect
     p_inspect = sub.add_parser("inspect", help="inspect a session as raw JSON")

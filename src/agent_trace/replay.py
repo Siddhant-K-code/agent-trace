@@ -555,14 +555,35 @@ def list_sessions(
     out: TextIO = sys.stdout,
     tenant_id: str | None = None,
     ticket: str | None = None,
+    loaded: str | None = None,
 ) -> None:
-    """List all captured sessions, or only those that name *ticket*."""
+    """List all captured sessions, or only those that name *ticket*.
+
+    With *loaded*, a digest from recorded_setup.parse_digest(), only those
+    whose recorded setup has it are listed, and the sessions whose record
+    cannot tell are counted.
+    """
     sessions = store.list_sessions(tenant_id=tenant_id)
     if ticket is not None:
         sessions = [meta for meta in sessions if names_ticket(meta.tickets, ticket)]
+    unsure: list[str] = []
+    if loaded is not None:
+        from .recorded_setup import find_loaded
+
+        found = find_loaded(store, sessions, loaded)
+        sessions = found.sessions
+        unsure = [
+            f"  {C.DIM}Cannot tell: {count} session(s) {why}{C.RESET}\n"
+            for count, why in (
+                (found.not_recorded, "with no recorded setup"),
+                (found.incomplete, "whose recorded setup is incomplete"),
+                (found.unreadable, "whose events could not be read"),
+            ) if count
+        ]
 
     if not sessions:
         out.write("No traces found.\n")
+        out.writelines(unsure)
         return
 
     out.write(f"\n{C.BOLD}Captured Sessions{C.RESET}\n")
@@ -612,6 +633,9 @@ def list_sessions(
         out.write(f"  {C.DIM}Tenant: {tenant_id}{C.RESET}\n")
     if ticket is not None:
         out.write(f"  {C.DIM}Ticket: {ticket.strip()}{C.RESET}\n")
+    if loaded is not None:
+        out.write(f"  {C.DIM}Loaded: {loaded}{C.RESET}\n")
+        out.writelines(unsure)
     out.write(
         f"  {C.DIM}Tools = tool calls  "
         f"LLM = model requests (hooks record none)  "
