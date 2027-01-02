@@ -109,6 +109,11 @@ def _is_based_on(base: str, end: str, cwd: str) -> bool:
     result = _run_git(("--no-replace-objects", "merge-base", "--is-ancestor", base, end), cwd=cwd)
     if result is None or result.returncode not in (0, 1):
         raise TaskExportError("git could not read the --commits range")
+    if result.returncode == 1 and _git_bytes(("rev-parse", "--is-shallow-repository"), cwd).strip() == b"true":
+        raise TaskExportError(
+            f"the clone is shallow, so git cannot tell whether {end[:12]} is based on {base[:12]}, "
+            "the commit the session started on; run git fetch --unshallow first"
+        )
     return result.returncode == 0
 
 

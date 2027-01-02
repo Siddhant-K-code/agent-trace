@@ -242,6 +242,25 @@ class TestRow(TaskCase):
         self.session()
         self.refused("its last commit is not based on that one", commits="other~1..other")
 
+    def test_a_range_in_a_shallow_clone(self):
+        # The start commit is there, but not the commits that link the range to it.
+        self.git("tag", "start")
+        for number in range(3):
+            self.commit("docs: more", {"other.md": f"{number}\n"}, START + 300 + number)
+        source, end = self.repo.as_uri(), self.git("rev-parse", "main")
+        self.repo = self.root / "clone"
+        self.repo.mkdir()
+        self.git("clone", "-q", "--depth", "2", source, ".")
+        self.git("fetch", "-q", "--depth", "1", "origin", "tag", "start")
+        os.chdir(self.repo)
+        self.session()
+        self.refused(
+            f"the clone is shallow, so git cannot tell whether {end[:12]} is based on {self.base[:12]}, "
+            "the commit the session started on; run git fetch --unshallow first"
+        )
+        self.git("fetch", "-q", "--unshallow")
+        self.refused(f"use --commits {self.base[:12]}..{end[:12]}")
+
     def test_a_range_that_git_cannot_compare_with_the_start_commit(self):
         self.commit("fix: start at one", {"app.py": FIXED}, START + 300)
         self.commit("docs: more", {"other.md": "x\n"}, START + 600)
