@@ -45,7 +45,7 @@ class TestGitOutputEncoding(unittest.TestCase):
         with (Path(self.repo) / ".git" / "config").open("ab") as config:
             config.write(
                 b'[remote "origin"]\n\turl = https://example.com/' + RAW + b"/app.git\n"
-                b"[user]\n\tname = Dev\n\temail = " + RAW + b"@example.com\n"
+                b"[user]\n\tname = Dev\n\temail = dev@example.com\n"
                 b"[core]\n\tquotePath = false\n[commit]\n\tgpgsign = false\n"
             )
 
@@ -68,14 +68,10 @@ class TestGitOutputEncoding(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(read(), url)
 
-    def test_oncall_helpers(self):
+    def test_oncall_lines_changed(self):
         blob = self.git("hash-object", "-w", "--stdin", stdin=b"one\ntwo\n").strip()
         self.git("update-index", "--index-info", stdin=b"100644 " + blob + b"\t" + RAW + b".py\n")
         self.git("commit", "-q", "--no-verify", "-m", "Add a file")
-        self.assertEqual(oncall._git_user_email(self.repo), f"{TEXT}@example.com")
-        self.assertEqual(
-            oncall._git_author_files(self.repo, "example.com", "1 day ago"), {f"{TEXT}.py"}
-        )
         self.assertEqual(oncall._git_lines_changed(self.repo, ".", 0), 2)
 
     def test_log_text_when_the_repository_sets_another_log_encoding(self):

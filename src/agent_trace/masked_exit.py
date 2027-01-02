@@ -186,13 +186,18 @@ def _skip_options(words: list[str], start: int, takes_value: frozenset[str]) -> 
     return index
 
 
-def _command_words(segment: Sequence[str]) -> list[str]:
-    """Return a simple command's words without assignments, reserved words and wrappers."""
+def _command_words(segment: Sequence[str], *, reserved: bool = True) -> list[str]:
+    """Return a simple command's words without assignments, reserved words and wrappers.
+
+    The words are the end of *segment*. With ``reserved=False`` a reserved
+    word stays: ``! pytest`` is not a run of ``pytest`` whose exit status the
+    call reports, since ``!`` turns it around.
+    """
     count = len(segment)
     index = 0
     while index < count:
         word = segment[index]
-        if _ENV_ASSIGN_RE.match(word) or word in _RESERVED:
+        if _ENV_ASSIGN_RE.match(word) or (reserved and word in _RESERVED):
             index += 1
             continue
         first = word.lower()

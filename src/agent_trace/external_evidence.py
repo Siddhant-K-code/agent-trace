@@ -1368,8 +1368,9 @@ def add_external_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--commits", default="", metavar="RANGE",
         help="git revision range to read Entire-Checkpoint, Agent-Logs-Url, Claude-Session, "
-             "Amp-Thread-ID, Assisted-by and Generated-by trailers, agent co-authors, Copilot cloud "
-             "agent authors, and git-ai notes (refs/notes/ai) from, such as "
+             "Amp-Thread-ID, Assisted-by, Generated-by and Made-with trailers, agent co-authors, "
+             "Copilot cloud agent authors, Google Jules authors and committers, aider's "
+             "\"(aider)\" name suffix, and git-ai notes (refs/notes/ai) from, such as "
              "origin/main..HEAD (reported, not graded)",
     )
     parser.add_argument(

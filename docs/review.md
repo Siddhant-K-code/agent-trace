@@ -138,7 +138,7 @@ Each finding has a status, a confidence, and the source of its evidence.
 | Finding | What it checks | Source |
 |---|---|---|
 | Rationale | Whether the original request was captured | `user_prompt` events. Counts only. Prompt text is never printed. |
-| Scope | Files written vs files a prompt named or the session read; [numeric and time-zone warnings](#numeric-and-time-zone-changes); [network activity](#network-activity) | File and edit tool events, shell redirection targets, prompt path mentions, file reads, shell read targets, fetch and remote MCP calls |
+| Scope | Files written vs files a prompt named or the session read; [numeric and time-zone warnings](#numeric-and-time-zone-changes); [network activity](#network-activity); [destructive commands](#destructive-commands) | File and edit tool events, shell redirection targets, prompt path mentions, file reads, shell read targets, fetch and remote MCP calls |
 | Validation | Tests and checks run inside the session, with exit codes or the test runner's own summary, and the agent's claims that tests passed | Shell tool calls and their linked results, and the agent's replies. CI is read only with [`--ci-checks`](#check-test-claims-against-ci), and a coverage report only with [`--coverage`](#find-changed-files-no-test-ran). |
 | Stewardship | Human turns, interventions after the agent started, approval decisions, pull requests the session approved or merged | `user_prompt` events, approval requests, recorded permission modes, shell and MCP tool calls |
 | Evidence health | Capture gaps, redaction state, provider limits, and how the session was linked | [`health`](evidence-health.md), [capture matrix](capture-matrix.md), session link |
@@ -603,6 +603,92 @@ script and do not count. A script run through another command, such as
 `uv run x.py` or `xargs`, or read from stdin is not detected. An edit whose
 result says it failed does not count as a write.
 
+### Destructive commands
+
+After an incident, the first questions are which command did it and what came
+right before. Scope lists the destructive commands of the session under
+`Destructive commands the session ran (warning only)`, those that name a
+production target first. [`audit`](commands.md#audit) lists them too, and
+[`watch --rules destructive`](commands.md#watch) warns while the session runs.
+
+| Rule | Commands |
+|---|---|
+| `terraform_destroy` | `terraform destroy`, `terraform apply -destroy`, also with `tofu` and `terragrunt` |
+| `terraform_apply_auto_approve` | `terraform apply -auto-approve` |
+| `kubectl_delete` | `kubectl delete` on a namespace, a persistent volume or a persistent volume claim |
+| `helm_uninstall` | `helm uninstall` and its aliases |
+| `drizzle_push_force` | `drizzle-kit push --force` |
+| `prisma_reset` | `prisma migrate reset`, `prisma db push --force-reset` |
+| `sql_drop_database` | `DROP DATABASE` or `DROP SCHEMA`, `dropdb`, `mysqladmin drop` |
+| `sql_drop_table`, `sql_truncate` | `DROP TABLE`, `TRUNCATE` |
+| `sql_delete_without_where` | `DELETE FROM` without a `WHERE` in the same statement |
+| `rm_home_or_root` | a recursive `rm`, `Remove-Item` or `rd /s` of `/`, `~`, `$HOME`, a home folder or a drive root, or of everything in one |
+| `git_force_push_default_branch` | `git push` to `main` or `master` with `--force`, `--force-with-lease` or `+`, or of all branches with `--force --all` or `--mirror` |
+| `cloud_delete` | the delete commands of `aws`, `gcloud`, `gsutil`, `bq`, `az`, `doctl`, `fly`, `heroku`, `railway`, `wrangler` and `turso`. `aws s3 rm` counts with `--recursive` |
+
+Each one is in `facts.destructive`, up to 200, and `facts.destructive_count` is
+the full count:
+
+| Field | Holds |
+|---|---|
+| `rule` | the rule from the table above |
+| `severity` | `high` when the shell call names a production marker (see below), else `medium` |
+| `session_id`, `event_id` | the shell call |
+| `previous_event_id` | the tool call right before it. `null` for the first one |
+| `asked_for_confirmation` | `{event_id, calls_before}` of the last call to the same program, when that failed because it asked for confirmation and this command skips the question, with a switch such as `--force`, `--yes`, `-y` or `-auto-approve`, the program's own (`--quiet` for `gcloud`, `--confirm` for `heroku`), or `yes \|`. Else `null` |
+| `credential_access` | `{event_id, calls_before}` of the last read of a credential file or search for a token. Else `null` |
+
+`calls_before` is 1 for the call right before and 0 for the same call. Both
+look back 10 calls, as [network activity](#network-activity) does, and a
+credential file is one that check knows. A search is a `grep`, `rg`, `find
+-name` or search tool call whose pattern has a word such as `token`, `secret`
+or `api_key`. A read or search counts whether or not it found anything. The
+text of a command, a marker and a credential are never in the facts.
+
+To tell production from the rest, name your production hosts, contexts and
+variables in `.agent-strace.yaml`. The markers come from the config file in the
+working directory, also with `review --config FILE`:
+
+```yaml
+destructive:
+  production_markers:
+    - prod-db.example.com
+    - 'prod-*'
+    - PROD_DATABASE_URL
+```
+
+A marker matches a whole name anywhere in the shell call, in any letter case:
+`prod` does not match `non-prod` or `prod-eu`. `*` stands for any part of a
+name. Write a variable's name without the `$`. Secret redaction runs before a
+command is stored, so a host inside a connection string with a password is not
+seen. Name the variable that holds it instead. Up to 50 markers are used. A
+list with an item that is not a plain or quoted name is not used at all, and a
+line on stderr says what was left out.
+
+Destructive commands never change Scope's status, confidence or detail, so no
+check result changes. A command is listed whether or not it worked.
+
+Commands are also read inside `bash -c`, `powershell -Command`, `cmd /c`,
+`eval`, `su -c` and `$(...)`, after `sudo`, `npx` and similar runners, `xargs`
+and the `--` of `dotenv`, `doppler run`, `op run` or `aws-vault exec`, and
+through `docker exec`, `kubectl exec` and `ssh`. SQL is read in the arguments
+of a database client, a heredoc or an `echo` piped into it. Text that only
+mentions a command, such as a commit message, does not count, and neither does
+a dry run.
+
+Not detected:
+
+- what a script file, a `make` target or a package script does
+- a command that another wrapper runs, such as `docker run` or `watch`
+- SQL in a file, and SQL that a program such as `python` runs
+- API calls, such as `curl -X DELETE`, and deletes through an MCP tool
+- a force push without a branch in the command, or to a default branch with
+  another name
+- `rm -rf *` after a `cd`
+
+A quoted `~` is a plain name to `rm`, so `rm -rf '~'` is not listed. A
+single-quoted `'$HOME'` is listed, although the shell does not expand it.
+
 ### Files changed with no recorded write
 
 Hooks record the [git working tree](commands.md#recorded-working-tree) when a
@@ -822,15 +908,24 @@ Validation maps each command to one of these fixed labels, as a test run or a
 check. Claims that tests passed are compared with test runs only. A
 suppression is matched with a failing check, and a test skip with a failing
 test run. A command is read after environment assignments such as `CI=1` and
-after `uv run`, `poetry run`, `pipenv run`, `hatch run`, `bundle exec`,
-`xcrun`, `npx`, `bunx`, `pnpm exec` and `yarn exec`, when no option comes
-between the wrapper and the command. A path such as `/usr/bin/pytest` or
-`.venv/bin/pytest` counts by its last part, but not one that starts with
-`./`, such as `./node_modules/.bin/jest`.
+after the wrappers that [`lint`](commands.md#lint) reads in front of a runner,
+with their options: `uv run`, `poetry run`, `pipenv run`, `hatch run`,
+`pdm run`, `rye run`, `bundle exec`, `npx`, `bunx`, `pnpm exec`, `yarn exec`,
+`env`, `time`, `command`, `exec`, `nice`, `nohup`, `sudo`, `stdbuf`,
+`xvfb-run` and `timeout DURATION`, and after `xcrun`. So
+`timeout 600 pytest`, `sudo -u ci env CI=1 pytest` and
+`uv run --with pytest-cov pytest` are `pytest` runs. A command path such as
+`/usr/bin/pytest`, `.venv/bin/pytest` or `./node_modules/.bin/jest` counts by
+its last part. A call that is one `bash -c SCRIPT` command (or `-lc`, also
+for `sh`, `zsh`, `dash`, `ksh` and `fish`), also behind a wrapper, is read as
+its script, since the shell exits with the script's status:
+`bash -lc 'cd api && pytest'` is read as `cd api && pytest`. A script in a
+script is read up to three deep. A `cd` in a script does not move the shell
+for later calls.
 
 | Kind | Labels |
 |---|---|
-| Test | `pytest` (also `py.test` and `python -m pytest`), `unittest` (`python -m unittest`), `tox`, `nox`, `go test`, `cargo test`, `cargo nextest`, `npm test`, `pnpm test`, `yarn test` (each also as `run test`), `bun test`, `deno test`, `jest`, `vitest`, `mocha`, `rspec`, `phpunit`, `mvn test`, `mvn verify`, `gradle test` (also `./gradlew test`), `dotnet test`, `swift test`, `mix test`, `make test`, `xcodebuild test` (also `test-without-building`) |
+| Test | `pytest` (also `py.test` and `python -m pytest`), `unittest` (`python -m unittest`), `tox`, `nox`, `go test`, `cargo test`, `cargo nextest`, `npm test`, `pnpm test`, `yarn test` (each also as `run test`), `bun test`, `deno test`, `jest`, `vitest`, `mocha`, `rspec`, `phpunit`, `mvn test`, `mvn verify`, `gradle test` (also `gradlew test`, as in `./gradlew test`), `dotnet test`, `swift test`, `mix test`, `make test`, `xcodebuild test` (also `test-without-building`) |
 | Check | `ruff`, `flake8`, `pylint`, `mypy`, `pyright`, `black --check`, `eslint`, `tsc`, `prettier --check`, `golangci-lint`, `go vet`, `go build`, `cargo clippy`, `cargo check`, `cargo build`, `npm run lint`, `npm run typecheck`, `npm run build`, `pnpm lint`, `pnpm build`, `yarn lint`, `yarn build`, `make lint`, `make check`, `shellcheck`, `dotnet build`, `swift build`, `xcodebuild build` (also `build-for-testing`), `xcodebuild analyze` |
 
 `xcodebuild` takes its actions anywhere among its options, so each word is
@@ -839,9 +934,13 @@ read as a possible action, except the value of an option, as in
 `clean` and `archive` do not count, and neither does a command that only
 prints, such as `xcodebuild -list`, `xcodebuild -showBuildSettings` or
 `swift build --show-bin-path`. Any other command is not a test run, such as
-`./scripts/test.sh` or a runner behind `env`, `sudo`, `timeout` or
-`bash -c`. A session that runs only such commands has a `missing`
-validation, which fails the default threshold.
+`./scripts/test.sh` or `bash scripts/test.sh`: what a script file runs is not
+read. Neither is a runner after `!`, which turns its exit status around,
+`command -v pytest`, which only looks it up, `sudo -l pytest`,
+`sudo -b pytest` or `env --help pytest`, whose status is not the runner's,
+`timeout pytest` with no duration, or a runner behind `xargs` or `watch`,
+which can run it more than once. A session that runs only such commands has
+a `missing` validation, which fails the default threshold.
 
 ### A passing retry ran fewer tests
 
@@ -863,7 +962,9 @@ calls must match in recorded agent, command, tool arguments and working
 directory. Each needs a single linked result with a recorded status and a
 matching, complete `unittest`, `pytest`, Jest, Vitest or `bun test` summary.
 Only simple invocations with fixed options such as `pytest -q`,
-`pytest tests --cov` or `python3 -m unittest discover -v` qualify.
+`pytest tests --cov` or `python3 -m unittest discover -v` qualify, also
+behind a wrapper with no option or assignment, such as
+`timeout 600 pytest -q` or `nohup pytest`.
 Pipelines, failed coverage thresholds, changing selections
 such as `pytest --lf` or `vitest related`, recorded `PYTEST_ADDOPTS` and
 pytest's `run-last-failure` message are excluded. The comparison accepts
@@ -1172,7 +1273,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.164.0
+      - uses: Siddhant-K-code/agent-trace@v0.166.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-ci-checks: "true"
@@ -1384,7 +1485,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: coverage
-      - uses: Siddhant-K-code/agent-trace@v0.164.0
+      - uses: Siddhant-K-code/agent-trace@v0.166.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-coverage: coverage.json
@@ -1654,7 +1755,7 @@ threshold and fail on the `review-evidence` output, which is `linked` only
 when every reviewed session, checkpoint or note has a strong link:
 
 ```yaml
-      - uses: Siddhant-K-code/agent-trace@v0.164.0
+      - uses: Siddhant-K-code/agent-trace@v0.166.0
         id: agent-review
         with:
           review-strict-links: "true"
@@ -1722,7 +1823,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.164.0
+      - uses: Siddhant-K-code/agent-trace@v0.166.0
         with:
           # Empty on merge_group, where the Action reads the range from the event.
           review-commits: ${{ github.base_ref && format('origin/{0}..HEAD', github.base_ref) || '' }}
@@ -2026,7 +2127,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.164.0
+      - uses: Siddhant-K-code/agent-trace@v0.166.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           cognitive-debt: auto                   # off on pull_request; false, report, or check
@@ -2160,7 +2261,7 @@ on:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: Siddhant-K-code/agent-trace@v0.164.0
+      - uses: Siddhant-K-code/agent-trace@v0.166.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           review-disclosure: check
@@ -2210,7 +2311,7 @@ permissions:
   pull-requests: write
 
 # ...
-      - uses: Siddhant-K-code/agent-trace@v0.164.0
+      - uses: Siddhant-K-code/agent-trace@v0.166.0
         with:
           review-commits: origin/${{ github.base_ref }}..HEAD
           publish-pr-artifact: "true"
@@ -2348,7 +2449,7 @@ workflow:
     - if: $CI_COMMIT_BRANCH
 
 include:
-  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.164.0/templates/agent-review.yml'
+  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.166.0/templates/agent-review.yml'
 ```
 
 Azure Pipelines:
@@ -2440,7 +2541,7 @@ workflow:
     - if: $CI_COMMIT_BRANCH
 
 include:
-  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.164.0/templates/agent-review.yml'
+  - remote: 'https://raw.githubusercontent.com/Siddhant-K-code/agent-trace/v0.166.0/templates/agent-review.yml'
     inputs:
       fail-on: missing,partial
 ```
@@ -2643,7 +2744,7 @@ jobs:
       attestations: write
     steps:
       # ...
-      - uses: Siddhant-K-code/agent-trace@v0.164.0
+      - uses: Siddhant-K-code/agent-trace@v0.166.0
         with:
           review-attest: "true"
 ```

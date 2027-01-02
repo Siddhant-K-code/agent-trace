@@ -3271,5 +3271,38 @@ class TestHooksPayloadOnStdin(unittest.TestCase):
                             self.assertEqual(self.last().data, parsed)
 
 
+class TestHookEventLists(unittest.TestCase):
+    """The usage line and `hook --help` name every event the hook handles."""
+
+    def hook_error(self, args):
+        err = io.StringIO()
+        with redirect_stderr(err), patch.object(sys, "stdin", io.StringIO("{}")):
+            with self.assertRaises(SystemExit) as ctx:
+                hook_main(args)
+        self.assertEqual(ctx.exception.code, 1)
+        return err.getvalue()
+
+    def test_usage_and_help_list_the_events_the_hook_takes(self):
+        import argparse
+
+        from agent_trace.cli import build_parser
+
+        handled = self.hook_error(["no-such-event"]).split("Valid events: ", 1)[1].strip().split(", ")
+        usage = self.hook_error([]).split("Events: ", 1)[1].strip().split(", ")
+        # `agent-strace hook` with no event: the CLI always passes --provider.
+        cli_usage = self.hook_error(["--provider", "claude"]).split("Events: ", 1)[1].strip().split(", ")
+        commands = next(
+            action for action in build_parser()._actions
+            if isinstance(action, argparse._SubParsersAction)
+        )
+        event = next(action for action in commands.choices["hook"]._actions if action.dest == "event")
+        listed = event.help.split("hook event: ", 1)[1].split(", ")
+
+        self.assertIn("file-write", handled)
+        self.assertEqual(usage, handled)
+        self.assertEqual(cli_usage, handled)
+        self.assertEqual(listed, handled)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -114,7 +114,7 @@ time or as the latest session. For review, capture with
 | [`budget-report`](commands.md#budget-report) | Weekly spend digest across sessions |
 | [`team-report`](commands.md#team-report) | Cost by git author, branch or pull request |
 | [`dashboard`](commands.md#dashboard) | Aggregate view across sessions |
-| [`oncall`](commands.md#oncall) | Agent-modified files you have not reviewed |
+| [`oncall`](commands.md#oncall) | Files agents wrote recently, to read before on-call |
 | [`curve`](commands.md#curve) | Personal cost-efficiency curve by task type. Deprecated |
 | [`inflation`](commands.md#inflation) | Tokenizer cost across model versions. Deprecated |
 

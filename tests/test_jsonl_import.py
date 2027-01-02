@@ -1708,5 +1708,100 @@ class TestImportedRunnerSummaries(_ImportedSessionTest):
         self.assertEqual(validation.status, "present")
 
 
+class TestImportCommandLine(unittest.TestCase):
+    """What `agent-strace import` prints and exits with, parsed as the CLI parses it."""
+
+    SID = "0a1b2c3d-1111-2222-3333-444455556666"
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ("AGENT_STRACE_WORKSPACE", "AGENT_STRACE_TENANT_ID", "COPILOT_HOME", "CODEX_HOME"):
+            os.environ.pop(name, None)
+        self.trace = self.tmp / "trace"
+        self.dirs = ["--claude-dir", str(self.tmp / "claude"), "--copilot-dir", str(self.tmp / "copilot"),
+                     "--codex-dir", str(self.tmp / "codex")]
+
+    def run_import(self, *argv):
+        from agent_trace.cli import build_parser
+
+        args = build_parser().parse_args(["--trace-dir", str(self.trace), "import", *argv])
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cmd_import(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def claude_log(self):
+        # Claude Code turns each "/" of /tmp/my-demo into "-", so the folder
+        # name cannot tell it from /tmp/my/demo.
+        path = self.tmp / "claude" / "projects" / "-tmp-my-demo" / f"{self.SID}.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(_entry(self.SID)) + "\n", encoding="utf-8")
+        return path
+
+    def test_discover_prints_the_path_of_a_claude_log(self):
+        path = self.claude_log()
+
+        code, out, err = self.run_import("--discover", *self.dirs)
+
+        self.assertEqual(code, 0, err)
+        # The first 12 characters of the ID, as the Copilot and Codex lines print.
+        self.assertIn(f"\n  {self.SID[:12]}       0 KB  {path}\n", out)
+        self.assertNotIn("/tmp/my/demo", out)
+
+    @unittest.skipIf(os.name == "nt", "control characters in file names")
+    def test_discover_escapes_and_pads_a_claude_line(self):
+        path = self.tmp / "claude" / "projects" / "-tmp-\x1b[2J" / "a\x1bb.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(_entry(self.SID)) + "\n", encoding="utf-8")
+        stem, shown = "a\\x1bb", str(path).replace("\x1b", "\\x1b")
+
+        code, out, err = self.run_import("--discover", *self.dirs)
+
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("\x1b", out)
+        self.assertIn(f"\n  {stem:<12}       0 KB  {shown}\n", out)
+
+    def test_discover_refuses_what_it_would_ignore(self):
+        self.claude_log()
+        for extra, named in (
+            (["x.jsonl"], "a path"),
+            (["--enrich"], "--enrich"),
+            (["--with-text"], "--with-text"),
+            (["x.jsonl", "--enrich", "--with-text"], "a path, --enrich, --with-text"),
+        ):
+            with self.subTest(extra=extra):
+                code, out, err = self.run_import("--discover", *self.dirs, *extra)
+                self.assertEqual((code, out), (2, ""))
+                self.assertEqual(err, f"import: --discover cannot be combined with {named}\n")
+        self.assertFalse(self.trace.exists())
+
+    def test_flags_that_cannot_work_together_exit_2_with_one_line(self):
+        log = str(self.claude_log())
+        for argv, line in (
+            ([log, "--with-text"], "import: --with-text needs --enrich"),
+            (["--with-text"], "import: --with-text needs --enrich"),
+            (["--commits", "HEAD~1..HEAD"], "import: --commits needs --entire"),
+            ([log, "--format", "json"],
+             "Usage: agent-strace import --grade-firewall <aw_session.jsonl|-> [--format text|json]"),
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.run_import(*argv), (2, "", f"{line}\n"))
+        self.assertFalse(self.trace.exists())
+
+    def test_usage_lists_the_forms_in_the_docs(self):
+        docs = (Path(__file__).resolve().parent.parent / "docs" / "commands.md").read_text(encoding="utf-8")
+        forms = docs.split("### `import`\n```\n", 1)[1].split("```", 1)[0].splitlines()
+
+        code, out, err = self.run_import()
+
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("agent-strace import --grade-firewall <aw_session.jsonl|-> [--format text|json]", forms)
+        self.assertEqual(err, f"Usage: {forms[0]}\n" + "".join(f"       {form}\n" for form in forms[1:]))
+
+
 if __name__ == "__main__":
     unittest.main()

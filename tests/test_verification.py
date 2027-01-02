@@ -216,14 +216,35 @@ class VerificationTests(unittest.TestCase):
     def test_hidden_launch_or_redirected_arguments_do_not_match_a_single_run(self):
         for first, second in (
             ("pytest a.py >|out b.py", "pytest a.py"),
-            ("pytest a.py", "pytest a.py && env pytest other.py"),
             ("pytest a.py", "pytest a.py || python -I -m pytest b.py"),
-            ("python -m unittest a", "env python -m unittest b && python -m unittest a"),
             ("python -m unittest a", "python -m unittest a && ./python -munittest b"),
         ):
             with self.subTest(second=second):
                 fact = reports(pair(command=first) + pair(1, second))[3]
                 self.assertEqual((fact["invocation"], fact["selection"]), ("unknown", "unknown"))
+        # A runner behind env is a second run of the same runner, so the
+        # call has no outcome of its own to compare.
+        for first, second in (
+            ("pytest a.py", "pytest a.py && env pytest other.py"),
+            ("python -m unittest a", "env python -m unittest b && python -m unittest a"),
+        ):
+            with self.subTest(second=second):
+                self.assertNotIn(3, reports(pair(command=first) + pair(1, second)))
+
+    def test_a_runner_behind_a_wrapper_or_in_bash_c_gets_a_fact(self):
+        for command, compared in (
+            ("timeout 600 pytest a.py", ("same", "same")),
+            ("nohup pytest a.py", ("same", "same")),
+            ("./node_modules/.bin/jest", ("same", "unknown")),
+            # The script is one quoted word, so its arguments are not read.
+            ("bash -c 'pytest a.py'", ("unknown", "unknown")),
+        ):
+            with self.subTest(command=command):
+                facts = reports(pair(command=command, exit_code=1) + pair(1, command, exit_code=0))
+                self.assertEqual((facts[1]["outcome"], facts[1]["source"], facts[1]["prior_seq"]),
+                                 ("failed", "exit_code", 0))
+                self.assertEqual((facts[3]["outcome"], facts[3]["prior_seq"]), ("passed", 1))
+                self.assertEqual((facts[3]["invocation"], facts[3]["selection"]), compared)
 
     def test_repeated_pytest_filters_cannot_be_compared_as_an_unordered_set(self):
         for flag in ("-k", "-m"):

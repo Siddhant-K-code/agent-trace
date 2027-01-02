@@ -56,7 +56,7 @@ from .hook_config import claude_config_dir as _claude_config_dir
 from .hook_config import claude_managed_settings_dir as _claude_managed_settings_dir
 from .hook_config import codex_config_dir as _codex_config_dir
 from .hook_config import gemini_config_dir as _gemini_config_dir
-from .hooks import CODE_STATE_FLAG, METADATA_ONLY_FLAG, hook_main
+from .hooks import CODE_STATE_FLAG, HOOK_EVENTS, METADATA_ONLY_FLAG, hook_main
 from .http_proxy import HTTPProxyServer
 from .a2a import cmd_a2a_tree
 from .mcp_server import cmd_mcp
@@ -2732,8 +2732,9 @@ def _setup_global(args: argparse.Namespace, cli: str) -> int:
         return 0
 
     sys.stderr.write(
-        "\nGlobal hooks record only inside git repositories, into each repository's "
-        ".agent-traces/ (which ignores itself in git). Where a repository has its own "
+        "\nGlobal hooks record only inside git repositories, into .agent-traces/ (which "
+        "ignores itself in git) in the agent's working directory: an agent started in a "
+        "subdirectory records there, not at the repository root. Where a repository has its own "
         "agent-strace hooks for an agent, the global copy for that agent steps aside.\n"
         "Turn them off for one repository with: agent-strace setup --disable-here\n"
         "See what records where with:           agent-strace setup --verify --global\n"
@@ -2825,6 +2826,10 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
                 ("--cli", getattr(args, "cli", None)),
                 ("--verify", verify),
                 ("--managed", getattr(args, "managed", False)),
+                # They change the hooks setup writes, and this writes none.
+                ("--redact", getattr(args, "redact", False)),
+                ("--no-redact", getattr(args, "no_redact", False)),
+                (CODE_STATE_FLAG, getattr(args, "code_state", False)),
             ) if given
         ]
         if others:
@@ -3593,7 +3598,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     # Written by `setup --global`; the hook then applies the global-scope rules.
     p_hook.add_argument("--scope", choices=list(HOOK_SCOPES), help=argparse.SUPPRESS)
-    p_hook.add_argument("event", nargs="?", help="hook event: session-start, session-end, pre-tool, post-tool, post-tool-failure")
+    p_hook.add_argument("event", nargs="?", help=f"hook event: {', '.join(HOOK_EVENTS)}")
 
     # setup (generate agent CLI hooks config)
     p_setup = sub.add_parser("setup", help="generate agent CLI hooks configuration")
@@ -4155,7 +4160,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--rules", metavar="FILE_OR_BUILTINS",
                          help="JSON or YAML rules file for rule-based kill switch (nanny mode), "
                               "or comma-separated built-in rules (mcp-poisoning, loop[:N[/W]], "
-                              "budget:N, timeout:D, cognitive-debt[:N]); watch refuses a value "
+                              "budget:N, timeout:D, cognitive-debt[:N], destructive); watch refuses a value "
                               "it cannot use")
     p_watch.add_argument("--dry-run", action="store_true", dest="dry_run",
                          help="evaluate rules without taking action (for testing)")
@@ -4510,7 +4515,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help="output format: text tree or OTLP-compatible JSON spans (default: text)")
 
     # oncall (on-call readiness report)
-    p_oncall = sub.add_parser("oncall", help="show agent-modified files you haven't reviewed before on-call")
+    p_oncall = sub.add_parser("oncall", help="list the files agents wrote recently, to read before on-call")
     p_oncall.add_argument("--rotation-start", required=True, dest="rotation_start",
                           metavar="DATE", help="on-call rotation start date (YYYY-MM-DD)")
     p_oncall.add_argument("--scope", default="**", help="file glob to limit scope (default: **)")
@@ -5602,6 +5607,11 @@ def main() -> None:
 
     if args.command == "telemetry":
         sys.exit(_product_telemetry.cmd_telemetry(args))
+
+    # A missing destination and a local status check must stay offline,
+    # including the update check and product telemetry.
+    if args.command == "login" and (args.status or not (args.endpoint or "").strip()):
+        sys.exit(cmd_login(args))
 
     # A standalone report must be the only possible request, even on refusal.
     if args.command == "push" and (args.evidence_only is not None or args.explain):

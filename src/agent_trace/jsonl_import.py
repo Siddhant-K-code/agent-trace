@@ -35,6 +35,17 @@ from .transcript_import import transcript_format
 # is not a Claude transcript, whatever the file is called.
 _CLAUDE_RECORD_TYPES = ("user", "assistant", "system", "summary")
 
+# The forms of `agent-strace import`, printed when no path is given. The
+# synopsis in docs/commands.md lists the same lines.
+IMPORT_USAGE = (
+    "agent-strace import <path>",
+    "agent-strace import --grade-firewall <aw_session.jsonl|-> [--format text|json]",
+    "agent-strace import --discover [--claude-dir DIR] [--copilot-dir DIR] [--codex-dir DIR]",
+    "agent-strace import --enrich [--with-text] <events.jsonl>",
+    "agent-strace import --entire [CHECKPOINT_ID ...] [--commits RANGE]",
+    "agent-strace import --claude-action <claude-execution-output.json>",
+)
+
 _TOKEN_KEYS = (
     "input_tokens",
     "output_tokens",
@@ -171,7 +182,7 @@ def _discover(args: argparse.Namespace) -> int:
         sys.stdout.write(f"\nFound {len(sessions)} Claude Code sessions:\n\n")
         for s in sessions:
             sys.stdout.write(
-                f"  {s['session_id'][:12]}  {s['size_kb']:>6} KB  {s['project']}\n"
+                f"  {inert(s['session_id'][:12]):<12}  {s['size_kb']:>6} KB  {inert(str(s['path']))}\n"
             )
     for fmt, title in (("copilot", "GitHub Copilot sessions"), ("codex", "Codex rollouts")):
         found = [entry for entry in others if entry["format"] == fmt]
@@ -245,6 +256,23 @@ def cmd_import(args: argparse.Namespace) -> int:
 
         return cmd_import_entire(args)
 
+    # Flags that cannot work together are usage errors: exit 2, before the
+    # trace store is touched.
+    enrich = getattr(args, "enrich", False)
+    with_text = getattr(args, "with_text", False)
+    if args.discover:
+        ignored = [flag for flag, value in (
+            ("a path", args.path),
+            ("--enrich", enrich),
+            ("--with-text", with_text),
+        ) if value]
+        if ignored:
+            sys.stderr.write(f"import: --discover cannot be combined with {', '.join(ignored)}\n")
+            return 2
+    elif with_text and not enrich:
+        sys.stderr.write("import: --with-text needs --enrich\n")
+        return 2
+
     store = TraceStore(args.trace_dir)
 
     if args.discover:
@@ -253,19 +281,13 @@ def cmd_import(args: argparse.Namespace) -> int:
     if claude_action is not None:
         args.path = claude_action
     elif not args.path:
-        sys.stderr.write("Usage: agent-strace import <session.jsonl>\n")
-        sys.stderr.write("       agent-strace import --enrich [--with-text] <events.jsonl>\n")
-        sys.stderr.write("       agent-strace import --discover\n")
-        sys.stderr.write("       agent-strace import --entire [CHECKPOINT_ID ...] [--commits RANGE]\n")
-        sys.stderr.write("       agent-strace import --claude-action <claude-execution-output.json>\n")
+        sys.stderr.write(f"Usage: {IMPORT_USAGE[0]}\n")
+        for line in IMPORT_USAGE[1:]:
+            sys.stderr.write(f"       {line}\n")
         return 1
 
-    with_text = getattr(args, "with_text", False)
-    if getattr(args, "enrich", False):
+    if enrich:
         return _enrich(args, store)
-    if with_text:
-        sys.stderr.write("--with-text needs --enrich\n")
-        return 1
 
     try:
         if claude_action is not None:
@@ -965,7 +987,9 @@ def discover_claude_sessions(
     Returns
     -------
     list[dict]
-        List of session info dicts with 'path', 'project', 'session_id'.
+        List of session info dicts with 'path', 'session_id' and 'size_kb'.
+        No project folder is given: Claude Code turns every '/' in it into
+        '-' in the directory name, so a folder with a '-' cannot be read back.
     """
     projects_dir = _resolve(claude_dir) / "projects"
     try:
@@ -982,8 +1006,6 @@ def discover_claude_sessions(
         except OSError:
             continue
 
-        project_name = _decode_project_path(project_dir.name)
-
         for jsonl_file in jsonl_files:
             try:
                 st = jsonl_file.stat()
@@ -995,21 +1017,9 @@ def discover_claude_sessions(
             sessions.append(
                 {
                     "path": jsonl_file,
-                    "project": project_name,
                     "session_id": jsonl_file.stem,
                     "size_kb": st.st_size // 1024,
                 }
             )
 
     return sessions
-
-
-def _decode_project_path(encoded: str) -> str:
-    """Decode Claude Code's encoded project directory name.
-
-    Claude Code encodes a path by replacing each '/' with '-' and prepending '-'.
-    e.g. '-home-user-proj-myapp' -> '/home/user/proj/myapp'
-    """
-    if not encoded.startswith("-"):
-        return encoded
-    return encoded.replace("-", "/")

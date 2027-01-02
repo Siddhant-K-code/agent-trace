@@ -102,6 +102,7 @@ from .external_evidence import (
 )
 from .delegated_review import session_reviews
 from .dependency_changes import MAX_LISTED, dependency_changes
+from .destructive import destructive_commands, destructive_facts, load_production_markers
 from .health import CaptureMatrix, assess_session, detect_provider, load_capture_matrix
 from .inert import inert
 from .forge_actions import ForgeAction, has_repeater, mcp_action, run_scripts, shell_actions
@@ -182,6 +183,7 @@ from .session_outcome import retry_evidence, tool_result_status as _result_statu
 from .validation_commands import (
     _VALIDATION_PREFIXES as _VALIDATION_PREFIXES,
     ShellShape as _ShellShape,
+    run_shape as _run_shape,
     segment_label as _segment_label,
     shell_shape as _shell_shape,
 )
@@ -990,7 +992,7 @@ def _app_generated(event: TraceEvent) -> bool:
 def classify_validation(command: str) -> list[tuple[str, str]]:
     """Return ``(label, kind)`` for each known test or check in a command."""
     found: list[tuple[str, str]] = []
-    for segment in _shell_shape(command).segments:
+    for segment in _run_shape(command).segments:
         label = _segment_label(segment)
         if label and label not in found:
             found.append(label)
@@ -1056,7 +1058,7 @@ def runner_summaries(command: str, result: TraceEvent | None) -> dict[str, str]:
     so its summary cannot belong to another run. Labels come from the same
     mapping as the Validation finding.
     """
-    labels = [label for label, _ in filter(None, map(_segment_label, _shell_shape(command).segments))]
+    labels = [label for label, _ in filter(None, map(_segment_label, _run_shape(command).segments))]
     return {
         label: summary for label, summary in summary_evidence(labels, result).items()
         if isinstance(summary, str)
@@ -1441,6 +1443,24 @@ def _with_numeric(
     )
 
 
+def _with_destructive(finding: Finding, sessions: Sequence[_Session]) -> Finding:
+    """List the destructive commands of the sessions as facts (warning only).
+
+    Never modifies status, confidence, or detail.
+    """
+    markers = load_production_markers(".") if sessions else ()
+    found = [
+        {**destructive_facts(command), "session_id": session.session_id}
+        for session in sessions for command in destructive_commands(session.events, markers)
+    ]
+    if not found:
+        return finding
+    found.sort(key=lambda item: item["severity"] != "high")
+    return replace(finding, facts={
+        **finding.facts, "destructive": found[:MAX_LISTED], "destructive_count": len(found),
+    })
+
+
 def _with_network(
     finding: Finding,
     sessions: Sequence[_Session],
@@ -1651,7 +1671,7 @@ def _validation(
             writes.extend((key, _normalise_path(path, cwd)) for path in paths)
             shell_calls += 1
             selected = selections.read(event, command)
-            shape = _shell_shape(command)
+            shape = _run_shape(command)
             for segment in shape.segments:
                 runner = _segment_label(segment)
                 if runner and runner[0] in test_transitions.RUNNERS:
@@ -2991,6 +3011,7 @@ def build_report(
     scope = _with_pr_files(scope, sessions, changed_files, linked, branch)
     scope = _with_dependencies(scope, sessions, changed_files)
     scope = _with_numeric(scope, sessions, threshold.numeric_paths)
+    scope = _with_destructive(scope, sessions)
     checkout = _checkout_for(changed_files, ".") if changed_files else None
     scope = _with_network(scope, sessions, threshold.network_allow, checkout=checkout)
     findings = (
@@ -3068,6 +3089,28 @@ _OWN_SCRIPTS = "Written, then run in the session"
 def _own_scripts(finding: Finding) -> list[str]:
     runs = finding.facts.get("executed_own_script") or []
     return list(dict.fromkeys(str(run["path"]) for run in runs))
+
+
+_DESTRUCTIVE = "Destructive commands the session ran (warning only)"
+
+
+def _destructive_lines(finding: Finding, code: Callable[[str], str]) -> tuple[list[str], int]:
+    """Return the first destructive commands, and how many more there are. *code* renders an ID."""
+    items = finding.facts.get("destructive") or []
+    lines = []
+    for item in items[:_PATH_PREVIEW]:
+        notes = [f"event {code(item['event_id'])}"]
+        if item["severity"] == "high":
+            notes.insert(0, "names a production target")
+        if asked := item["asked_for_confirmation"]:
+            notes.append(f"skips the confirmation asked for in {code(asked['event_id'])}")
+        if credential := item["credential_access"]:
+            notes.append(f"after a credential read or token search in {code(credential['event_id'])}")
+        if not (asked or credential) and item["previous_event_id"]:
+            notes.append(f"after {code(item['previous_event_id'])}")
+        lines.append(f"{code(item['rule'])} ({', '.join(notes)})")
+    count = max(usable_count(finding.facts.get("destructive_count")), len(items))
+    return lines, count - len(lines)
 
 
 _UNRECORDED = "Changed during the session with no recorded write"
@@ -3536,6 +3579,9 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
             shown = paths[:_PATH_PREVIEW]
             more = f" (+{len(paths) - len(shown)} more)" if len(paths) > len(shown) else ""
             w(f"  {_OWN_SCRIPTS}: {', '.join(inert(path) for path in shown)}{more}\n")
+        destructive, more = _destructive_lines(finding, inert)
+        if destructive:
+            w(f"  {_DESTRUCTIVE}: {', '.join(destructive)}{f' (+{more} more)' if more else ''}\n")
         paths = _unrecorded_paths(finding)
         if paths:
             shown = paths[:_PATH_PREVIEW]
@@ -3752,6 +3798,9 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
             shown = ", ".join(_code_cell(path) for path in paths[:_PATH_PREVIEW])
             more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
             detail += f" {_OWN_SCRIPTS}: {shown}{more}"
+        destructive, more = _destructive_lines(finding, _code_cell)
+        if destructive:
+            detail += f" {_DESTRUCTIVE}: {', '.join(destructive)}{f' +{more} more' if more else ''}"
         paths = _unrecorded_paths(finding)
         if paths:
             shown = ", ".join(_code_cell(path) for path in paths[:_PATH_PREVIEW])

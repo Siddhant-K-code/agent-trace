@@ -571,6 +571,20 @@ class TestLinking(OutcomesCase):
                 self.setUp()
                 self.assertEqual(self.merge(message), expected)
 
+    def test_the_subject_bitbucket_gives_a_squash(self):
+        for message, expected in (
+            ("Merged in bugfix/zero (pull request #12)\n\nImprove total", "rewritten"),
+            ("Merged in x (pull request #12)\n\nFix the zero case", "fixed"),
+            ("Merged in the zero fix", "fixed"),
+        ):
+            with self.subTest(message=message):
+                self.setUp()
+                self.write()
+                self.commit("feat: total (#7)", START + 60, {"app.py": _text(LINES)})
+                # One parent: Bitbucket writes the same subject for a squash as for a merge.
+                self.commit(message, START + DAY, {"app.py": self.changed(1, "    amount = 1")})
+                self.assertEqual(self.outcome().outcome, expected)
+
     def inner_merge(self, message):
         """Return the outcome when a merge inside the pull request changes the file."""
         self.write()

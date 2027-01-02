@@ -1,7 +1,9 @@
-"""On-call readiness report: which agent-modified files haven't you read?
+"""On-call readiness report: which files did agents write that you should read?
 
-Cross-references agent-modified files from the trace store against your
-git read history to identify cognitive gaps before an on-call rotation.
+Lists the files that agents wrote in recent sessions of the trace store,
+with the lines git shows changed in each, before an on-call rotation. Your
+commits do not take a file off the list: the commit that lands an agent's
+change is usually made as you, so it does not show that you read the file.
 
 Usage:
     agent-strace oncall --rotation-start 2026-04-25
@@ -21,12 +23,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TextIO
 
-from .event_data import (
-    object_field,
-    require_object_event_data,
-    require_usable_timestamps,
-    str_field,
-)
+from .event_data import require_object_event_data, require_usable_timestamps
+from .file_writes import session_writes, write_data_event_types
 from .inert import inert
 from .models import EventType, usable_object, usable_text, usable_time
 from .session_paths import absolute_cwd, cwd_forms, normalise_path, resolve_path
@@ -54,35 +52,28 @@ class OncallReport:
     total_reading_minutes: float
     scope_glob: str
     agent_sessions_scanned: int
+    # Sessions in the window whose events could not be loaded. They are in
+    # agent_sessions_scanned, and none of their files is listed.
+    sessions_unreadable: int = 0
+
+
+def parse_rotation_start(value: str) -> datetime:
+    """Return the ``--rotation-start`` date, ``YYYY-MM-DD`` in UTC.
+
+    Raises ValueError, with the message to print, for any other value.
+    """
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    except ValueError:
+        raise ValueError(
+            f"cannot read --rotation-start {value!r}: "
+            "use a UTC date as YYYY-MM-DD, such as 2026-04-25"
+        ) from None
 
 
 # ---------------------------------------------------------------------------
 # Git helpers
 # ---------------------------------------------------------------------------
-
-def _git_author_files(repo: str, author_email: str, since: str) -> set[str]:
-    """Return files touched by the given author since a date."""
-    try:
-        result = subprocess.run(
-            ["git", "-C", repo, "log", f"--since={since}",
-             f"--author={author_email}", "--name-only", "--format="],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
-        )
-        return {line.strip() for line in result.stdout.splitlines() if line.strip()}
-    except Exception:
-        return set()
-
-
-def _git_user_email(repo: str) -> str:
-    try:
-        result = subprocess.run(
-            ["git", "-C", repo, "config", "user.email"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
-        )
-        return result.stdout.strip()
-    except Exception:
-        return ""
-
 
 def _worktree_roots(repo: str) -> tuple[str, dict[str, str]]:
     """Return the root that holds ``repo``, and the worktree of each root path.
@@ -185,7 +176,8 @@ def _reading_minutes(lines: int) -> float:
 # Analysis
 # ---------------------------------------------------------------------------
 
-# analyse_oncall reads the data of every event of these types.
+# analyse_oncall reads the time of every event of these types. The data it
+# reads are those of file_writes.write_data_event_types.
 ONCALL_DATA_EVENT_TYPES = frozenset({EventType.TOOL_CALL, EventType.FILE_WRITE})
 
 
@@ -239,12 +231,15 @@ def analyse_oncall(
     repo: str = ".",
     since_days: int = 30,
 ) -> OncallReport:
-    """Identify agent-modified files the user hasn't read since they were changed."""
-    # Parse rotation start
-    try:
-        rot_dt = datetime.strptime(rotation_start, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-    except ValueError:
-        rot_dt = datetime.now(tz=timezone.utc)
+    """List the files agents wrote, for the user to read before a rotation.
+
+    The files are those the sessions that started in the last *since_days*
+    days wrote, as :func:`~agent_trace.file_writes.session_writes` counts
+    writes. Every such file is listed, committed or not (see the module
+    docstring). Raises ValueError when *rotation_start* is not a
+    ``YYYY-MM-DD`` date (see :func:`parse_rotation_start`).
+    """
+    rot_dt = parse_rotation_start(rotation_start)
     days_until = max(0, (rot_dt - datetime.now(tz=timezone.utc)).days)
 
     # Collect agent-modified files from trace store
@@ -256,6 +251,7 @@ def analyse_oncall(
     root_cache: dict[str, str | None] = {}
 
     sessions_scanned = 0
+    sessions_unreadable = 0
     for meta in all_metas:
         # A start that is not a usable time is in no window.
         started = usable_time(meta.started_at)
@@ -265,9 +261,11 @@ def analyse_oncall(
         try:
             events = store.load_events(meta.session_id)
         except Exception:
+            sessions_unreadable += 1
             continue
+        # The data session_writes reads (see file_writes.write_data_event_types).
         require_object_event_data(
-            events, event_types=ONCALL_DATA_EVENT_TYPES, session_id=meta.session_id
+            events, event_types=write_data_event_types(events), session_id=meta.session_id
         )
         # The newest write of each path wins, and its time goes to git log.
         require_usable_timestamps(
@@ -278,42 +276,22 @@ def analyse_oncall(
             working_dir = usable_text(usable_object(meta.attribution).get("working_dir"))
             # Without a usable directory, a relative path is taken from --repo's root.
             real_dir = _real_dir(working_dir) or repo_root
-        for event in events:
-            if event.event_type not in (EventType.TOOL_CALL, EventType.FILE_WRITE):
-                continue
-            args = object_field(event.data, "arguments", {}) or {}
-            tool = str_field(event.data, "tool_name", "").lower()
-            path = str(args.get("file_path") or args.get("path") or
-                       event.data.get("path") or "")
-            if not path:
-                continue
-            if tool not in ("write", "edit", "create", "str_replace", "file_write", ""):
-                if event.event_type != EventType.FILE_WRITE:
+        for index, paths in session_writes(events).items():
+            event = events[index]
+            for path in paths:
+                # Apply scope filter
+                if scope_glob != "**" and not _in_scope(
+                    path, scope_glob, roots, working_dir, real_dir, root_cache
+                ):
                     continue
-            # Apply scope filter
-            if scope_glob != "**" and not _in_scope(
-                path, scope_glob, roots, working_dir, real_dir, root_cache
-            ):
-                continue
-            # Keep the most recent modification
-            existing_ts, _ = agent_modified.get(path, (0.0, ""))
-            if event.timestamp > existing_ts:
-                agent_modified[path] = (event.timestamp, meta.session_id)
-
-    # Get files the user has touched via git since each agent modification
-    user_email = _git_user_email(repo)
-    since_label = f"{since_days} days ago"
-    user_touched = _git_author_files(repo, user_email, since_label) if user_email else set()
+                # Keep the most recent modification
+                existing_ts, _ = agent_modified.get(path, (0.0, ""))
+                if event.timestamp > existing_ts:
+                    agent_modified[path] = (event.timestamp, meta.session_id)
 
     # Build unread file list
     unread: list[UnreadFile] = []
     for path, (mod_ts, sid) in agent_modified.items():
-        # Check if user touched this file after the agent modified it
-        if path in user_touched:
-            # User touched it — check if it was after the agent modification
-            # (git log doesn't give per-file timestamps easily, so we conservatively
-            # include files where the agent modification is recent)
-            pass
         lines = _git_lines_changed(repo, path, mod_ts)
         unread.append(UnreadFile(
             path=path,
@@ -335,6 +313,7 @@ def analyse_oncall(
         total_reading_minutes=total_minutes,
         scope_glob=scope_glob,
         agent_sessions_scanned=sessions_scanned,
+        sessions_unreadable=sessions_unreadable,
     )
 
 
@@ -378,15 +357,23 @@ def format_oncall(report: OncallReport, out: TextIO = sys.stdout) -> None:
 # ---------------------------------------------------------------------------
 
 def cmd_oncall(args: argparse.Namespace) -> int:
-    store = TraceStore(args.trace_dir)
     rotation_start = getattr(args, "rotation_start", "") or ""
     if not rotation_start:
         sys.stderr.write("--rotation-start is required (e.g. 2026-04-25)\n")
         return 1
+    try:
+        parse_rotation_start(rotation_start)
+    except ValueError as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 1
 
+    store = TraceStore(args.trace_dir)
     scope = getattr(args, "scope", "**") or "**"
     repo = getattr(args, "repo", ".") or "."
-    since_days = getattr(args, "since_days", 30) or 30
+    # 0 is 0 days, which no session started in.
+    since_days = getattr(args, "since_days", None)
+    if since_days is None:
+        since_days = 30
 
     report = analyse_oncall(
         store,
@@ -395,5 +382,7 @@ def cmd_oncall(args: argparse.Namespace) -> int:
         repo=repo,
         since_days=since_days,
     )
-    format_oncall(report)
+    if report.sessions_unreadable:
+        sys.stderr.write(f"Skipped {report.sessions_unreadable} unreadable session(s).\n")
+    format_oncall(report, sys.stdout)
     return 0

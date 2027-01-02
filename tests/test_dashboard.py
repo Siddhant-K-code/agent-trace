@@ -2,6 +2,7 @@
 
 import io
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -10,11 +11,13 @@ from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from agent_trace.cli import build_parser
 from agent_trace.cost import estimate_cost
 from agent_trace.dashboard import (
     DashboardReport,
     SessionSummary,
     build_dashboard,
+    cmd_dashboard,
     format_dashboard,
     render_html_dashboard,
 )
@@ -115,6 +118,43 @@ class TestBuildDashboard(unittest.TestCase):
         report = build_dashboard(store)
         self.assertGreaterEqual(report.success_rate, 0.0)
         self.assertLessEqual(report.success_rate, 1.0)
+
+
+class TestDashboardLimit(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.traces = os.path.join(tmp, "traces")
+        self.page = os.path.join(tmp, "page.html")
+        for _ in range(2):
+            TraceStore(self.traces).create_session(SessionMeta(agent_name="test-agent"))
+
+    def _run(self, *argv):
+        args = build_parser().parse_args(["--trace-dir", self.traces, "dashboard", *argv])
+        out, err = io.StringIO(), io.StringIO()
+        with patch("sys.stdout", out), patch("sys.stderr", err):
+            rc = cmd_dashboard(args)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_a_limit_below_1_is_refused(self):
+        for value in ("0", "-1"):
+            with self.subTest(value=value):
+                rc, out, err = self._run("--limit", value, "-o", self.page)
+                self.assertEqual(rc, 1)
+                self.assertEqual(out, "")
+                self.assertEqual(err, "invalid --limit value: use a number of sessions, 1 or more\n")
+                self.assertFalse(os.path.exists(self.page))
+
+        rc, out, _ = self._run("--limit", "1", "-o", self.page)
+        self.assertEqual((rc, out), (0, f"Dashboard written to {self.page}\n"))
+        with open(self.page, encoding="utf-8") as f:
+            self.assertEqual(f.read().count("<tr class="), 1)
+        os.remove(self.page)
+
+        # --trend does not read --limit.
+        rc, _, err = self._run("--trend", "--limit", "0", "--html", self.page)
+        self.assertEqual((rc, err), (0, ""))
+        self.assertTrue(os.path.exists(self.page))
 
 
 class TestDashboardSessionEnd(unittest.TestCase):

@@ -187,6 +187,7 @@ look at: [approvals and merges the session submitted](review.md#approvals-and-me
 [packages it installed](review.md#packages-the-session-installed),
 [dependency changes](review.md#dependency-changes),
 [network activity](review.md#network-activity),
+[destructive commands](review.md#destructive-commands),
 [changes to the files that control capture](review.md#changes-to-the-files-that-control-capture),
 a passing retry that [ran fewer tests](review.md#a-passing-retry-ran-fewer-tests)
 or [changed the failing assertion](review.md#a-passing-retry-changed-the-failing-assertion),
@@ -209,7 +210,7 @@ Most of them never change a status. Each section says when one does.
 | `--cognitive-debt FILE` | JSON from `cognitive-debt --format json`. Reads `schema_version` 1 and `status`. `unknown` is unavailable, never a pass. |
 | `--cognitive-debt-mode report\|check` | `report` adds the result. `check` also fails unless the result is a pass (default: `report`). |
 | `--artifact-url URL` | https URL of the uploaded artifact. Without it, files are shown as not uploaded. |
-| `--commits RANGE` | Git revision range to read `Entire-Checkpoint`, `Agent-Logs-Url`, `Claude-Session`, `Amp-Thread-ID`, `Assisted-by`, `Generated-by` and `Made-with` trailers, agent co-authors, Copilot cloud agent and Google Jules authors, and aider name suffixes from |
+| `--commits RANGE` | Git revision range to read `Entire-Checkpoint`, `Agent-Logs-Url`, `Claude-Session`, `Amp-Thread-ID`, `Assisted-by`, `Generated-by` and `Made-with` trailers, agent co-authors, Copilot cloud agent authors, Google Jules authors and committers, and aider name suffixes from |
 | `--otel-logs FILE` | Claude Code OpenTelemetry logs export, OTLP JSON or JSON Lines, to read `safety_event` from |
 | `--agent-trace-records FILE` | [Agent Trace](git-ai-and-agent-trace.md) records to read line attribution from: one JSON record, a JSON array, or JSON Lines |
 | `--publish-note` | Write the findings to a git note on HEAD in `refs/notes/agent-strace`. Needs a session named on the command line or matched by branch. A branch match whose sessions wrote none of the pull request's files (`branch_unverified`) is refused: name the session. See [review notes](review.md#review-notes). |
@@ -600,7 +601,7 @@ permissions:
   pull-requests: write
 
 steps:
-  - uses: Siddhant-K-code/agent-trace@v0.164.0
+  - uses: Siddhant-K-code/agent-trace@v0.166.0
     with:
       config: .agent-evals.yaml
       baseline: .agent-evals-baseline.json
@@ -735,8 +736,8 @@ Print or install hooks config for supported agent CLIs. `--cli claude` prints Cl
 | `--no-redact` | off | Disable automatic secret redaction in generated hook commands |
 | `--code-state` | off | Also record which code each test or check ran on. Adds `--code-state` to the hook that runs before a tool. See [Code state around checks](setup.md#code-state-around-checks). Not allowed with `--managed` or `--cli copilot-cloud`, and not applied where an agent-trace plugin registers the hooks |
 | `--global` | off | Install hooks for every agent, or the `--cli` agent, at user level with `hook --scope user`. They record only inside git repositories, skip repositories that are turned off or have their own agent-strace hooks, and drop an event another agent-strace hook for that agent just recorded. Merges into `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`) and `~/.cursor/hooks.json` (`CURSOR_CONFIG_DIR` is ignored) and backs each up once as `<name>.agent-strace.bak`; writes nothing if any file cannot be merged. Cannot be combined with `--managed`, `--cli copilot-cloud` or `--live`. See [Global setup](setup.md#global-setup) |
-| `--disable-here` | off | Turn global hooks off in the current git repository with `git config --local agent-trace.enabled false`. Outside a git repository, exits 1 and prints a `folders` rule to add instead. Also exits 1 when a rule that takes precedence keeps global hooks on. Cannot be combined with `--global`, `--cli`, `--verify` or `--managed` (exit 2) |
-| `--enable-here` | off | Remove `--disable-here` for the current git repository, setting `agent-trace.enabled` to `true` when a settings rule or global git config would still turn it off. Outside a git repository, exits 1. Cannot be combined with `--global`, `--cli`, `--verify` or `--managed` (exit 2) |
+| `--disable-here` | off | Turn global hooks off in the current git repository with `git config --local agent-trace.enabled false`. Outside a git repository, exits 1 and prints a `folders` rule to add instead. Also exits 1 when a rule that takes precedence keeps global hooks on. Cannot be combined with `--global`, `--cli`, `--verify`, `--managed`, `--redact`, `--no-redact` or `--code-state` (exit 2); earlier versions ignored the last three |
+| `--enable-here` | off | Remove `--disable-here` for the current git repository, setting `agent-trace.enabled` to `true` when a settings rule or global git config would still turn it off. Outside a git repository, exits 1. Cannot be combined with `--global`, `--cli`, `--verify`, `--managed`, `--redact`, `--no-redact` or `--code-state` (exit 2); earlier versions ignored the last three |
 | `--managed` | off | Print machine-wide hooks for Copilot CLI policy (`/etc/github-copilot/policy.d/agent-strace.json`, or `C:\ProgramData\GitHub\Copilot\policy.d\` on Windows) or a Claude Code managed settings drop-in (`managed-settings.d/agent-strace.json`), and print the target path on standard error. Writes nothing. Hooks run an absolute `agent-strace` path in exec form with `hook --metadata-only`. Requires `--cli copilot` or `--cli claude`; `--no-redact` is rejected. With `--verify`, read-only check of the installed managed files: root ownership and permissions (POSIX), one metadata-only hook per event, managed `disableAllHooks`, and the executable version; warns on user-level agent-trace hooks and an enabled agent-trace Copilot CLI plugin. `--live` works with `--cli claude` only. See [Platform-team install](platform-install.md) |
 | `--executable PATH` | `agent-strace` on `PATH` | With `--managed`, the absolute path the hooks run |
 
@@ -793,7 +794,7 @@ declares known gaps, so their sessions are at least `partial`.
 |---|---|
 | `--format text\|json` | Output format (default: `text`) |
 | `--tool-evidence` | List each tool call, its linked result or error, and whether the trace kept the reply |
-| `--commits RANGE` | Git revision range, such as `origin/main..HEAD`, to read `Entire-Checkpoint`, `Agent-Logs-Url`, `Claude-Session`, `Amp-Thread-ID`, `Assisted-by`, `Generated-by` and `Made-with` trailers, agent co-authors, Copilot cloud agent and Google Jules authors, and aider name suffixes from |
+| `--commits RANGE` | Git revision range, such as `origin/main..HEAD`, to read `Entire-Checkpoint`, `Agent-Logs-Url`, `Claude-Session`, `Amp-Thread-ID`, `Assisted-by`, `Generated-by` and `Made-with` trailers, agent co-authors, Copilot cloud agent authors, Google Jules authors and committers, and aider name suffixes from |
 | `--otel-logs FILE` | Claude Code OpenTelemetry logs export (OTLP JSON or JSON Lines) to read `safety_event` from |
 | `--agent-trace-records FILE` | [Agent Trace](git-ai-and-agent-trace.md) records (one record, a JSON array, or JSON Lines) to read line attribution from |
 
@@ -1015,7 +1016,7 @@ This mode skips import, storage and telemetry. Only this mode accepts
 produced, including unavailable measurements.
 Unreadable or invalid input exits 1. Conflicting import modes exit 2.
 
-`--discover` lists available sessions in `~/.claude/projects/` (`--claude-dir`), Copilot's `session-state/<id>/events.jsonl` files (`--copilot-dir`, default `$COPILOT_HOME` or `~/.copilot`) and Codex rollouts under `sessions/` and `archived_sessions/` (`--codex-dir`, default `$CODEX_HOME` or `~/.codex`). It reads only each Copilot and Codex file's first line, lists the session's working directory and path, and leaves out Codex Guardian review threads. It lists only regular files, or symlinks to them, and skips entries it cannot read, such as a broken symlink. For a Claude Code session it lists the start of the session ID, the size and the project directory. It does not list Amp threads: export one with `amp threads export`. When it finds no session, it prints `No Claude Code, GitHub Copilot or Codex sessions found.` and exits 1. The imported session starts with a `session_start` event, which holds the `cwd` when the log records a working directory.
+`--discover` lists available sessions in `~/.claude/projects/` (`--claude-dir`), Copilot's `session-state/<id>/events.jsonl` files (`--copilot-dir`, default `$COPILOT_HOME` or `~/.copilot`) and Codex rollouts under `sessions/` and `archived_sessions/` (`--codex-dir`, default `$CODEX_HOME` or `~/.codex`). It reads only each Copilot and Codex file's first line, lists the session's working directory and path, and leaves out Codex Guardian review threads. It lists only regular files, or symlinks to them, and skips entries it cannot read, such as a broken symlink. For a Claude Code session it lists the first 12 characters of the session ID, as the Copilot and Codex lines do, the size and the path of the `.jsonl` file. Earlier versions listed a project directory guessed from the folder name, which was wrong for a path with a `-` in it, and no file path. It does not list Amp threads: export one with `amp threads export`. When it finds no session, it prints `No Claude Code, GitHub Copilot or Codex sessions found.` and exits 1. `--discover` cannot be combined with a path, `--enrich` or `--with-text` (exit 2); earlier versions ignored them. The imported session starts with a `session_start` event, which holds the `cwd` when the log records a working directory.
 
 A file whose first character is `[` and that parses as a Claude Code Action
 execution file is read as one, whatever it is called; see
@@ -1092,9 +1093,20 @@ These errors print one line to stderr, exit 1 and write nothing:
   an `aw_session.jsonl` file has a missing, invalid or unsupported
   `session.format` header (see [The header](gh-aw.md#the-header)) or an
   invalid `session.checkpoint` (see [The checkpoint](gh-aw.md#the-checkpoint)).
-- `--with-text needs --enrich`: `--with-text` was given without `--enrich`.
 
 With no path and no mode, `import` prints its usage lines and exits 1.
+
+Flags that cannot work together are usage errors: `import` prints one line
+to stderr, exits 2 and writes nothing. `import: --with-text needs --enrich`
+is one; earlier versions exited 1 for it.
+
+Exit codes of `import`, other than `--entire` (see [Entire checkpoints](#entire-checkpoints)):
+
+| Code | Meaning |
+|---|---|
+| `0` | The session was imported or enriched, or was already imported; `--discover` listed a session; or `--grade-firewall` printed a report |
+| `1` | No path and no mode, or `--enrich` with no path; a log that is missing, cannot be read, imported or enriched; `--discover` found no session; or `--grade-firewall` input that cannot be read or is invalid |
+| `2` | Flags that cannot work together: `--with-text` without `--enrich`; `--discover` with a path, `--enrich` or `--with-text`; `--claude-action` with a path or another mode; `--commits` without `--entire`; `--format` without `--grade-firewall`, or `--grade-firewall` with no path or another mode. Also a flag `import` does not know |
 
 For an `aw_session.jsonl` file, the summary also prints whether its
 checkpoint verified (`Checkpoint verified: sha256 a3632efd898f…, 721
@@ -1430,13 +1442,21 @@ and, if you opt in, automatic uploads of new hook sessions. Live hook
 streaming uses separate settings, `AGENT_STRACE_ENDPOINT` and
 `AGENT_STRACE_AUTH_KEY`. Supply `--endpoint` except with `--status`.
 
+Copy the sign-in command from your dashboard or ask your collector administrator
+for the URL to use in `agent-strace login --endpoint COLLECTOR_URL`. If you omit
+the endpoint when signing in, `login` exits with code 2 without sending a
+request, even if you have a saved key.
+
+HTTP 403 during sign-in means the collector refused the request. If GitHub
+sign-in is invite-only, use the invited GitHub account.
+
 `login` gets the key from the collector's
 [sign-in](collector-contract.md#sign-in):
 
 1. It shows the machine name, then sends `POST /auth/device` with it. It
    shows the page and the code the collector answers, and the page with the
-   code filled in when the collector sends one. It opens no browser and names
-   no sign-in service: the collector chooses that.
+   code filled in when the collector sends one. The collector chooses the
+   sign-in service. The CLI does not open a browser.
 2. It polls `POST /auth/token`. It waits `interval` seconds before the first
    poll and between polls, and adds 5 seconds after each `slow_down`. After a
    timeout, a refused or dropped connection, or a 429, 500, 502, 503 or 504,
@@ -1478,7 +1498,9 @@ stops `login` the same way: it saves nothing, and says the collector may
 have made a key.
 
 `login` then checks the key once with `GET /sessions`, and stops with the
-collector's answer if it is not `200`. Those are the only requests it makes.
+collector's answer if it is not `200`. These are the only requests to the
+collector. With an explicit endpoint, the CLI may also check for updates
+and send product telemetry, depending on your settings.
 For an `http` endpoint it uses no proxy, so `http_proxy` cannot send the key
 to another host in clear text. For `https` it uses the proxy settings, as the
 hooks do.
@@ -1805,7 +1827,11 @@ Cargo, Jest, Vitest, Mocha, RSpec, Deno or Bun run that reports no passing
 test, because all were skipped or none matched, reads unknown. Other
 runners can read passed after running no test. Where
 [`review`](#review) reports the exit status, push can report nothing or
-unknown.
+unknown. The runs are the ones [`review` reads](review.md#commands-that-count-as-tests-and-checks),
+also behind a wrapper such as `timeout` or `sudo` and in the script of a
+call that is one `bash -c` command, and `--evidence-only` counts the same
+runs. A `bash -c` run reads `unknown` for `invocation` and `selection`, so
+it earns no retry credit.
 
 For a retry, `prior_seq` identifies the preceding call of that runner.
 Check `invocation` and `selection` separately. Running `pytest -q a.py`
@@ -5370,8 +5396,9 @@ Live session monitor with kill-switch rules.
 | `--tenant-id ID` | Tag the session and all events; defaults to `AGENT_STRACE_TENANT_ID` |
 
 `--timeout` and `--budget` kill whatever `--on-violation` says, with or
-without `--config`. Every other watch check acts with `--on-violation` (or
-`watchers.retry.alert` from `--config`), including `--max-duration`,
+without `--config`, and the built-in rule `destructive` only warns. Every other
+watch check acts with `--on-violation` (or `watchers.retry.alert` from
+`--config`), including `--max-duration`,
 `--max-cost` and the file's duration and cost limits. They set the same
 limits as `--timeout` and `--budget`, but a default (1800 seconds and $10)
 always applies, so they kill only when that action is `kill`. A project
@@ -5747,6 +5774,7 @@ agent has exited, or its PID now belongs to another process.
 | `budget:N` | Sets the cost limit to N dollars. N is a finite number, 0 or more, and may start with one `$`. Like `--max-cost`, it acts with `--on-violation` and does not kill as `--budget` does. It may lower a cost limit that kills, but never raises it (see below) |
 | `timeout:D` | Sets the duration limit to D, a duration more than 0 such as `30m` or `2h`. Like `--max-duration`, it acts with `--on-violation`, so unlike `--timeout` it kills only when that action is `kill`; it is then checked on every poll cycle, as `--timeout` is. It may lower a duration limit that kills, but never raises it (see below) |
 | `cognitive-debt`, `cognitive-debt:N` | Alert when the session has modified files that have not had human review. N is the threshold, from 0 to 1; without it, `cognitive_debt_threshold` from `--config` is used, or 0.8 |
+| `destructive` | Warn about a [destructive command](review.md#destructive-commands), such as `terraform destroy` or `DROP DATABASE`. Takes no value. It never pauses or kills the agent: when the action is `pause`, `kill` or `require_approval`, the warning goes to the alert log instead. Watch reads `destructive.production_markers` from `.agent-strace.yaml` at startup, not from `--config`, and knows only the calls after it starts |
 
 A cost limit kills when it comes from `--budget` or `per_session_max`, or
 from `--max-cost`, `watchers.cost.max_dollars` or `budget:N` while the
@@ -5809,7 +5837,7 @@ file, which may be missing.
 | `webhook.url` | String: the URL alerts are POSTed to. Empty means no webhook. When `--webhook` is not given, watch refuses at startup a URL it cannot POST to, as for `--webhook` | `""` | `--webhook` |
 | `operation_rules` | Array of objects, each with `tool` (string, default `*`), `pattern` (glob, default `*`), `action` (`alert` or `block`, default `alert`) and `reason` (string). `action` only changes the alert text; what watch does is set by `watchers.retry.alert` | `[]` | |
 | `max_context_pct` | Whole number from 1 to 100 | `90` | `--max-context-pct` |
-| `built_in_rules` | Array of `mcp-poisoning`, `loop` and `cognitive-debt` | `[]` | `--rules` adds to it |
+| `built_in_rules` | Array of `mcp-poisoning`, `loop`, `cognitive-debt` and `destructive` | `[]` | `--rules` adds to it |
 | `cognitive_debt_threshold` | `null`, or a number from 0 to 1 | `null` (0.8 is used) | `--rules cognitive-debt:N` |
 
 Watch checks the file at startup. It refuses the file, prints one line and
@@ -5950,6 +5978,13 @@ the table above. The list is headed `Changed files that control capture` and
 names the event that made each change. It does not change the exit code. See
 [Changes to the files that control capture](review.md#changes-to-the-files-that-control-capture)
 for what counts as a change.
+
+`audit` also lists the destructive commands the session ran, such as
+`terraform destroy`, `DROP DATABASE` or `rm -rf ~`, with the event that came
+right before. It says when the command skipped a confirmation that the program
+had asked for, or came after a credential read. It does not change the exit
+code. See [Destructive commands](review.md#destructive-commands) for the rules
+and for `destructive.production_markers`.
 
 `--verify-chain` checks the session's hash chain first, as [`verify`](#verify)
 does. If the chain is not intact, it prints the `verify` message, skips the
@@ -6410,7 +6445,7 @@ Weekly spend digest: total cost, top sessions, cost by tool, watchdog savings.
 | `--until DATE` | End of the window, in the same forms (default: now). |
 | `--team TEAM` | Keep only sessions whose `team` metadata is exactly TEAM |
 | `--format text\|markdown\|json` | Output format (default: `text`) |
-| `--endpoint URL` | Accepted but not used: reading a remote collector is not implemented, so the report always reads the local store |
+| `--endpoint URL` | Accepted but not used: reading a remote collector is not implemented, so the report always reads the local store. Prints `budget-report: --endpoint is not used yet; reading the local store` on stderr and keeps the exit code |
 
 `--since` and `--until` take a duration as `Nd`, `Nh`, `Nm` or `Ns`, such as `7d` or `24h`, or an ISO date or time. A date, or a time with no zone, is UTC, and the report shows its dates in UTC.
 
@@ -6428,9 +6463,18 @@ A session's modified files are those its write calls and `file_write` events nam
 | `--until DATE` | End of reporting window. Accepts ISO dates or durations like `7d`; default is now |
 | `--by author\|branch\|pr` | Group by git author, active branch, or PR inferred from branch names like `pr-123` (default: `author`) |
 | `--export text\|csv\|json` | Output format (default: `text`). `csv` is intended for spreadsheets and finance workflows |
-| `--outlier-threshold N` | Flag sessions whose cost is above `N` times the report average; default is `2.0` |
+| `--outlier-threshold N` | Flag sessions whose cost is above `N` times the report average; default is `2.0`. N must be a finite number above 0: `0`, a negative number, `nan` or `inf` prints one `Error:` line on stderr and exits 1. Earlier versions read `0` as `2.0` |
 
 `--since` and `--until` take a duration as `Nd`, `Nh`, `Nm` or `Ns`, such as `7d` or `24h`, or an ISO date or time. A date, or a time with no zone, is UTC, and the report shows its dates in UTC.
+
+With `--by author`, a session whose modified files have more than one last
+author is split between them by their share of the files, so a row can count
+part of a session, such as 2 of 3 files. In JSON, the `sessions`, `tool_calls`
+and `unpriced_sessions` of each row and `total_sessions` and `total_tool_calls`
+are integers, such as `1`, when whole, and keep the fraction, such as `0.5`,
+when not. Costs stay floats. Earlier versions wrote every count but the
+top-level `unpriced_sessions` as a float, such as `1.0`. CSV keeps three
+decimals, such as `1.000`.
 
 Session costs are `agent-strace cost` totals at the default model. A session
 that command refuses, or whose events cannot be read, is not priced: it is left
@@ -6450,7 +6494,7 @@ Multi-session aggregate view. `--trend` shows eval quality and behavioral metric
 
 | Flag | Description |
 |---|---|
-| `--limit N` | Show the newest N sessions (default: `50`). Not read with `--trend` |
+| `--limit N` | Show the newest N sessions (default: `50`). N must be 1 or more: a lower value prints `invalid --limit value: use a number of sessions, 1 or more` on stderr, exits 1 and writes no `-o` file. Earlier versions read `0` as `50`. Not read with `--trend` |
 | `--agent NAME` | Keep only sessions whose agent name contains NAME, ignoring case. Applied before `--limit`. Not read with `--trend` |
 | `--output FILE`, `-o FILE` | Write the aggregate view to FILE as an HTML page instead of printing it. Not read with `--trend` |
 | `--trend` | Show quality and behavioral metrics over time |
@@ -6511,10 +6555,25 @@ List the files that agents wrote in recent sessions, with the lines git shows ch
 
 | Flag | Description |
 |---|---|
-| `--rotation-start DATE` | Required. The rotation start as `YYYY-MM-DD`, in UTC. It sets only the days count in the header. A value in another form is not refused and counts as today |
+| `--rotation-start DATE` | Required. The rotation start as `YYYY-MM-DD`, in UTC. It sets only the days count in the header. Any other value prints one `Error:` line on stderr and exits 1. Earlier versions counted it as today |
 | `--scope GLOB` | Only files that match GLOB (default: `**`, every file). See below |
 | `--repo PATH` | Git repository whose worktrees `--scope` matches against and whose history gives the changed lines (default: `.`) |
-| `--since-days N` | Read sessions that started in the last N days (default: `30`) |
+| `--since-days N` | Read sessions that started in the last N days (default: `30`). `0` reads none; earlier versions read it as `30` |
+
+A session's writes are those its write calls and `file_write` events name, as
+[`lint`'s `no-output`](#lint) and [`team-report`](#team-report) count them, so
+`apply_patch`, `NotebookEdit`, `write_file`, `multiedit` and MCP write tools
+count, and a dry run or a failed patch does not. Earlier versions counted only
+calls named `write`, `edit`, `create`, `str_replace` or `file_write`, or with
+no tool name, and read only their `file_path` or `path` argument.
+
+Every file an agent wrote is listed, even one you have committed since. The
+commit that lands an agent's change is usually made as you, by you or by the
+agent, so a commit of yours does not show that you read the file.
+
+A session whose events cannot be read lists no file, and stderr says how many
+were skipped, as `Skipped 1 unreadable session(s).` They still count in
+`Sessions scanned`.
 
 `--scope` matches each path relative to the root of the worktree that holds it,
 so `src/payments/**` also selects files that the agent recorded with absolute
@@ -6634,7 +6693,7 @@ Manage org-level and workspace-scoped role assignments. Org roles are `owner`,
 | Flag | Description |
 |---|---|
 | `--user EMAIL` | Select a user principal for `assign` or `revoke`; required unless `--group` is used |
-| `--group GROUP` | Select a group principal for `assign` or `revoke`; required unless `--user` is used |
+| `--group GROUP` | Select a group principal for `assign` or `revoke`; required unless `--user` is used. With `--user` too, `assign` and `revoke` print `error: use --user or --group, not both` on stderr, change nothing and exit 2 |
 | `--role ROLE` | Role to assign; required for `assign` |
 | `--workspace ID` | Assign, revoke, list, or check in a workspace context; omit for org-level operations |
 | `--by NAME` | Record the assigner name in the audit trail |
@@ -6649,11 +6708,17 @@ can test the exit code.
 
 Assignments are stored in `rbac.json` in the global trace store (`--trace-dir`, else `$AGENT_TRACE_DIR`, else `.agent-traces`).
 
+Earlier versions took `assign --user EMAIL --group GROUP`, stored EMAIL as a
+`group` principal and dropped GROUP. Such an entry stays in `rbac.json` as it
+is: `check` still matches it by EMAIL, and `list` shows its type as `group`.
+Run `rbac assign --user EMAIL` again with its role, and its `--workspace` if it
+has one, to store it as a `user`.
+
 ### `apply`
 ```
 agent-strace apply [--config FILE] [--server URL] [--auth-key KEY] [--dry-run] [--dir DIR]
 ```
-Apply `.agent-strace.yaml` to the local store, or to a hosted collector with `--server URL` (authenticated with `--auth-key KEY`). A `--auth-key` with a character that is not printable ASCII, such as a newline, is refused before any request, also with `--dry-run`: `apply` prints `--auth-key holds a character that is not printable ASCII, such as a newline` on stderr and exits 1. The POSTs to `--server` do not follow redirects, so pass the final URL. The GET that lists the server's workspaces follows a redirect only to the same scheme, host and port. `apply` makes that GET only when the config declares a workspace with a name. If it fails, or its reply is not a list of workspaces with names, `apply` prints one `!` line, sends nothing else and exits 1, also with `--dry-run`. In the config, `workspaces`, `identities`, `team_budgets` and `rbac` each hold a list of `- key: value` items. The dashes of a list share one column, which may be indented or level with the section key, and the other keys of an item start in the column of its first key. Any other line in these sections, such as a nested map or list, a key in another column or a tab indent, is refused, and so is a section key in quotes, with an anchor or a tag, or with a value on its line, such as `rbac: []`: `apply` and `config-diff` print its line number on stderr, change nothing and exit 1. They also refuse, in these sections, a `<<` key and a value that starts with `&`, `*` or `!` (an anchor, alias or tag); to start a value with one of these three, quote it. A value that opens with a quote must end with the matching one on the same line, in these sections and after any other top-level key written without quotes, such as `version: "1"`; if it does not, the config is refused. A config that is not UTF-8 is refused too. So is a config that holds, anywhere, a character other than CR and LF that Python's `str.splitlines()` ends a line at (U+000B, U+000C, U+001C to U+001E, NEL, U+2028 or U+2029), since lines end only at CRLF, CR or LF as in YAML: the error names the line and the character, such as `line 3: remove the U+000C character; YAML does not allow it`. The lines inside other sections are skipped. A `#` starts a comment only at the start of a line or after a space; to keep such a `#`, quote the whole value. Escaped quotes are not supported, and a quoted value with a ` #` inside its quotes after an escaped one, such as `'it''s #1'`, is refused. A comment after the closing quote is fine. Use `--dry-run` to preview changes without writing. The local store is `--dir DIR` when given, else the global trace store (`--trace-dir`, else `$AGENT_TRACE_DIR`, else `.agent-traces`).
+Apply `.agent-strace.yaml` to the local store, or to a hosted collector with `--server URL` (authenticated with `--auth-key KEY`). A `--auth-key` with a character that is not printable ASCII, such as a newline, is refused before any request, also with `--dry-run`: `apply` prints `--auth-key holds a character that is not printable ASCII, such as a newline` on stderr and exits 1. The POSTs to `--server` do not follow redirects, so pass the final URL. The GET that lists the server's workspaces follows a redirect only to the same scheme, host and port. `apply` makes that GET only when the config declares a workspace with a name. If it fails, or its reply is not a list of workspaces with names, `apply` prints one `!` line, sends nothing else and exits 1, also with `--dry-run`. In the config, `workspaces`, `identities`, `team_budgets` and `rbac` each hold a list of `- key: value` items. The dashes of a list share one column, which may be indented or level with the section key, and the other keys of an item start in the column of its first key. Any other line in these sections, such as a nested map or list, a key in another column or a tab indent, is refused, and so is a section key in quotes, with an anchor or a tag, or with a value on its line, such as `rbac: []`: `apply` and `config-diff` print its line number on stderr, change nothing and exit 1. They also refuse, in these sections, a `<<` key and a value that starts with `&`, `*` or `!` (an anchor, alias or tag); to start a value with one of these three, quote it. A value that opens with a quote must end with the matching one on the same line, in these sections and after any other top-level key, such as `version: "1"`, and a top-level key that opens with a quote must close it on the same line, before its `:`; if not, the config is refused. A config that is not UTF-8 is refused too. So is a config that holds, anywhere, a character other than CR and LF that Python's `str.splitlines()` ends a line at (U+000B, U+000C, U+001C to U+001E, NEL, U+2028 or U+2029), since lines end only at CRLF, CR or LF as in YAML: the error names the line and the character, such as `line 3: remove the U+000C character; YAML does not allow it`. The lines inside other sections are skipped. A `#` starts a comment only at the start of a line or after a space; to keep such a `#`, quote the whole value. Escaped quotes are not supported, and a quoted value or top-level key with a ` #` inside its quotes after an escaped one, such as `'it''s #1'`, is refused. A comment after the closing quote is fine. Use `--dry-run` to preview changes without writing. The local store is `--dir DIR` when given, else the global trace store (`--trace-dir`, else `$AGENT_TRACE_DIR`, else `.agent-traces`).
 
 ### `config-diff`
 ```
@@ -7525,7 +7590,8 @@ lists the session.
 
 `baseline update`, `budget-report`, `curve`, `dashboard --trend`, `inflation`,
 `oncall`, `optimize`, `sample`, and `team-report` go on without the session's
-events, as before. `oncall` lists no file from it. `mcp-scan` without
+events, as before. `oncall` lists no file from it and says on stderr how
+many sessions it skipped. `mcp-scan` without
 `--session` scans every line it can read, or none of a session with a
 mismatched event, names the session and the reason under `Not read in full`,
 and exits 1. See [`mcp-scan`](#mcp-scan). `dashboard` shows the session as not

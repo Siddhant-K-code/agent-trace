@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import os
 import re
 import shutil
@@ -439,16 +440,33 @@ def format_team_report_csv(report: TeamReport) -> str:
     return out.getvalue()
 
 
+def _json_count(value: float) -> float | int:
+    """Return a count as an integer when it is whole, else as it is.
+
+    A row's counts add up each session's share of it. They are whole unless
+    ``--by author`` splits a session between the authors of its files.
+    """
+    whole = round(value)
+    return int(whole) if abs(value - whole) < 1e-9 else value
+
+
+_ROW_COUNTS = ("sessions", "tool_calls", "unpriced_sessions")
+
+
 def format_team_report_json(report: TeamReport) -> str:
+    """Return the report as JSON. Counts are integers when whole, and costs floats."""
     return json.dumps({
         "group_by": report.group_by,
         "window_start": report.window_start,
         "window_end": report.window_end,
         "total_cost": report.total_cost,
         "unpriced_sessions": report.unpriced_sessions,
-        "total_sessions": report.total_sessions,
-        "total_tool_calls": report.total_tool_calls,
-        "rows": list(report.rows.values()),
+        "total_sessions": _json_count(report.total_sessions),
+        "total_tool_calls": _json_count(report.total_tool_calls),
+        "rows": [
+            {key: _json_count(value) if key in _ROW_COUNTS else value for key, value in row.items()}
+            for row in report.rows.values()
+        ],
         "outliers": [
             {
                 "session_id": s.session_id,
@@ -473,7 +491,15 @@ def cmd_team_report(args: argparse.Namespace) -> int:
         sys.stderr.write(f"Error: {exc}\n")
         return 1
     group_by = getattr(args, "by", "author") or "author"
-    outlier_threshold = float(getattr(args, "outlier_threshold", 2.0) or 2.0)
+    outlier_threshold = getattr(args, "outlier_threshold", None)
+    outlier_threshold = 2.0 if outlier_threshold is None else float(outlier_threshold)
+    # At 0, "above N times the average" is every session that cost anything,
+    # which picks out no outlier. A negative or NaN N flags no session.
+    if not (0 < outlier_threshold < math.inf):
+        sys.stderr.write(
+            f"Error: --outlier-threshold must be a finite number above 0, not {outlier_threshold:g}\n"
+        )
+        return 1
 
     report = build_team_report(
         store,
