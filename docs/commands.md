@@ -6423,7 +6423,7 @@ Weekly spend digest: total cost, top sessions, cost by tool, watchdog savings.
 | `--until DATE` | End of the window, in the same forms (default: now). |
 | `--team TEAM` | Keep only sessions whose `team` metadata is exactly TEAM |
 | `--format text\|markdown\|json` | Output format (default: `text`) |
-| `--endpoint URL` | Accepted but not used: reading a remote collector is not implemented, so the report always reads the local store |
+| `--endpoint URL` | Accepted but not used: reading a remote collector is not implemented, so the report always reads the local store. Prints `budget-report: --endpoint is not used yet; reading the local store` on stderr and keeps the exit code |
 
 `--since` and `--until` take a duration as `Nd`, `Nh`, `Nm` or `Ns`, such as `7d` or `24h`, or an ISO date or time. A date, or a time with no zone, is UTC, and the report shows its dates in UTC.
 
@@ -6441,9 +6441,18 @@ A session's modified files are those its write calls and `file_write` events nam
 | `--until DATE` | End of reporting window. Accepts ISO dates or durations like `7d`; default is now |
 | `--by author\|branch\|pr` | Group by git author, active branch, or PR inferred from branch names like `pr-123` (default: `author`) |
 | `--export text\|csv\|json` | Output format (default: `text`). `csv` is intended for spreadsheets and finance workflows |
-| `--outlier-threshold N` | Flag sessions whose cost is above `N` times the report average; default is `2.0` |
+| `--outlier-threshold N` | Flag sessions whose cost is above `N` times the report average; default is `2.0`. N must be a finite number above 0: `0`, a negative number, `nan` or `inf` prints one `Error:` line on stderr and exits 1. Earlier versions read `0` as `2.0` |
 
 `--since` and `--until` take a duration as `Nd`, `Nh`, `Nm` or `Ns`, such as `7d` or `24h`, or an ISO date or time. A date, or a time with no zone, is UTC, and the report shows its dates in UTC.
+
+With `--by author`, a session whose modified files have more than one last
+author is split between them by their share of the files, so a row can count
+part of a session, such as 2 of 3 files. In JSON, the `sessions`, `tool_calls`
+and `unpriced_sessions` of each row and `total_sessions` and `total_tool_calls`
+are integers, such as `1`, when whole, and keep the fraction, such as `0.5`,
+when not. Costs stay floats. Earlier versions wrote every count but the
+top-level `unpriced_sessions` as a float, such as `1.0`. CSV keeps three
+decimals, such as `1.000`.
 
 Session costs are `agent-strace cost` totals at the default model. A session
 that command refuses, or whose events cannot be read, is not priced: it is left
@@ -6463,7 +6472,7 @@ Multi-session aggregate view. `--trend` shows eval quality and behavioral metric
 
 | Flag | Description |
 |---|---|
-| `--limit N` | Show the newest N sessions (default: `50`). Not read with `--trend` |
+| `--limit N` | Show the newest N sessions (default: `50`). N must be 1 or more: a lower value prints `invalid --limit value: use a number of sessions, 1 or more` on stderr, exits 1 and writes no `-o` file. Earlier versions read `0` as `50`. Not read with `--trend` |
 | `--agent NAME` | Keep only sessions whose agent name contains NAME, ignoring case. Applied before `--limit`. Not read with `--trend` |
 | `--output FILE`, `-o FILE` | Write the aggregate view to FILE as an HTML page instead of printing it. Not read with `--trend` |
 | `--trend` | Show quality and behavioral metrics over time |
@@ -6524,10 +6533,25 @@ List the files that agents wrote in recent sessions, with the lines git shows ch
 
 | Flag | Description |
 |---|---|
-| `--rotation-start DATE` | Required. The rotation start as `YYYY-MM-DD`, in UTC. It sets only the days count in the header. A value in another form is not refused and counts as today |
+| `--rotation-start DATE` | Required. The rotation start as `YYYY-MM-DD`, in UTC. It sets only the days count in the header. Any other value prints one `Error:` line on stderr and exits 1. Earlier versions counted it as today |
 | `--scope GLOB` | Only files that match GLOB (default: `**`, every file). See below |
 | `--repo PATH` | Git repository whose worktrees `--scope` matches against and whose history gives the changed lines (default: `.`) |
-| `--since-days N` | Read sessions that started in the last N days (default: `30`) |
+| `--since-days N` | Read sessions that started in the last N days (default: `30`). `0` reads none; earlier versions read it as `30` |
+
+A session's writes are those its write calls and `file_write` events name, as
+[`lint`'s `no-output`](#lint) and [`team-report`](#team-report) count them, so
+`apply_patch`, `NotebookEdit`, `write_file`, `multiedit` and MCP write tools
+count, and a dry run or a failed patch does not. Earlier versions counted only
+calls named `write`, `edit`, `create`, `str_replace` or `file_write`, or with
+no tool name, and read only their `file_path` or `path` argument.
+
+Every file an agent wrote is listed, even one you have committed since. The
+commit that lands an agent's change is usually made as you, by you or by the
+agent, so a commit of yours does not show that you read the file.
+
+A session whose events cannot be read lists no file, and stderr says how many
+were skipped, as `Skipped 1 unreadable session(s).` They still count in
+`Sessions scanned`.
 
 `--scope` matches each path relative to the root of the worktree that holds it,
 so `src/payments/**` also selects files that the agent recorded with absolute
@@ -6647,7 +6671,7 @@ Manage org-level and workspace-scoped role assignments. Org roles are `owner`,
 | Flag | Description |
 |---|---|
 | `--user EMAIL` | Select a user principal for `assign` or `revoke`; required unless `--group` is used |
-| `--group GROUP` | Select a group principal for `assign` or `revoke`; required unless `--user` is used |
+| `--group GROUP` | Select a group principal for `assign` or `revoke`; required unless `--user` is used. With `--user` too, `assign` and `revoke` print `error: use --user or --group, not both` on stderr, change nothing and exit 2 |
 | `--role ROLE` | Role to assign; required for `assign` |
 | `--workspace ID` | Assign, revoke, list, or check in a workspace context; omit for org-level operations |
 | `--by NAME` | Record the assigner name in the audit trail |
@@ -6661,6 +6685,12 @@ that ends `: allowed` and exits 0, or ends `: denied` and exits 1, so a script
 can test the exit code.
 
 Assignments are stored in `rbac.json` in the global trace store (`--trace-dir`, else `$AGENT_TRACE_DIR`, else `.agent-traces`).
+
+Earlier versions took `assign --user EMAIL --group GROUP`, stored EMAIL as a
+`group` principal and dropped GROUP. Such an entry stays in `rbac.json` as it
+is: `check` still matches it by EMAIL, and `list` shows its type as `group`.
+Run `rbac assign --user EMAIL` again with its role, and its `--workspace` if it
+has one, to store it as a `user`.
 
 ### `apply`
 ```
@@ -7538,7 +7568,8 @@ lists the session.
 
 `baseline update`, `budget-report`, `curve`, `dashboard --trend`, `inflation`,
 `oncall`, `optimize`, `sample`, and `team-report` go on without the session's
-events, as before. `oncall` lists no file from it. `mcp-scan` without
+events, as before. `oncall` lists no file from it and says on stderr how
+many sessions it skipped. `mcp-scan` without
 `--session` scans every line it can read, or none of a session with a
 mismatched event, names the session and the reason under `Not read in full`,
 and exits 1. See [`mcp-scan`](#mcp-scan). `dashboard` shows the session as not

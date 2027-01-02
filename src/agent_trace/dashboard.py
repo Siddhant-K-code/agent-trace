@@ -895,8 +895,14 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
         format_trend_terminal(trend_report)
         return 0
 
-    # Default aggregate dashboard
-    limit = getattr(args, "limit", 50) or 50
+    # Default aggregate dashboard. A limit of 0 would show no session, and a
+    # negative one would drop the oldest sessions instead of keeping the newest.
+    limit = getattr(args, "limit", None)
+    if limit is None:
+        limit = 50
+    if limit < 1:
+        sys.stderr.write("invalid --limit value: use a number of sessions, 1 or more\n")
+        return 1
     agent_filter = getattr(args, "agent", "") or ""
     report = build_dashboard(store, limit=limit, agent_filter=agent_filter)
 

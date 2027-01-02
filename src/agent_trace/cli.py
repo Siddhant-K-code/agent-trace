@@ -4510,7 +4510,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help="output format: text tree or OTLP-compatible JSON spans (default: text)")
 
     # oncall (on-call readiness report)
-    p_oncall = sub.add_parser("oncall", help="show agent-modified files you haven't reviewed before on-call")
+    p_oncall = sub.add_parser("oncall", help="list the files agents wrote recently, to read before on-call")
     p_oncall.add_argument("--rotation-start", required=True, dest="rotation_start",
                           metavar="DATE", help="on-call rotation start date (YYYY-MM-DD)")
     p_oncall.add_argument("--scope", default="**", help="file glob to limit scope (default: **)")
