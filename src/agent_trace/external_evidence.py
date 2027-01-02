@@ -302,9 +302,14 @@ class ExternalEvidence:
 # Git helpers
 # ---------------------------------------------------------------------------
 
-def _git(args: Sequence[str], cwd: str | None) -> str | None:
+def _git(
+    args: Sequence[str], cwd: str | Path | None, *, clean_repo: bool = False,
+) -> str | None:
     """Run a read-only git command. Return stdout, or None on any failure."""
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+    if clean_repo:
+        for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX"):
+            env.pop(key, None)
     try:
         proc = subprocess.run(
             ["git", *args],

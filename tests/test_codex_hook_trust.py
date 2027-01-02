@@ -57,10 +57,12 @@ class TestCodexHookTrust(unittest.TestCase):
         with (
             patch.dict(os.environ, {"CODEX_HOME": str(self.home), "CODEX_CONFIG_DIR": ""}),
             patch("agent_trace.setup_verify.shutil.which", return_value="/bin/agent-strace"),
-            patch("agent_trace.setup_verify.subprocess.run", return_value=probe) as run,
+            patch("agent_trace.setup_verify.subprocess", wraps=subprocess) as process,
             contextlib.redirect_stdout(output),
             contextlib.redirect_stderr(output),
         ):
+            run = process.run
+            run.return_value = probe
             self.assertEqual(cmd_setup(self.args), expected_status)
         if invalid_file:
             run.assert_not_called()

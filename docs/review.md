@@ -1500,6 +1500,7 @@ The MCP `review` tool takes the same report as its `coverage` argument.
 | `explicit` | Session IDs were named on the command line |
 | `branch` | The session's recorded git branch matches the PR branch. When the PR's [changed files](#the-prs-changed-files) are known, one of these sessions also wrote one of them while the PR was made. |
 | `file_overlap` | No `branch` link stands. The session wrote files the PR changes while the PR was made, on the PR branch or in a session recorded in this repository. |
+| `commit_trailer` | An `Agent-Strace-Session` trailer in the final trailer block of a reviewed commit named a local session (exact ID match) that wrote a file changed by that commit. Installed opt-in via [`setup --git-trailer`](commands.md#setup). |
 | `file_overlap_other_branch` | As `file_overlap`, but the session was recorded on another branch |
 | `file_overlap_unverified` | The session wrote files the PR changes, but its repository and branch are not known |
 | `branch_unverified` | The session was on the PR branch, by its recorded branch or a git command it ran, but no session wrote a file the PR changes while the PR was made |
@@ -1513,6 +1514,18 @@ The MCP `review` tool takes the same report as its `coverage` argument.
 
 `commit_time` matches only a session whose start time is usable. When no
 session has a usable start time, `latest` is used.
+
+For `commit_trailer`, commits are read from `--commits RANGE` when given,
+otherwise from the PR's changed-files range (converted from `...` to `..`),
+otherwise `HEAD` alone. Each trailer must name a local session that wrote
+at least one file changed by **that commit**. Writes by its subagents count.
+A write elsewhere in the same PR is insufficient. Valid links survive
+branch changes and cherry-picks without applying the PR time window.
+Review keeps independent strong `branch` and `file_overlap` links even when
+every commit has a valid trailer. It lists each session once and omits
+weak matches when a valid trailer is present. Missing IDs, malformed
+values and sessions without a matching write are reported as unknown.
+A trailer alone cannot establish who made a change.
 
 In a pull request job, `commit_time` uses the PR head commit that the CI
 system names (see the table below), not the synthetic merge commit that
@@ -1723,17 +1736,23 @@ unknown.
 ### Strict links
 
 `--strict-links` reviews only agent-trace sessions with a strong link: named
-on the command line (`explicit`), matched by branch (`branch`), or that wrote
-the PR's changed files in this repository (`file_overlap`). A session linked
-by `commit_time`, `latest`, `file_overlap_other_branch`,
+on the command line (`explicit`), matched by branch (`branch`), written into
+a reviewed commit's `Agent-Strace-Session` trailer (`commit_trailer`), or
+that wrote the PR's changed files in this repository (`file_overlap`). A
+session linked by `commit_time`, `latest`, `file_overlap_other_branch`,
 `file_overlap_unverified` or `branch_unverified` is refused. A session on the
 PR branch that wrote none of its files, such as a reviewer that checked the
 branch out, is `branch_unverified`. The report lists it as refused and does
 not review it, and JSON adds `strict_links: true` and `refused_sessions`, each
-with `session_id` and `link`. With `--entire` or `--from-note`, the Entire
-checkpoints or the review note are then read in its place, as when no session
-is linked. A review note is not a session: one found by a weak note link is
-still read, at `low` evidence confidence. In the Action, set
+with `session_id` and `link`. Unverified `Agent-Strace-Session`
+trailers do not establish a link. They are reported separately (`Unknown:` in text, **Unknown trailer sessions**
+in Markdown, the optional `unknown_trailer_sessions` key in JSON, and under
+the `evidence` finding's `facts`), downgrade a `present` evidence finding to
+`partial`, and do not change pass/fail under the default `fail_on: [missing]`
+threshold. With `--entire` or `--from-note`, the Entire checkpoints or the
+review note are then read in its place, as when no session is linked. A
+review note is not a session: one found by a weak note link is still read,
+at `low` evidence confidence. In the Action, set
 `review-strict-links: "true"`; in the GitLab component, `strict-links: true`.
 
 Without strict links, a weak link caps every finding at `low`, so it cannot
@@ -1838,7 +1857,7 @@ JSON has a top-level `evidence` field, and text has an `Evidence:` line:
 
 | Value | Meaning |
 |---|---|
-| `linked` | Every session was named, matched by branch, found by `file_overlap`, read from an Entire checkpoint (`--entire`), or read from the review note on the head commit |
+| `linked` | Every session was named, matched by branch, linked by `commit_trailer`, found by `file_overlap`, read from an Entire checkpoint (`--entire`), or read from the review note on the head commit |
 | `weak` | A weak link was used. For a session link, every confidence is capped at `low`; for a review note, evidence confidence is `low`. |
 | `none` | No session and no review note |
 
@@ -1939,6 +1958,7 @@ failed, `2` bad config or unknown session.
 | `note` | with `--from-note`, the [review note](#review-notes) lookup |
 | `delegated_reviews` | [recommendations from delegated reviewers](#recommendations-from-delegated-reviewers), when there are any |
 | `checkpoint_signatures` | with `--entire`, the [checkpoint signatures](#checkpoint-signatures) |
+| `unknown_trailer_sessions` | omitted when empty; lists each unverified `Agent-Strace-Session` trailer `session_id` and the `commits` that contained it |
 
 Each finding always has these `facts`, once a session is linked. The sections
 above add the others.

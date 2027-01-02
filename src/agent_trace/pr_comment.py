@@ -1572,6 +1572,7 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
         if review:
             from .ci_crosscheck import read_ci
             from .code_match import with_code_state
+            from .git_trailer import UnknownTrailerSession
             from .review_note import comment_lead
             from .reviewability import (
                 coverage_from_args,
@@ -1584,8 +1585,15 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
             )
 
             changed = pr_changed_files(external.commits if external else "")
+            unknown_list: list[UnknownTrailerSession] = []
             linked = link_sessions(
-                store, [requested] if requested else [], branch=branch, changed_files=changed
+                store,
+                [requested] if requested else [],
+                branch=branch,
+                changed_files=changed,
+                commits=rev_range,
+                cwd=".",
+                unknown_trailers=unknown_list,
             )
             strict = bool(getattr(args, "strict_links", False))
             report, source = report_by_evidence_order(
@@ -1595,6 +1603,7 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
                 changed_files=changed, strict_links=strict,
                 ci=read_ci(rev_range=rev_range, prog="pr-comment", offline=dry_run) if ci_checks else None,
                 offline=dry_run,
+                unknown_trailers=unknown_list,
             )
             report = with_code_state(
                 report, rev_range=rev_range, trace_dir=args.trace_dir, offline=dry_run, prog="pr-comment",
