@@ -89,7 +89,9 @@ class TestGitOutputEncoding(unittest.TestCase):
         self.git("commit", "-q", "--no-verify", "-F", "-", stdin="Fix café\n".encode())
         self.assertEqual(self.git("log", "--format=%s").strip(), b"Fix caf\xe9")
         self.assertEqual(shadow_ai._git_log(Path(self.repo), "", "%s"), ["Fix café"])
-        self.assertIn("Fix café", cognitive_debt._review_log(self.repo, "app.py", 0))
+        # Not 0: git reads --since=@0 as the current time.
+        log = cognitive_debt._review_log(self.repo, "app.py", 1_000_000_000)
+        self.assertIn("Fix café", log)
         self.assertEqual(team_report._author_for_file("app.py", self.repo), "café@example.com")
 
 
