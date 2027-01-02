@@ -242,6 +242,37 @@ class TestFreezeCommands(unittest.TestCase):
         self.assertEqual(out.getvalue(), "")
         self.assertEqual(err.getvalue(), f"Could not load session bad789: {reason}\n")
 
+    def test_regression_names_an_unknown_session_as_freeze_does(self):
+        fixture_path = Path(self.tmp) / "fixture.json"
+        fixture_path.write_text(freeze_session(self.store, "abc123").to_json())
+        for name, run in (
+            ("freeze", lambda sid: cmd_freeze(self._freeze_args(session_id=sid))),
+            ("regression", lambda sid: cmd_regression(
+                self._regression_args(fixture_file=str(fixture_path), session_id=sid)
+            )),
+        ):
+            with self.subTest(name):
+                out, err = io.StringIO(), io.StringIO()
+                with patch("sys.stdout", out), patch("sys.stderr", err):
+                    self.assertEqual(run("nope-unknown"), 1)
+                self.assertEqual((out.getvalue(), err.getvalue()),
+                                 ("", "Session not found: nope-unknown\n"))
+
+    def test_regression_without_a_session_says_to_record_one(self):
+        fixture_path = Path(self.tmp) / "fixture.json"
+        fixture_path.write_text(freeze_session(self.store, "abc123").to_json())
+        empty = tempfile.TemporaryDirectory()
+        self.addCleanup(empty.cleanup)
+        err = io.StringIO()
+        with patch("sys.stderr", err):
+            result = cmd_regression(self._regression_args(
+                trace_dir=empty.name, fixture_file=str(fixture_path), session_id=None,
+            ))
+        self.assertEqual(result, 1)
+        self.assertEqual(
+            err.getvalue(), "Session not found. Provide a session ID or record a session first.\n"
+        )
+
     def test_parser_registers_commands(self):
         parser = build_parser()
         freeze_args = parser.parse_args(["freeze", "abc", "--output", "fixture.json"])

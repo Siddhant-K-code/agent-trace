@@ -166,13 +166,18 @@ docker run -p 4317:4317 -v $(pwd)/traces:/data agent-strace-server
 | `GET` | `/sessions/<id>/events` | Stream events for a session |
 | `GET` | `/health` | Liveness check: `{"status": "ok", "sessions": N}` |
 
+The collector lists these routes on its `api` line on stderr when it starts.
+With `--dashboard`, a `ui` line lists the dashboard's routes too.
+
 The server does not serve the contract's `DELETE /sessions/<id>` and
 `DELETE /sessions`, which get 501, or its sign-in paths `POST /auth/device`
 and `POST /auth/token`, which get 401 without the key and 404 with it. See
 [What agent-strace server implements](collector-contract.md#what-agent-strace-server-implements).
 
 `POST /evidence` reads a body of at most 4096 bytes, or `--max-body-bytes`
-when that is lower, and answers 200 with the case code. The same report
+when that is lower. The evidence contract sets that cap, so a larger
+`--max-body-bytes` does not raise it, and the 413 message says so. It
+answers 200 with the case code. The same report
 sent again gets 200, and a different report under the same case code gets
 409. A body that is not a valid report gets 400. `GET /evidence/<case code>`
 answers 400 for a path that is not a case code (`ev1_` and 32 lowercase hex

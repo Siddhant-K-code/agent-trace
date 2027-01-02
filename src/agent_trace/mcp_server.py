@@ -79,6 +79,7 @@ _TOOLS: list[dict] = [
                     "type": "integer",
                     "description": "Maximum number of sessions to return (default: 20).",
                     "default": 20,
+                    "minimum": 1,
                 },
                 "agent": {
                     "type": "string",
@@ -155,6 +156,7 @@ _TOOLS: list[dict] = [
                     "type": "integer",
                     "description": "Maximum events to return (default: 50).",
                     "default": 50,
+                    "minimum": 1,
                 },
             },
             "additionalProperties": False,
@@ -262,6 +264,7 @@ _TOOLS: list[dict] = [
                     "type": "integer",
                     "description": "Minimum sessions before a skill is reported as never loaded (default: 5).",
                     "default": 5,
+                    "minimum": 1,
                 },
             },
             "additionalProperties": False,
@@ -553,8 +556,31 @@ def _event_to_dict(ev: TraceEvent) -> dict:
     }
 
 
+def _count_arg(args: dict, name: str, default: int) -> tuple[int, str]:
+    """Return an optional count argument of at least 1, and "" or an error.
+
+    A missing or null count is *default*. As in JSON Schema, an integer is a
+    number without a fraction, so 2.0 counts and 2.5 does not. A boolean, a
+    string, NaN and infinity are not integers.
+    """
+    value = args.get(name)
+    if value is None:
+        return default, ""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or (isinstance(value, float) and not value.is_integer())
+    ):
+        return 0, f"{name} must be an integer"
+    if value < 1:
+        return 0, f"{name} must be at least 1"
+    return int(value), ""
+
+
 def _tool_list_sessions(store: TraceStore, args: dict) -> str:
-    limit = int(args.get("limit") or 20)
+    limit, error = _count_arg(args, "limit", 20)
+    if error:
+        return json.dumps({"error": error})
     agent_filter = str(args.get("agent") or "").lower()
     sessions = store.list_sessions()
     if agent_filter:
@@ -592,7 +618,9 @@ def _tool_search_events(store: TraceStore, args: dict) -> str:
     file_path = str(args.get("file_path") or "").lower()
     exit_code = args.get("exit_code")
     has_error = bool(args.get("has_error"))
-    limit = int(args.get("limit") or 50)
+    limit, error = _count_arg(args, "limit", 50)
+    if error:
+        return json.dumps({"error": error})
 
     if session_id:
         full_id = store.find_session(session_id)
@@ -772,13 +800,9 @@ def _redact_command_matches(value: Any) -> Any:
 def _tool_skills(store: TraceStore, args: dict) -> str:
     workspace = str(args.get("workspace") or "")
     extra_dirs = [str(d) for d in (args.get("skills_dirs") or [])]
-    try:
-        raw_min = args.get("min_sessions")
-        min_sessions = 5 if raw_min is None else int(raw_min)
-    except (TypeError, ValueError):
-        return json.dumps({"error": "min_sessions must be an integer"})
-    if min_sessions < 1:
-        return json.dumps({"error": "min_sessions must be at least 1"})
+    min_sessions, error = _count_arg(args, "min_sessions", 5)
+    if error:
+        return json.dumps({"error": error})
 
     requested = str(args.get("session_id") or "")
     if requested:

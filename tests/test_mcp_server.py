@@ -914,6 +914,67 @@ class TestReviewTool(unittest.TestCase):
         self.assertEqual(self._snapshot(), before)
 
 
+class TestCountArguments(unittest.TestCase):
+    """limit and min_sessions are whole numbers of at least 1. Another value
+    is refused with the tool's usual error, not read as another count."""
+
+    # (tool, argument, default, how many the store has)
+    COUNTS = (
+        ("list_sessions", "limit", 20, 1),
+        ("search_events", "limit", 50, 2),
+        ("skills", "min_sessions", 5, None),
+    )
+
+    def setUp(self):
+        self.store = _make_store()
+        _add_session(self.store, "only1", events=[_tool_call("Bash"), _error("boom")])
+
+    def call(self, name, arguments):
+        r = _handle(self.store, _rpc("tools/call", {"name": name, "arguments": arguments}))
+        result = r["result"]
+        return result["isError"], json.loads(result["content"][0]["text"])
+
+    def test_the_schema_says_at_least_1(self):
+        schemas = {tool["name"]: tool["inputSchema"]["properties"] for tool in _TOOLS}
+        for name, argument, default, _ in self.COUNTS:
+            with self.subTest(name):
+                self.assertEqual(schemas[name][argument]["type"], "integer")
+                self.assertEqual(schemas[name][argument]["minimum"], 1)
+                self.assertEqual(schemas[name][argument]["default"], default)
+
+    def test_a_count_below_1_is_refused(self):
+        for name, argument, _, _ in self.COUNTS:
+            for value in (0, -1, -5, -1.0):
+                with self.subTest(name, value=value):
+                    self.assertEqual(
+                        self.call(name, {argument: value}),
+                        (True, {"error": f"{argument} must be at least 1"}),
+                    )
+
+    def test_a_count_that_is_not_an_integer_is_refused(self):
+        for name, argument, _, _ in self.COUNTS:
+            for value in (1.5, "3", "many", True, False, [1], {"n": 1}, float("nan"), float("inf")):
+                with self.subTest(name, value=value):
+                    self.assertEqual(
+                        self.call(name, {argument: value}),
+                        (True, {"error": f"{argument} must be an integer"}),
+                    )
+
+    def test_a_usable_count_is_read(self):
+        for name, argument, default, total in self.COUNTS:
+            if total is None:
+                continue
+            for value, expected in ((1, 1), (2.0, min(2, total)), (10 ** 30, total), (None, total)):
+                with self.subTest(name, value=value):
+                    is_error, payload = self.call(name, {argument: value})
+                    self.assertFalse(is_error, payload)
+                    self.assertEqual(payload["count"], expected)
+        for value in (1, 3.0, None):
+            with self.subTest("skills", value=value):
+                is_error, payload = self.call("skills", {"min_sessions": value, "since": "7d"})
+                self.assertFalse(is_error, payload)
+
+
 class TestJsonRpcValidation(unittest.TestCase):
     def setUp(self):
         self.store = _make_store()
@@ -955,9 +1016,10 @@ class TestJsonRpcValidation(unittest.TestCase):
         self.assertIsNone(_handle(self.store, {"jsonrpc": "2.0", "method": "x", "params": 3}))
 
     def test_tool_exception_sets_is_error(self):
-        r = _handle(self.store, _rpc("tools/call", {"name": "list_sessions", "arguments": {"limit": "many"}}))
+        with patch.object(self.store, "list_sessions", side_effect=RuntimeError("boom")):
+            r = _handle(self.store, _rpc("tools/call", {"name": "list_sessions", "arguments": {}}))
         self.assertTrue(r["result"]["isError"])
-        self.assertIn("list_sessions failed", r["result"]["content"][0]["text"])
+        self.assertIn("list_sessions failed: RuntimeError: boom", r["result"]["content"][0]["text"])
 
     def test_tool_error_payload_sets_is_error(self):
         r = _handle(self.store, _rpc("tools/call", {"name": "get_session", "arguments": {"session_id": "nope"}}))

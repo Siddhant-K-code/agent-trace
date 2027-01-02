@@ -94,7 +94,7 @@ agent-strace share
 
 `share` uses the latest session; pass an ID from a `Session:` line of
 `agent-strace review` to pick another. The packet is written to
-`session-<id>.html` and omits prompts, responses, commands, paths, and tool
+`session-<first 12 characters of the ID>.html` and omits prompts, responses, commands, paths, and tool
 values. Do not commit it. Never paste raw prompts or tool output into the PR.
 
 ## Safety

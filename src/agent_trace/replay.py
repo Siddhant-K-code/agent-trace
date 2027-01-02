@@ -14,7 +14,7 @@ import time
 from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
-from typing import TextIO
+from typing import Any, TextIO
 
 from .event_data import (
     duration_ms_of,
@@ -38,7 +38,7 @@ from .models import (
 )
 from .stated_purpose import command_intent, display_text, stated_purpose
 from .store import TraceStore
-from .style import pad, style_for
+from .style import colour_enabled, pad, style_for
 from .subagent import _returned_preview, _event_agent_id, subagent_label
 from .tickets import names_ticket
 
@@ -56,6 +56,45 @@ class C:
     CYAN = "\033[36m"
     WHITE = "\033[37m"
     GRAY = "\033[90m"
+
+
+# The codes of C, longest first.
+_C_CODES = sorted(
+    {code for name, code in vars(C).items() if not name.startswith("_")},
+    key=len,
+    reverse=True,
+)
+
+
+def uncoloured(text: str) -> str:
+    """Return *text* without the codes of C.
+
+    Each value from the trace goes through inert() first, so an escape code
+    in it is text by now and stays as it is.
+    """
+    for code in _C_CODES:
+        text = text.replace(code, "")
+    return text
+
+
+def for_stream(text: str, stream: Any) -> str:
+    """Return *text*, coloured with C, as it should go to *stream*.
+
+    The colour stays where style.colour_enabled allows it: on a terminal,
+    unless NO_COLOR or TERM=dumb is set, or with FORCE_COLOR. Elsewhere,
+    such as in a pipe or a file, the codes go.
+    """
+    return text if colour_enabled(stream) else uncoloured(text)
+
+
+class _Uncoloured:
+    """A stream that writes text without the codes of C."""
+
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+
+    def write(self, text: str) -> int:
+        return self._stream.write(uncoloured(text))
 
 
 EVENT_COLORS = {
@@ -523,6 +562,9 @@ def replay_session(
         )
         sys.stderr.flush()
 
+    # Colour only where it shows as colour, as for_stream says.
+    if not colour_enabled(out):
+        out = _Uncoloured(out)
     out.write(format_summary(meta) + "\n\n")
 
     if truncated:
@@ -565,6 +607,11 @@ def list_sessions(
         out.write("No traces found.\n")
         return
 
+    # The table and the session IDs get colour only where style.style_for
+    # gives it, as for_stream says.
+    style = style_for(out)
+    if not style.enabled:
+        out = _Uncoloured(out)
     out.write(f"\n{C.BOLD}Captured Sessions{C.RESET}\n")
     out.write(f"{C.GRAY}{'─' * 70}{C.RESET}\n")
     out.write(
@@ -572,9 +619,6 @@ def list_sessions(
     )
     out.write(f"{C.GRAY}{'─' * 70}{C.RESET}\n")
 
-    # The table above is coloured even in a pipe, as it always was. Session
-    # IDs get colour only on a terminal, so piped output stays the same.
-    style = style_for(out)
     for meta in sessions:
         # Display in local time with timezone abbreviation (e.g. "06:45:46 IST")
         started = usable_time(meta.started_at)
