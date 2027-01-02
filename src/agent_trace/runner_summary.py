@@ -441,6 +441,11 @@ def _vitest(text: str) -> _Summary:
 
 _COVERAGE_GATES = {"pytest": _PYTEST_GATE, "jest": _JEST_GATE, "vitest": _VITEST_GATE}
 
+# Lines that say a runner did not start or found no tests.
+NO_RUNNER_RE = re.compile(r"No module named '?pytest(?![\w.])")
+NO_TESTS_FOUND_RE = re.compile(r"(?im)^no test(?:s| files) found\b")
+_NO_TESTS = {"pytest": NO_RUNNER_RE, "jest": NO_TESTS_FOUND_RE, "vitest": NO_TESTS_FOUND_RE}
+
 _PARSERS: dict[str, Callable[[str], _Summary]] = {
     "unittest": _unittest,
     "pytest": _pytest,
@@ -603,7 +608,8 @@ def summary_outcome(runner: str, result: TraceEvent | None) -> str | None:
 # counts a hook saves ---------------------------------------------------------
 
 MAX_SUMMARIES = 8
-_SUMMARY_STARTS = ("=", "no tests ran", "Test", "Errors", *"0123456789")
+_NO_PASS_FLAGS = frozenset({"stopped_early", "coverage_missed", "no_tests"})
+_SUMMARY_STARTS = ("=", "no tests ran", "Test", "Errors")
 _LINE_NAMES = {
     "jest": frozenset(_JEST_NAMES),
     "vitest": frozenset({*_VITEST_NAMES, "Errors"}),
@@ -663,29 +669,39 @@ def count_summaries(text: str) -> dict[str, Any]:
     :data:`MAX_SUMMARIES`, in order. No other text from the output is kept.
     """
     text = _ANSI_RE.sub("", text)
-    found = [
-        (match.start(), _read_unittest(text, match.start()))
-        for match in _RETRY_FOOTERS["unittest"].finditer(text)
-    ]
+    total = 0
+    # The first of each kind, so that memory does not grow with the number of summaries.
+    kept: list[tuple[int, dict[str, Any]]] = []
+    for match in _RETRY_FOOTERS["unittest"].finditer(text):
+        total += 1
+        if total <= MAX_SUMMARIES:
+            kept.append((match.start(), _read_unittest(text, match.start())))
+    lines = 0
     stopped = False
     start = 0
     for raw in text.split("\n"):
         line = raw.strip()
-        # Skip the lines that start like none of the summaries.
-        if line.startswith(_SUMMARY_STARTS) and (entry := _read_line(line)):
-            found.append((start, entry))
+        # Skip the lines that start like none of the summaries. ``isdecimal`` takes the digits that ``\d`` does.
+        if (line.startswith(_SUMMARY_STARTS) or line[:1].isdecimal()) and (entry := _read_line(line)):
+            lines += 1
+            if lines <= MAX_SUMMARIES:
+                kept.append((start, entry))
         stopped = stopped or _pytest_stopped(line)
         start += len(raw) + 1
-    found.sort(key=lambda item: item[0])
-    summaries = [entry for _, entry in found[:MAX_SUMMARIES]]
+    kept.sort(key=lambda item: item[0])
+    summaries = [entry for _, entry in kept[:MAX_SUMMARIES]]
     missed = {runner for runner, gate in _COVERAGE_GATES.items() if gate.search(text)}
+    counted = {entry["runner"] for entry in summaries}
+    empty = {runner for runner in counted & _NO_TESTS.keys() if _NO_TESTS[runner].search(text)}
     # A runner prints these on lines of their own, so they belong to each of its summaries.
     for entry in summaries:
         if stopped and entry["runner"] == "pytest":
             entry["stopped_early"] = True
         if entry["runner"] in missed:
             entry["coverage_missed"] = True
-    return {"found": len(found), "summaries": summaries}
+        if entry["runner"] in empty:
+            entry["no_tests"] = True
+    return {"found": total + lines, "summaries": summaries}
 
 
 def _is_count(value: object) -> bool:
@@ -721,7 +737,7 @@ def counted_outcome(runner: str, saved: object) -> str | None:
     entries = _counted(runner, saved)
     if not entries:
         return None
-    gated = any("stopped_early" in entry or "coverage_missed" in entry for entry in entries)
+    gated = any(not _NO_PASS_FLAGS.isdisjoint(entry) for entry in entries)
     parsed: _Summary | str = None
     if runner in _LINE_NAMES:
         errors = [entry for entry in entries if entry.get("line") == "Errors"]

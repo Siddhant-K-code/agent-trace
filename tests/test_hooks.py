@@ -1727,6 +1727,8 @@ class TestHooksRedactBeforeCut(unittest.TestCase):
         self.assertNotIn("212 passed", json.dumps(self.last_result(self.session_id).data))
         # A package script can run any runner.
         self.assertEqual(self.counts(text, "cd app && npm test"), counted)
+        for command in ("bash -c 'pytest -q'", "bash -lc 'timeout 60 pytest'", "timeout 600 pytest", "env FOO=1 pytest"):
+            self.assertEqual(self.counts(text, command), counted)
         self.assertEqual(self.counts("x" * 5000), {"found": 0, "summaries": []})
         # A secret elsewhere in the output is redacted, and the counts stay.
         self.assertEqual(self.counts(GITHUB_TOKEN + "\n" + text), counted)
@@ -1741,6 +1743,8 @@ class TestHooksRedactBeforeCut(unittest.TestCase):
             (text, "pytest", True),
             (text, "cat log.txt", False),
             (text, "ruff check .", False),
+            (text, "bash -c 'ruff check .'", False),
+            (text, "sudo -l pytest", False),
             (text, "", False),
             (text + "\n...", "pytest", False),
             ({"stdout": text, "truncated": True}, "pytest", False),

@@ -351,7 +351,8 @@ class VerificationTests(unittest.TestCase):
             # No tests, a stop, a missed coverage limit, two runs and a changed field read as without counts.
             *((("pytest", counts, extra, expected)) for counts in (
                 saved({"skipped": 2}), saved({}), saved({"passed": 2}, stopped_early=True),
-                saved({"passed": 2}, coverage_missed=True), saved({"passed": 2}, {"passed": 2}),
+                saved({"passed": 2}, coverage_missed=True), saved({"passed": 2}, no_tests=True),
+                saved({"passed": 2}, {"passed": 2}),
                 {**passed, "found": 9}, {"found": 0, "summaries": []}, None, "passed",
             ) for extra, expected in (({"exit_code": 0}, ("unknown", "none")), ({"exit_code": 1}, ("failed", "exit_code")))),
             ("pytest", passed, {"exit_code": 0, "success": False}, ("unknown", "none")),
@@ -374,6 +375,13 @@ class VerificationTests(unittest.TestCase):
         counts["summaries"][0]["counts"] = {"passed": 1}
         fact = reports(pair(result="Exit code 1\nFF... (truncated)", output_counts=counts))[1]
         self.assertEqual((fact["outcome"], fact["source"]), ("unknown", "conflict"))
+
+    def test_counts_on_an_error_are_ignored(self):
+        counts = {"found": 1, "summaries": [{"runner": "pytest", "counts": {"passed": 1}}]}
+        events = pair(command="pytest | tail -5", result="FF... (truncated)", output_counts=counts)
+        self.assertEqual(reports(events)[1]["outcome"], "passed")
+        events[1].event_type = EventType.ERROR
+        self.assertEqual(reports(events)[1]["outcome"], "unknown")
 
     def test_counts_on_a_reply_that_is_not_cut_are_ignored(self):
         counts = {"found": 1, "summaries": [{"runner": "pytest", "counts": {"passed": 1}}]}
@@ -667,7 +675,7 @@ class VerificationPushTests(PushCase):
             plan = push.plan_session(self.store, self.store.load_meta(sid), "", verification=verification)
             sent = json.loads(plan.lines[-1].text)["data"]
             self.assertNotIn("output_counts", sent)
-            self.assertNotIn("212", plan.lines[-1].text.replace(str(sent["output_chars"]), ""))
+            self.assertNotIn("212", json.dumps({key: value for key, value in sent.items() if key != "output_chars"}))
             fact = sent.get("verification")
             self.assertEqual(fact and (fact["reply"], fact["outcome"], fact["source"]),
                              ("truncated", "passed", "runner_summary") if verification else None)

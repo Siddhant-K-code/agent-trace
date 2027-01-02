@@ -16,7 +16,7 @@ from .health import reply_state, tool_evidence_for
 from .models import EventType, TraceEvent
 from .opencode_shell import shell_evidence
 from .read_context import OUTPUT_COUNTS_KEY
-from .runner_summary import NoPass, counted_outcome, output_text, summary_evidence
+from .runner_summary import NO_TESTS_FOUND_RE, NoPass, counted_outcome, output_text, summary_evidence
 from .session_outcome import tool_result_status
 from .session_paths import command_text, normalise_path, runs_command, session_cwd
 from .shell_split import changed_paths, has_quoted_operator, simple_commands
@@ -287,7 +287,7 @@ def _empty_run(label: str, result: TraceEvent) -> bool:
         return bool(counts) and all(n == "0" for n in counts)
     if label in ("jest", "vitest", "npm test", "pnpm test", "yarn test"):
         # Also "No tests found related to files changed since last commit."
-        return bool(re.search(r"(?im)^no test(?:s| files) found\b", output_text(result) or ""))
+        return bool(NO_TESTS_FOUND_RE.search(output_text(result) or ""))
     if label == "rspec":
         # "0 examples, 0 failures", or every example pending.
         found = re.search(r"(?m)^(\d+) examples?, 0 failures(?:, (\d+) pending)?\s*$", output_text(result) or "")
@@ -324,7 +324,9 @@ def _cut_outcome(shape: ShellShape, label: str, result: TraceEvent, *, summary_o
     # A command can print an exit line of its own, so only the tool's report makes a cut reply a failure.
     reported = tool_result_status(result, read_exit_text=False)[0] == "failed"
     status, code, reason = tool_result_status(result, read_exit_text=True)
-    counted = counted_outcome(label, result.data.get(OUTPUT_COUNTS_KEY))
+    # The hook counts only a result, so counts on an error are not its own.
+    saved = result.data.get(OUTPUT_COUNTS_KEY) if result.event_type == EventType.TOOL_RESULT else None
+    counted = counted_outcome(label, saved)
     if counted and (status != "unknown" or reason == "no exit status"):
         if status != "unknown" and status != counted and (shape.single or (shape.and_chain and code == 0)):
             return "unknown", "conflict"

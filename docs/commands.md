@@ -3055,8 +3055,9 @@ it, that is the SHA-256 of the output itself, so a full copy kept elsewhere,
 such as a CI log, can be matched to the event. `hook --metadata-only` records
 `output_chars` but no digest. Output within the limit has neither field.
 
-A cut result of a shell command that runs a test also records `output_counts`:
-what the unittest, pytest, Jest and Vitest summaries in the whole output say.
+A cut result of a shell command that runs a test, also behind a wrapper or in
+one `bash -c` script, records `output_counts`: what the unittest, pytest, Jest
+and Vitest summaries in the whole output say.
 
 ```json
 "output_counts": {
@@ -3067,8 +3068,8 @@ what the unittest, pytest, Jest and Vitest summaries in the whole output say.
 
 `found` is how many summaries there are, and `summaries` holds the first 8. An
 entry can also have `line` (the Jest or Vitest line it is from), `result`
-(unittest's own word), and `stopped_early`, `coverage_missed` or `unparsed`,
-which are `true` or left out. The field holds only numbers and these fixed
+(unittest's own word), and `stopped_early`, `coverage_missed`, `no_tests` or
+`unparsed`, which are `true` or left out. The field holds only numbers and these fixed
 words, so it is counted before secrets are redacted. It is left out for a
 failed call, for output that reports a failing exit code or that the agent says
 it cut itself, and with `hook --metadata-only`. It describes the output that the hook received: an

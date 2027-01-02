@@ -2273,10 +2273,10 @@ def _output_counts(tool_name: str, tool_input: object, tool_output: object) -> d
         from .runner_summary import count_summaries, received_text
         from .session_outcome import tool_result_status
         from .session_paths import command_text, is_shell_call
-        from .validation_commands import segment_label, shell_shape
+        from .validation_commands import run_shape, segment_label
 
         call = TraceEvent(EventType.TOOL_CALL, data={"tool_name": tool_name, "arguments": tool_input})
-        labels = map(segment_label, shell_shape(command_text(call)).segments) if is_shell_call(call) else ()
+        labels = map(segment_label, run_shape(command_text(call)).segments) if is_shell_call(call) else ()
         if not any(label and label[1] == "test" for label in labels):
             return None
         whole = TraceEvent(EventType.TOOL_RESULT, data={"result": _tool_output_text(tool_output)})

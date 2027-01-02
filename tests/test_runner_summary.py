@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+import tracemalloc
 import unittest
 
 from agent_trace.models import EventType, TraceEvent
@@ -299,6 +300,46 @@ class TestCounts(unittest.TestCase):
         self.assertEqual((saved["found"], len(saved["summaries"])), (21, MAX_SUMMARIES))
         self.assertEqual(saved["summaries"][0]["runner"], "unittest")
         self.assertIsNone(counted_outcome("unittest", saved))
+        saved = count_summaries("1 passed in 0.1s\n" * 3 + UNITTEST_OK * 20)
+        self.assertEqual(saved["found"], 23)
+        self.assertEqual([entry["runner"] for entry in saved["summaries"]], ["pytest"] * 3 + ["unittest"] * 5)
+
+    def test_the_memory_does_not_grow_with_the_number_of_summaries(self):
+        def peak(line):
+            text = line * (200_000 // len(line))
+            tracemalloc.start()
+            try:
+                count_summaries(text)
+                return tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+
+        self.assertLess(peak("1 passed\n"), 1.5 * peak("1 parsed\n"))
+
+    def test_a_line_that_starts_with_any_digit_is_counted(self):
+        # \d in the pytest pattern matches these too.
+        for digit in ("\u0663", "\uff13"):
+            text = f"= 212 passed in 4.10s =\n{digit} failed in 1.00s\n"
+            self.assertIsNone(parse_summary("pytest", text))
+            self.assertEqual(count_summaries(text)["found"], 2)
+            self.assertIsNone(counted_outcome("pytest", count_summaries(text)))
+
+    def test_a_line_that_says_no_tests_ran_is_on_every_summary_of_that_runner(self):
+        no_module = "ModuleNotFoundError: No module named 'pytest'\n"
+        for runner, text, flagged in [
+            ("pytest", no_module + "= 5 passed in 1.00s =", True),
+            ("pytest", "No module named 'pytest_cov'\n= 5 passed in 1.00s =", False),
+            ("pytest", "No tests found\n= 5 passed in 1.00s =", False),
+            ("jest", "No tests found, exiting with code 0\n" + self.JEST, True),
+            ("jest", no_module + self.JEST, False),
+            ("vitest", "No test files found, exiting with code 0\n" + self.VITEST, True),
+        ]:
+            with self.subTest(runner=runner, text=text):
+                saved = count_summaries(text)
+                self.assertEqual({entry.get("no_tests") for entry in saved["summaries"]}, {True if flagged else None})
+                self.assertEqual(counted_outcome(runner, saved), None if flagged else "passed")
+        # A counted failure is still a failure.
+        self.assertEqual(counted_outcome("pytest", count_summaries(no_module + "1 failed in 1.00s")), "failed")
 
     def test_counts_give_the_outcome_that_the_whole_output_gives(self):
         gate = "ERROR: Required test coverage of 90% not reached. Total coverage: 10%\n"
@@ -359,6 +400,10 @@ class TestCounts(unittest.TestCase):
         # A later version can save a runner or a key that this one does not know.
         newer = {"found": 2, "summaries": [{"runner": "new", "counts": "?"}, {**good, "new": 1}], "new": 1}
         self.assertEqual(counted_outcome("pytest", newer), "passed")
+        # An unread line of this runner can be a failure. A line of another runner says nothing about it.
+        unread = {"found": 2, "summaries": [good, {"runner": "pytest", "unparsed": True}]}
+        self.assertIsNone(counted_outcome("pytest", unread))
+        self.assertIsNone(counted_outcome("pytest", count_summaries("Tests:       40 passed, 40 total")))
         for saved in (
             None, [], {}, "text", {"summaries": [good]}, {"found": True, "summaries": [good]},
             {"found": 2, "summaries": [good]}, {"found": 1, "summaries": good}, {"found": 1, "summaries": ["x"]},
