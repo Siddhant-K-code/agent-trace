@@ -4155,7 +4155,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--rules", metavar="FILE_OR_BUILTINS",
                          help="JSON or YAML rules file for rule-based kill switch (nanny mode), "
                               "or comma-separated built-in rules (mcp-poisoning, loop[:N[/W]], "
-                              "budget:N, timeout:D, cognitive-debt[:N]); watch refuses a value "
+                              "budget:N, timeout:D, cognitive-debt[:N], destructive); watch refuses a value "
                               "it cannot use")
     p_watch.add_argument("--dry-run", action="store_true", dest="dry_run",
                          help="evaluate rules without taking action (for testing)")

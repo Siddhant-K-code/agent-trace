@@ -765,7 +765,7 @@ class TestBuiltInRules(unittest.TestCase):
     def test_builtin_rules_spec_refuses_items_before_changing_config(self):
         import copy
         from agent_trace.watch import WatchRulesError
-        built_ins = "the built-in rules are mcp-poisoning, loop, budget, timeout and cognitive-debt"
+        built_ins = "the built-in rules are mcp-poisoning, loop, budget, timeout, cognitive-debt and destructive"
         cases = (
             ("loop:4/12,budget:2x", "'budget:2x': N in budget:N must be a finite number, 0 or more"),
             ("budget:3,cognitive-debt:2",
@@ -1441,7 +1441,7 @@ class TestWatchConfigFile(unittest.TestCase):
         for value in ("SECRET", "loop:5", "Loop", "budget", 1, None, True, []):
             cases.append((
                 {"built_in_rules": ["loop", value]},
-                "built_in_rules[1] must be one of mcp-poisoning, loop, cognitive-debt",
+                "built_in_rules[1] must be one of mcp-poisoning, loop, cognitive-debt, destructive",
             ))
         for value in (-0.1, 1.5, "0.5", "SECRET", True, False, nan, inf, []):
             cases.append(({"cognitive_debt_threshold": value},

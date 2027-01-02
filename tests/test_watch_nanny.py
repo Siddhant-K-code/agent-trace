@@ -42,7 +42,7 @@ _GLOB = (
     "and nothing after it"
 )
 _FORM = 'condition must be METRIC OP NUMBER or file_path matches "GLOB"'
-_BUILT_INS = "the built-in rules are mcp-poisoning, loop, budget, timeout and cognitive-debt"
+_BUILT_INS = "the built-in rules are mcp-poisoning, loop, budget, timeout, cognitive-debt and destructive"
 
 
 def _unknown_metric(metric: str) -> str:

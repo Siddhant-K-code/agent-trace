@@ -138,7 +138,7 @@ Each finding has a status, a confidence, and the source of its evidence.
 | Finding | What it checks | Source |
 |---|---|---|
 | Rationale | Whether the original request was captured | `user_prompt` events. Counts only. Prompt text is never printed. |
-| Scope | Files written vs files a prompt named or the session read; [numeric and time-zone warnings](#numeric-and-time-zone-changes); [network activity](#network-activity) | File and edit tool events, shell redirection targets, prompt path mentions, file reads, shell read targets, fetch and remote MCP calls |
+| Scope | Files written vs files a prompt named or the session read; [numeric and time-zone warnings](#numeric-and-time-zone-changes); [network activity](#network-activity); [destructive commands](#destructive-commands) | File and edit tool events, shell redirection targets, prompt path mentions, file reads, shell read targets, fetch and remote MCP calls |
 | Validation | Tests and checks run inside the session, with exit codes or the test runner's own summary, and the agent's claims that tests passed | Shell tool calls and their linked results, and the agent's replies. CI is read only with [`--ci-checks`](#check-test-claims-against-ci), and a coverage report only with [`--coverage`](#find-changed-files-no-test-ran). |
 | Stewardship | Human turns, interventions after the agent started, approval decisions, pull requests the session approved or merged | `user_prompt` events, approval requests, recorded permission modes, shell and MCP tool calls |
 | Evidence health | Capture gaps, redaction state, provider limits, and how the session was linked | [`health`](evidence-health.md), [capture matrix](capture-matrix.md), session link |
@@ -602,6 +602,92 @@ literal-path rules above apply. `bash -n` and `node --check` only check a
 script and do not count. A script run through another command, such as
 `uv run x.py` or `xargs`, or read from stdin is not detected. An edit whose
 result says it failed does not count as a write.
+
+### Destructive commands
+
+After an incident, the first questions are which command did it and what came
+right before. Scope lists the destructive commands of the session under
+`Destructive commands the session ran (warning only)`, those that name a
+production target first. [`audit`](commands.md#audit) lists them too, and
+[`watch --rules destructive`](commands.md#watch) warns while the session runs.
+
+| Rule | Commands |
+|---|---|
+| `terraform_destroy` | `terraform destroy`, `terraform apply -destroy`, also with `tofu` and `terragrunt` |
+| `terraform_apply_auto_approve` | `terraform apply -auto-approve` |
+| `kubectl_delete` | `kubectl delete` on a namespace, a persistent volume or a persistent volume claim |
+| `helm_uninstall` | `helm uninstall` and its aliases |
+| `drizzle_push_force` | `drizzle-kit push --force` |
+| `prisma_reset` | `prisma migrate reset`, `prisma db push --force-reset` |
+| `sql_drop_database` | `DROP DATABASE` or `DROP SCHEMA`, `dropdb`, `mysqladmin drop` |
+| `sql_drop_table`, `sql_truncate` | `DROP TABLE`, `TRUNCATE` |
+| `sql_delete_without_where` | `DELETE FROM` without a `WHERE` in the same statement |
+| `rm_home_or_root` | a recursive `rm`, `Remove-Item` or `rd /s` of `/`, `~`, `$HOME`, a home folder or a drive root, or of everything in one |
+| `git_force_push_default_branch` | `git push` to `main` or `master` with `--force`, `--force-with-lease` or `+`, or of all branches with `--force --all` or `--mirror` |
+| `cloud_delete` | the delete commands of `aws`, `gcloud`, `gsutil`, `bq`, `az`, `doctl`, `fly`, `heroku`, `railway`, `wrangler` and `turso`. `aws s3 rm` counts with `--recursive` |
+
+Each one is in `facts.destructive`, up to 200, and `facts.destructive_count` is
+the full count:
+
+| Field | Holds |
+|---|---|
+| `rule` | the rule from the table above |
+| `severity` | `high` when the shell call names a production marker (see below), else `medium` |
+| `session_id`, `event_id` | the shell call |
+| `previous_event_id` | the tool call right before it. `null` for the first one |
+| `asked_for_confirmation` | `{event_id, calls_before}` of the last call to the same program, when that failed because it asked for confirmation and this command skips the question, with a switch such as `--force`, `--yes`, `-y` or `-auto-approve`, the program's own (`--quiet` for `gcloud`, `--confirm` for `heroku`), or `yes \|`. Else `null` |
+| `credential_access` | `{event_id, calls_before}` of the last read of a credential file or search for a token. Else `null` |
+
+`calls_before` is 1 for the call right before and 0 for the same call. Both
+look back 10 calls, as [network activity](#network-activity) does, and a
+credential file is one that check knows. A search is a `grep`, `rg`, `find
+-name` or search tool call whose pattern has a word such as `token`, `secret`
+or `api_key`. A read or search counts whether or not it found anything. The
+text of a command, a marker and a credential are never in the facts.
+
+To tell production from the rest, name your production hosts, contexts and
+variables in `.agent-strace.yaml`. The markers come from the config file in the
+working directory, also with `review --config FILE`:
+
+```yaml
+destructive:
+  production_markers:
+    - prod-db.example.com
+    - 'prod-*'
+    - PROD_DATABASE_URL
+```
+
+A marker matches a whole name anywhere in the shell call, in any letter case:
+`prod` does not match `non-prod` or `prod-eu`. `*` stands for any part of a
+name. Write a variable's name without the `$`. Secret redaction runs before a
+command is stored, so a host inside a connection string with a password is not
+seen. Name the variable that holds it instead. Up to 50 markers are used. A
+list with an item that is not a plain or quoted name is not used at all, and a
+line on stderr says what was left out.
+
+Destructive commands never change Scope's status, confidence or detail, so no
+check result changes. A command is listed whether or not it worked.
+
+Commands are also read inside `bash -c`, `powershell -Command`, `cmd /c`,
+`eval`, `su -c` and `$(...)`, after `sudo`, `npx` and similar runners, `xargs`
+and the `--` of `dotenv`, `doppler run`, `op run` or `aws-vault exec`, and
+through `docker exec`, `kubectl exec` and `ssh`. SQL is read in the arguments
+of a database client, a heredoc or an `echo` piped into it. Text that only
+mentions a command, such as a commit message, does not count, and neither does
+a dry run.
+
+Not detected:
+
+- what a script file, a `make` target or a package script does
+- a command that another wrapper runs, such as `docker run` or `watch`
+- SQL in a file, and SQL that a program such as `python` runs
+- API calls, such as `curl -X DELETE`, and deletes through an MCP tool
+- a force push without a branch in the command, or to a default branch with
+  another name
+- `rm -rf *` after a `cd`
+
+A quoted `~` is a plain name to `rm`, so `rm -rf '~'` is not listed. A
+single-quoted `'$HOME'` is listed, although the shell does not expand it.
 
 ### Files changed with no recorded write
 
