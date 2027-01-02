@@ -120,13 +120,13 @@ session logs in `~/.claude/projects/` as JSONL files.
 agent-strace import --discover
 ```
 
-It lists the Claude Code sessions it finds, and GitHub Copilot and Codex
-sessions too:
+It lists the Claude Code sessions it finds, with the path of each log, and
+GitHub Copilot and Codex sessions too:
 
 ```
 Found 1 Claude Code sessions:
 
-  a1b2c3d4e5f6       1 KB  /home/me/shop
+  a1b2c3d4e5f6       1 KB  /home/me/.claude/projects/-home-me-shop/a1b2c3d4e5f6-0000-4000-8000-000000000001.jsonl
 
 Import with: agent-strace import <path-to-session.jsonl>
 ```

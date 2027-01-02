@@ -2562,6 +2562,25 @@ def _hook_event_is_duplicate(provider: str, event: str, input_data: dict, user_s
 # "hook error" to tell that an event was not recorded.
 UNUSABLE_PAYLOAD_NOTICE = "agent-strace hook error: payload not recorded: it is not a JSON object"
 
+# Each event `agent-strace hook` takes and its handler, which gets the
+# normalised payload and the provider. The usage lines and `hook --help` list
+# HOOK_EVENTS, so they name every event this table handles.
+_HOOK_HANDLERS = {
+    "session-start": lambda d, provider: handle_session_start(d, provider=provider),
+    "session-end": lambda d, provider: handle_session_end(d, provider=provider),
+    "pre-tool": lambda d, provider: handle_pre_tool(d, provider=provider),
+    "post-tool": lambda d, provider: handle_post_tool(d, failed=False, provider=provider),
+    "post-tool-failure": lambda d, provider: handle_post_tool(d, failed=True, provider=provider),
+    "shell-completion": lambda d, provider: handle_shell_completion(d, provider=provider),
+    "user-prompt": lambda d, provider: handle_user_prompt(d, provider=provider),
+    "file-write": lambda d, provider: handle_file_write(d, provider=provider),
+    "stop": lambda d, provider: handle_stop(d, provider=provider),
+    "subagent-start": lambda d, provider: handle_subagent(d, "start", provider=provider),
+    "subagent-stop": lambda d, provider: handle_subagent(d, "stop", provider=provider),
+    "post-model-request": lambda d, provider: handle_post_model_request(d, provider=provider),
+}
+HOOK_EVENTS = tuple(_HOOK_HANDLERS)
+
 
 def hook_main(args: list[str]) -> None:
     """Entry point for `agent-strace hook <event>` CLI command."""
@@ -2596,7 +2615,7 @@ def hook_main(args: list[str]) -> None:
 
     if not args:
         sys.stderr.write("Usage: agent-strace hook <event>\n")
-        sys.stderr.write("Events: session-start, session-end, pre-tool, post-tool, post-tool-failure, shell-completion, user-prompt, stop, subagent-start, subagent-stop, post-model-request\n")
+        sys.stderr.write(f"Events: {', '.join(HOOK_EVENTS)}\n")
         sys.exit(1)
 
     if provider not in _PROVIDER_AGENT:
@@ -2609,6 +2628,7 @@ def hook_main(args: list[str]) -> None:
 
     if not rest:
         sys.stderr.write("Usage: agent-strace hook [--provider claude|codex|gemini|cursor|copilot|opencode|amp] [--metadata-only] [--code-state] [--scope user] <event>\n")
+        sys.stderr.write(f"Events: {', '.join(HOOK_EVENTS)}\n")
         sys.exit(1)
 
     aliases = {
@@ -2655,25 +2675,10 @@ def hook_main(args: list[str]) -> None:
     if event == "pre-tool" and _codex_review_only(provider, input_data):
         return
 
-    handlers = {
-        "session-start": lambda d: handle_session_start(d, provider=provider),
-        "session-end": lambda d: handle_session_end(d, provider=provider),
-        "pre-tool": lambda d: handle_pre_tool(d, provider=provider),
-        "post-tool": lambda d: handle_post_tool(d, failed=False, provider=provider),
-        "post-tool-failure": lambda d: handle_post_tool(d, failed=True, provider=provider),
-        "shell-completion": lambda d: handle_shell_completion(d, provider=provider),
-        "user-prompt": lambda d: handle_user_prompt(d, provider=provider),
-        "file-write": lambda d: handle_file_write(d, provider=provider),
-        "stop": lambda d: handle_stop(d, provider=provider),
-        "subagent-start": lambda d: handle_subagent(d, "start", provider=provider),
-        "subagent-stop": lambda d: handle_subagent(d, "stop", provider=provider),
-        "post-model-request": lambda d: handle_post_model_request(d, provider=provider),
-    }
-
-    handler = handlers.get(event)
+    handler = _HOOK_HANDLERS.get(event)
     if not handler:
         sys.stderr.write(f"Unknown hook event: {event}\n")
-        sys.stderr.write(f"Valid events: {', '.join(handlers.keys())}\n")
+        sys.stderr.write(f"Valid events: {', '.join(HOOK_EVENTS)}\n")
         sys.exit(1)
 
     if payload is None:
@@ -2708,7 +2713,7 @@ def hook_main(args: list[str]) -> None:
     try:
         if _hook_event_is_duplicate(provider, event, input_data, user_scope):
             return
-        handler(input_data)
+        handler(input_data, provider)
     except Exception as e:
         # Hooks must not crash Claude Code. Log and exit cleanly.
         sys.stderr.write(f"agent-strace hook error: {e}\n")

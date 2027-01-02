@@ -10,6 +10,10 @@ Claude Code stores session logs as JSONL files in `~/.claude/projects/<encoded-p
 
 ## Decision
 
+> **Amended 2027-01.** `--discover` no longer decodes the project folder name.
+> It lists the path of each `.jsonl` file, because the folder name of a path
+> with a `-` in it cannot be decoded.
+
 `import_jsonl()` reads a Claude Code JSONL file and converts it to agent-strace's `TraceEvent`/`SessionMeta` format. The import is a single-pass read into memory followed by a conversion loop:
 
 **Entry type mapping:**
