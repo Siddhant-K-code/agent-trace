@@ -59,15 +59,17 @@ A cut `tool_result` gets one new field, beside `output_chars` and
 | `result` | unittest only: `OK`, `FAILED` or `NO TESTS RAN` |
 | `stopped_early` | `true` when pytest says the run was interrupted or crashed |
 | `coverage_missed` | `true` when pytest, Jest or Vitest says a coverage limit was not met |
+| `no_tests` | `true` when pytest is not installed (`No module named pytest`), or Jest or Vitest says `No tests found` or `No test files found` |
 | `unparsed` | `true` for a line that looks like a summary but does not parse. It has no `counts` |
 
-The last three are left out when they do not apply. A line looks like a summary
+The last four are left out when they do not apply. A line looks like a summary
 when it matches `runner_summary._RETRY_FOOTERS`, which also catches one that is
-cut off. The runner prints a stop or a missed coverage limit on a line of its
-own, so that flag goes on every entry of that runner. Plurals are stored as
-`runner_summary` reads them today, so pytest's `errors` is `error`. `counts`
-also holds the totals needed to check that the numbers add up: `ran` for
-unittest, `total` for Jest and Vitest, and both for Jest's `1 of 2 total`.
+cut off. The runner prints a stop, a missed coverage limit or that it found no
+tests on a line of its own, so that flag goes on every entry of that runner.
+Plurals are stored as `runner_summary` reads them today, so pytest's `errors` is
+`error`. `counts` also holds the totals needed to check that the numbers add up:
+`ran` for unittest, `total` for Jest and Vitest, and both for Jest's
+`1 of 2 total`.
 
 `push` makes no label from the counts when a line of the test's own runner is
 `unparsed`, when `found` is larger than the list, or when that runner has more
@@ -89,8 +91,9 @@ summaries than one run prints.
   `unknown`. An output that is not cut gets no counts, so with a redacted value
   it still reads `unknown`. This ADR does not change that rule.
 - **Only tests.** The command comes from `tool_input`, which Claude Code sends
-  with the result. The hook sorts it with `is_shell_call`, `shell_shape` and
-  `segment_label`, as `code_state.before_check` does. An agent that does not
+  with the result. The hook sorts it with `is_shell_call`, `run_shape` and
+  `segment_label`, as `code_state.before_check` and review do, so
+  `timeout 600 pytest` and one `bash -c` script count. An agent that does not
   send the command gets no counts and reads `unknown`, as today.
 - **All four formats, whatever the command.** `npm test` can run Jest, and a
   later `push` could then read it.
@@ -120,28 +123,30 @@ for a cut result:
 | Zero | Failure | `unknown` | `conflict` |
 | Not zero | Pass | `unknown` | `conflict` |
 | Not zero | Failure | `failed` | `exit_code` |
-| Any | No tests ran, stopped early or coverage missed, with no failure counted | As without counts | As without counts |
+| Any | No tests ran, `no_tests`, `stopped_early` or `coverage_missed`, with no failure counted | As without counts | As without counts |
 
 The exit code is the one the event still has after the cut. A zero that the cut
-drops counts as none.
+drops counts as none. The hook saves no counts when the output holds a nonzero
+code, so the two "Not zero" rows apply only when the code is outside the output,
+such as Amp's `exit_code` field.
 
 ### Cost
 
 The hook runs on every tool call, so it counts only after a cut. It first looks
 for a `command` or `cmd` in `tool_input`, so a cut `Read` or `Grep` loads
 nothing. Only then does it load `session_paths`, `validation_commands`,
-`session_outcome` and `runner_summary`. It never loads `code_state` or
-`verification`.
+`masked_exit`, `session_outcome` and `runner_summary`, and the small modules
+they import. It never loads `code_state` or `verification`.
 
 | Tool call | Extra time |
 |---|---|
 | Output not cut | none |
 | Output cut, no command, such as `Read` | none |
-| Output cut, a command that is not a test | about 4 ms |
-| Output cut, a test with 20 KB of output | about 5 ms |
-| Output cut, a test with 1 MB of output | about 23 ms |
+| Output cut, a command that is not a test | about 6.5 ms |
+| Output cut, a test with 20 KB of output | about 7 ms |
+| Output cut, a test with 1 MB of output | about 25 ms |
 
-Most of the 4 ms is loading those modules. These are medians of 20 runs of the
+Most of the 6.5 ms is loading those modules. These are medians of 40 runs of the
 step 1 code, each in a new process, with Python 3.14 on one Apple M5 laptop.
 
 ## Alternatives considered
@@ -156,10 +161,11 @@ step 1 code, each in a new process, with Python 3.14 on one Apple M5 laptop.
 
 - A long passing test can read `passed`, in `push --verification` and in
   `push --evidence-only` reports.
-- This covers unittest, pytest, Jest and Vitest when the command names them.
-  Everything else stays `unknown` when a pass is cut: `go test`, `cargo test`,
-  Mocha, RSpec, Deno, Bun, `npm test`, `pnpm test`, `yarn test`, and linters
-  and type checkers such as `ruff` and `tsc`.
+- This covers unittest, pytest, Jest and Vitest when the command names them,
+  also behind a wrapper or in one `bash -c` script. Everything else stays
+  `unknown` when a pass is cut: `go test`, `cargo test`, Mocha, RSpec, Deno,
+  Bun, `npm test`, `pnpm test`, `yarn test`, and linters and type checkers such
+  as `ruff` and `tsc`.
 - The seven keys of `data.verification` do not change. The
   [collector contract](../docs/collector-contract.md#optional-verification-evidence)
   does. A failure from `exit_code` can have a `truncated` reply (#1072), and so
