@@ -394,11 +394,17 @@ masking has none of these fields.
 
 Limits:
 
-- About one in ten random numbers of the right length passes a one-digit check. A
-  10-digit Unix timestamp can become an `npi` or `nhs` tag, for example.
+- Other numbers of the right length can pass a check by chance, so choose only the
+  groups you need. In `health`, about one in five 10-digit numbers that start with
+  1 or 2, which includes Unix timestamps, gets an `npi` or `nhs` tag, and about one
+  in ten of the others an `nhs` tag. In `india`, about one in ten 12-digit numbers
+  that start with 2 to 9, which includes many AWS account IDs, gets an `aadhaar`
+  tag. In `finance`, about one in 25 9-digit numbers gets an `aba` tag.
 - An identifier with a letter or digit right next to it, such as `NPI1234567893`,
-  is not matched, and neither is one in other groups than those above. Write a
-  pattern for it.
+  is not matched, and neither is one in other groups than those above. The same
+  goes for digits other than `0` to `9`, such as fullwidth or Devanagari ones, for
+  other separators, such as dots, slashes, tabs, line breaks, en dashes or two
+  spaces, and for mixed ones, as in `4111 1111-1111 1111`. Write a pattern for it.
 - An agent that works outside the project follows the settings of the folder it
   is in, so use the environment variable to mask everywhere. `health` shows what
   each session start recorded, not later changes.
@@ -414,7 +420,7 @@ Limits:
 
 ## PII masking
 
-This masks at export, not at capture. Masks personally identifiable information. Separate from secret redaction. There is no CLI flag for it, and `record` and `record-http` do not mask PII by default.
+`mask_event_data()` is a Python function that masks personally identifiable information in data you already have. It is separate from secret redaction and from [identifier masking at capture](#identifier-masking-at-capture). No command calls it, `export` included, and `record` and `record-http` do not mask PII by default.
 
 Call `mask_event_data()` directly to sanitise event data from an existing session before sharing or exporting:
 

@@ -46,7 +46,7 @@ import os
 import re
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -623,16 +623,21 @@ _UNMASKED_KEYS = (_METADATA_KEYS - {"reason", "stop_reason", "status", "agent_na
 _CODE_KEYS = (CODE_STATE_KEY, WORKING_TREE_KEY)
 
 
-def _mask_paths(masker: Masker, value: Any) -> Any:
-    """Return *value* with identifiers masked in each ``path`` at any depth."""
+def _change_names(value: Any, change: Callable[[str], str]) -> Any:
+    """Return *value* with *change* applied to each ``path`` and each of its ``links``, at any depth."""
     if isinstance(value, list):
-        return [_mask_paths(masker, item) for item in value]
+        return [_change_names(item, change) for item in value]
     if not isinstance(value, dict):
         return value
-    return {
-        key: masker.mask(item)[0] if key == "path" and isinstance(item, str) else _mask_paths(masker, item)
-        for key, item in value.items()
-    }
+    changed = {}
+    for key, item in value.items():
+        if key == "path" and isinstance(item, str):
+            changed[key] = change(item)
+        elif key == "links" and isinstance(item, list):
+            changed[key] = [change(name) if isinstance(name, str) else name for name in item]
+        else:
+            changed[key] = _change_names(item, change)
+    return changed
 
 
 def _mask_event(store: TraceStore, event: TraceEvent, masked_keys: frozenset[str]) -> None:
@@ -657,12 +662,17 @@ def _mask_event(store: TraceStore, event: TraceEvent, masked_keys: frozenset[str
         if isinstance(read, dict):
             # Its line numbers and sizes are counts.
             content["read"] = {key: read[key] for key in ("path", "url") if key in read}
+        code = {key: data[key] for key in _CODE_KEYS if key in data}
+        names: list[str] = []
+        _change_names(code, lambda name: names.append(name) or name)
         try:
-            values, _ = masker.mask(list(content.values()))
+            # In one call, as the patterns of a project start a process for each.
+            (values, names), _ = masker.mask([list(content.values()), names])
             content = dict(zip(content, values))
             if isinstance(read, dict):
                 content["read"] = {**read, **content["read"]}
-            code = {key: _mask_paths(masker, data[key]) for key in _CODE_KEYS if key in data}
+            masked_names = iter(names)
+            code = _change_names(code, lambda _: next(masked_names))
             event.data = {**data, **content, **code}
             return
         except MaskingError as exc:

@@ -168,7 +168,9 @@ _IBAN_LENGTHS = {
     "SC": 31, "SD": 18, "SE": 24, "SI": 19, "SK": 24, "SM": 27, "SO": 23, "ST": 25, "SV": 28,
     "TL": 23, "TN": 24, "TR": 26, "UA": 29, "VA": 22, "VG": 24, "XK": 20, "YE": 30,
 }
-_IBAN_START = re.compile(_BEFORE + r"([A-Za-z]{2})[0-9]{2}")
+# _BEFORE is slow to look for at each place, so it is checked only where the rest matches.
+_STARTS = re.compile(_BEFORE)
+_IBAN_START = re.compile(r"([A-Za-z]{2})[0-9]{2}")
 _IBAN_REST = {
     # The characters after the first four, with at most one gap before each.
     size: re.compile(r"(?:%s?[0-9A-Za-z]){%d}%s" % (_GAP, size - 4, _AFTER))
@@ -179,6 +181,8 @@ _IBAN_REST = {
 def _iban_spans(text: str) -> Iterable[tuple[int, int]]:
     for start in _IBAN_START.finditer(text):
         size = _IBAN_LENGTHS.get(start[1].upper())
+        if size and not _STARTS.match(text, start.start()):
+            continue
         rest = _IBAN_REST[size].match(text, start.end()) if size else None
         if rest is None:
             continue
@@ -187,7 +191,16 @@ def _iban_spans(text: str) -> Iterable[tuple[int, int]]:
             yield start.start(), rest.end()
 
 
-def _spans(valid: Callable[[str], bool] | None, *shapes: str) -> Callable[[str], Iterable[tuple[int, int]]]:
+_IN_PAN = re.compile(r"[A-Z]{3}[ABCFGHJLPT][A-Z][0-9]{4}[A-Z]" + _AFTER)
+
+
+def _in_pan_spans(text: str) -> Iterable[tuple[int, int]]:
+    for match in _IN_PAN.finditer(text):
+        if _STARTS.match(text, match.start()):
+            yield match.span()
+
+
+def _spans(valid: Callable[[str], bool], *shapes: str) -> Callable[[str], Iterable[tuple[int, int]]]:
     """Return a finder of the *shapes*, each searched on its own, that pass *valid*.
 
     ``~`` in a shape is a gap, the same one each time. The search goes on right
@@ -203,20 +216,46 @@ def _spans(valid: Callable[[str], bool] | None, *shapes: str) -> Callable[[str],
     def find(text: str) -> Iterable[tuple[int, int]]:
         for pattern in patterns:
             for match in pattern.finditer(text):
-                if valid is None or valid(match["value"]):
+                if valid(match["value"]):
                     yield match.span("value")
 
     return find
 
 
+# Where a number of nine or more digits can be, with what is right after it.
+_NUMBER_AREA = re.compile(f"[0-9][0-9{_GAP[1:-1]}]{{7,}}[0-9]" + r"(?=(\.[0-9]*|[0-9A-Za-z])?)")
+# _BEFORE looks at up to three characters.
+_BEFORE_CHARS = 3
+
+
+def _number_areas(text: str) -> tuple[str, list[int], list[int]]:
+    """Return the parts of *text* that can hold a long number, one on each line.
+
+    Most text has few of them, and to search only there is much faster. The
+    lists say where each part starts in the lines and in *text*.
+    """
+    parts, starts, text_starts = [], [], []
+    size = 0
+    for area in _NUMBER_AREA.finditer(text):
+        start = max(area.start() - _BEFORE_CHARS, 0)
+        part = text[start:max(area.end(), area.end(1))]
+        parts.append(part)
+        starts.append(size)
+        text_starts.append(start)
+        size += len(part) + 1
+    return "\n".join(parts), starts, text_starts
+
+
 class _Detector(NamedTuple):
     kind: str
     find: Callable[[str], Iterable[tuple[int, int]]]
+    # Whether it is a number, so that it can only be in a number area.
+    number: bool = True
 
 
 PACKS: dict[str, tuple[_Detector, ...]] = {
     "finance": (
-        _Detector("iban", _iban_spans),
+        _Detector("iban", _iban_spans, number=False),
         _Detector("card", _spans(
             _is_card,
             r"[0-9]{13,19}",
@@ -227,7 +266,7 @@ PACKS: dict[str, tuple[_Detector, ...]] = {
         )),
         _Detector("aba", _spans(_is_aba, r"[0-9]{9}")),
         # The fourth letter says who holds it. There is no check digit.
-        _Detector("in_pan", _spans(None, r"[A-Z]{3}[ABCFGHJLPT][A-Z][0-9]{4}[A-Z]")),
+        _Detector("in_pan", _in_pan_spans, number=False),
     ),
     "health": (
         _Detector("npi", _spans(_is_npi, r"[12][0-9]{9}")),
@@ -515,9 +554,7 @@ class Masker:
         results = []
         for text, own in zip(texts, self._pattern_spans(texts)):
             # What the project named comes before a pack where both match.
-            spans = own + [
-                (start, end, detector.kind) for detector in self._detectors for start, end in detector.find(text)
-            ]
+            spans = own + self._pack_spans(text)
             tags = [match.span() for match in TAG_RE.finditer(text)] if spans else []
             tag_starts = [start for start, _ in tags]
             kept: list[tuple[int, int, str]] = []
@@ -533,6 +570,19 @@ class Masker:
                 kept.append((start, end, kind))
             results.append(kept)
         return results
+
+    def _pack_spans(self, text: str) -> list[tuple[int, int, str]]:
+        spans = []
+        areas, starts, text_starts = _number_areas(text)
+        for detector in self._detectors:
+            if not detector.number:
+                spans += [(start, end, detector.kind) for start, end in detector.find(text)]
+            elif areas:
+                for start, end in detector.find(areas):
+                    area = bisect.bisect_right(starts, start) - 1
+                    moved = text_starts[area] - starts[area]
+                    spans.append((start + moved, end + moved, detector.kind))
+        return spans
 
     def _pattern_spans(self, texts: list[str]) -> list[list[tuple[int, int, str]]]:
         if not self.settings.patterns or not any(texts):

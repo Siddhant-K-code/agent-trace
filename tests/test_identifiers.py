@@ -79,14 +79,15 @@ class DetectorTests(_Home):
         for kind, values in {
             "iban": (IBAN, "DE89 3704 0044 0532 0130 00", "GB82WEST12345698765432", "gb82 west 1234 5698 7654 32",
                      "FR1420041010050500013M02606", "NO9386011117947", "DE89-3704-0044-0532-0130-00"),
-            "card": (CARD, "4111 1111 1111 1111", "4111-1111-1111-1111", "5555555555554444", "2223003122003222",
+            "card": (CARD, "4111 1111 1111 1111", "4111-1111-1111-1111", "4222222222222",
+                     "4111111111111111110", "4111 1111 1111 1111 110", "3056 930902 5904", "5555555555554444", "2223003122003222",
                      "378282246310005", "3782 822463 10005", "6011111111111117", "30569309025904", "3530111333300000", "6200000000000005",
                      "6759649826438453", "5085000000000007"),
             "aba": ("021000021", "011401533"),
             "in_pan": ("ABCPE1234F",),
-            "npi": (NPI,),
+            "npi": (NPI, "2123456784"),
             "nhs": (NHS, "943 476 5919", "943-476-5919"),
-            "aadhaar": (AADHAAR, "2341 2341 2346"),
+            "aadhaar": (AADHAAR, "2341 2341 2346", "987654321012", "555123456781", "364527819239"),
         }.items():
             for value in values:
                 with self.subTest(value=value):
@@ -98,6 +99,8 @@ class DetectorTests(_Home):
             "DE88370400440532013000", "DE8937040044053201300", "XX89370400440532013000", "4111111111111112",
             "9111111111111111", "021000022", "991000025", "000000000", "ABCDE1234F", "abcpe1234f", "1234567890",
             "3234567893", "9434765918", "1111111111", "0000000000", "234123412347", "134123412346", "12345",
+            # The check digit is right, and no card or Aadhaar number starts this way.
+            "9111111111111110", "7111111111111114", "134123412342",
         ):
             with self.subTest(value=value):
                 self.assertEqual(self.kinds(value), value)
@@ -115,7 +118,7 @@ class DetectorTests(_Home):
             with self.subTest(before=before, after=after):
                 self.assertEqual(self.kinds(f"{before}{NPI}{after}"), f"{before}<npi>{after}")
         # Part of a longer word, number or decimal fraction.
-        for text in (f"a{NPI}", f"{NPI}a", f"{NPI}0", f"0.{NPI}", f"{NPI}.25", f"{NPI}.05", hashlib.sha256(b"x").hexdigest()):
+        for text in (f"a{NPI}", f"a{IBAN}", "aABCPE1234F", "ABCPE1234Fa", f"{NPI}a", f"{NPI}0", f"0.{NPI}", f"{NPI}.25", f"{NPI}.05", hashlib.sha256(b"x").hexdigest()):
             with self.subTest(text=text):
                 self.assertEqual(self.kinds(text), text)
 
@@ -129,6 +132,17 @@ class DetectorTests(_Home):
         self.assertEqual(self.kinds("1001-4111-1111-1111-1111"), "1001-<card>")
         self.assertEqual(self.kinds("2024 2341 2341 2346"), "2024 <aadhaar>")
         self.assertEqual(self.kinds("111 943 476 5919"), "111 <nhs>")
+
+    def test_where_it_is_in_a_long_text(self):
+        """Numbers are looked for only in parts of the text, and each has its place in the whole."""
+        rows = (
+            (f"{NPI}.", "<npi>."), (f"%20{CARD}", "%20<card>"), ("v=943 476 5919;", "v=<nhs>;"),
+            ("ABCPE1234F", "<in_pan>"), (f"a{NPI}", f"a{NPI}"), (f"0.{NPI}", f"0.{NPI}"), (f"{NPI}.5", f"{NPI}.5"),
+            (f"{NPI}.0", "<npi>.0"), (IBAN, "<iban>"), ("2024 2341 2341 2346", "2024 <aadhaar>"),
+            ("2024 2341 2341 2346x", "2024 2341 2341 2346x"),
+        )
+        text, expected = ("".join(f"row {row[side]} and 12-34 words\n" for row in rows) for side in (0, 1))
+        self.assertEqual(self.kinds(text), expected)
 
     def test_how_programs_print_them(self):
         for before, after in (("", ".0"), ("", ".00 "), ("\x1b[31m", "\x1b[0m"), ("\x1b[1;31m", ""), ("%20", "%20"), ("npi%3A", "")):
@@ -435,6 +449,84 @@ class HookTests(_HookHome):
         self.assertEqual((data["code_state"]["base"], data["code_state"]["files"][0]["blob"]), (blob, blob))
         for entry in (data["code_state"]["files"][0], data["working_tree"]["changes"][0]):
             self.assertRegex(entry["path"], r"^p/\[ID:npi:[0-9a-f]{8}\]\.txt$")
+
+    def _write(self, data, **masker):
+        """Write an event with *data* as a hook does, and return what is stored."""
+        from agent_trace.hooks import _HOOK_MASKER, _write_event
+        from agent_trace.models import EventType, TraceEvent
+
+        token = _HOOK_MASKER.set(self.masker(**masker))
+        try:
+            self.hook("pre-tool", tool_name="Bash", tool_input={})
+            with contextlib.redirect_stderr(io.StringIO()):
+                _write_event(self.store(), "s1", TraceEvent(EventType.TOOL_CALL, session_id="s1", data=data))
+        finally:
+            _HOOK_MASKER.reset(token)
+        return self.events()[-1].data
+
+    def test_the_links_to_a_file_are_masked(self):
+        change = {"path": "patients/a.json", "links": [f"current/{NPI}.json", "b.json"], "added": 3, "removed": 0}
+        data = self._write({"tool_name": "Bash", "reason": NPI, "working_tree": {
+            "version": 1, "changes": [{"path": f"{NHS}.txt"}], "since_start": [change],
+        }})
+        tree = data["working_tree"]
+        self.assertRegex(tree["changes"][0]["path"], r"^\[ID:nhs:[0-9a-f]{8}\]\.txt$")
+        self.assertRegex(tree["since_start"][0]["links"][0], r"^current/\[ID:npi:[0-9a-f]{8}\]\.json$")
+        self.assertEqual({**tree["since_start"][0], "links": change["links"]}, change)
+        self.assertEqual(tree["since_start"][0]["links"][1], "b.json")
+        self.assertRegex(data["reason"], TAG_RE)
+
+    def test_many_names_need_one_process_for_the_patterns(self):
+        files = [{"path": f"p/MRN{number}.txt", "deleted": True} for number in range(150)]
+        runs = []
+        run = subprocess.run
+        with patch.object(subprocess, "run", lambda *args, **kwargs: runs.append(args) or run(*args, **kwargs)):
+            data = self._write(
+                {"tool_name": "Bash", "code_state": {"version": 1, "files": files}},
+                patterns=(("mrn", "MRN[0-9]+"),),
+            )
+        self.assertNotIn("masking_error", data)
+        self.assertEqual(sum("mask_match.py" in args[0][-1] for args in runs), 1)
+        self.assertEqual(len({entry["path"] for entry in data["code_state"]["files"]}), 150)
+        for entry in data["code_state"]["files"]:
+            self.assertRegex(entry["path"], r"^p/\[ID:mrn:[0-9a-f]{8}\]\.txt$")
+
+    def test_the_variable_alone_turns_it_on(self):
+        with patch.dict(os.environ, {MASK_ENV: "1"}):
+            self.hook("user-prompt", prompt=f"for {IBAN}")
+        self.assertRegex(self.events()[-1].data["prompt"], r"^for \[ID:iban:[0-9a-f]{8}\]$")
+
+    def test_a_json_config_turns_it_on(self):
+        self.config(json.dumps({"masking": {"identifiers": ["health"]}}), ".agent-strace.json")
+        self.hook("user-prompt", prompt=f"for {NPI}")
+        self.assertRegex(self.events()[-1].data["prompt"], r"^for \[ID:npi:[0-9a-f]{8}\]$")
+
+    def test_a_config_that_the_hook_cannot_read_drops_the_content(self):
+        self.config(ALL)
+        read_bytes = Path.read_bytes
+
+        def refuse(path):
+            if path.name == ".agent-strace.yaml":
+                raise PermissionError(13, "denied")
+            return read_bytes(path)
+
+        with patch.object(Path, "read_bytes", refuse), \
+                patch("agent_trace.identifiers.read_config", lambda root: None):
+            err = self.hook("user-prompt", prompt=NPI)
+        self.assertIn("content not recorded", err)
+        self.assertEqual(self.events()[-1].data, {"prompt": OMITTED, "masking_error": "config_unusable"})
+        self.assertNotIn(NPI, self.stored())
+
+    def test_a_failure_after_the_digest_of_a_file_drops_it(self):
+        self.config(ALL)
+        key_file().parent.mkdir()
+        key_file().write_text("broken")
+        # The content needs no key, so its digest is taken. The path needs one.
+        data, _ = self.result("id,none\n", tool="Read", tool_input={"file_path": str(self.root / f"{NPI}.csv")})
+        self.assertEqual(data["masking_error"], "key_unavailable")
+        self.assertEqual(data["result"], OMITTED)
+        self.assertNotIn("sha256", json.dumps(data))
+        self.assertNotIn(NPI, self.stored())
 
     def test_every_event_with_content_is_masked(self):
         self.config(ALL)
