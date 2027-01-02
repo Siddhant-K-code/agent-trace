@@ -73,8 +73,14 @@ ANSI_RE = re.compile(r"\x1b\[([0-9;]*)m")
 Segment = tuple[str, str, bool]  # text, color, bold
 
 
-def run(binary: str, args: list[str], repo: Path, trace_dir: Path) -> str:
+def run(binary: str, args: list[str], repo: Path, trace_dir: Path, colour: bool = False) -> str:
     env = dict(os.environ, AGENT_TRACE_DIR=str(trace_dir), DO_NOT_TRACK="1", COLUMNS="200")
+    if colour:
+        # replay colours only a terminal; FORCE_COLOR keeps its colour in this pipe.
+        env["FORCE_COLOR"] = "1"
+        env.pop("NO_COLOR", None)
+        if env.get("TERM") == "dumb":
+            del env["TERM"]
     proc = subprocess.run(
         [binary, *args], cwd=repo, env=env, capture_output=True, text=True, check=False
     )
@@ -283,7 +289,7 @@ def main() -> None:
         return [("$ ", PROMPT, False), (cmd, FG, True)]
 
     lines: list[list[Segment]] = [prompt("agent-strace replay")]
-    lines += replay_lines(run(args.agent_strace, ["replay"], args.repo, trace_dir))
+    lines += replay_lines(run(args.agent_strace, ["replay"], args.repo, trace_dir, colour=True))
     lines += [blank, prompt("agent-strace health")]
     lines += health_lines(run(args.agent_strace, ["health"], args.repo, trace_dir))
     lines += [blank, prompt("agent-strace review")]

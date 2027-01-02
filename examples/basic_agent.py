@@ -2,7 +2,7 @@
 
 Run:
     python examples/basic_agent.py
-    agent-trace replay
+    agent-strace replay
 """
 
 import sys

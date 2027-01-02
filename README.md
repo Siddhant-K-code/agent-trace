@@ -127,7 +127,7 @@ The findings also list what a diff does not show: a passing retry that [ran fewe
 
 ```bash
 agent-strace share --dry-run   # what it would disclose; writes nothing
-agent-strace share             # writes session-<id>.html
+agent-strace share             # writes session-<first 12 characters of the ID>.html
 agent-strace cognitive-debt --since 30d --by repository
 ```
 

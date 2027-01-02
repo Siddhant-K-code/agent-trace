@@ -29,7 +29,7 @@ An empty `AGENT_TRACE_DIR` is treated as unset. Relative paths resolve against t
 
 ### Colour
 
-On a terminal, `--help`, `labs`, the [`update`](#update) screens, the [new version notice](#new-version-notice) and the text output of `setup`, `health`, `list` and `review` use colour: status words such as pass, partial and fail, session IDs and section headings. Output to a pipe or a file gets none of that colour and is byte for byte the output of earlier releases. JSON, markdown, CSV, SARIF and every file a command writes never have colour.
+On a terminal, `--help`, `labs`, the [`update`](#update) screens, the [new version notice](#new-version-notice), the text output of `setup`, `health`, `list`, `replay`, `stats` and `review`, and the events that `record --verbose` and `record-http --verbose` print use colour: status words such as pass, partial and fail, session IDs, event types and section headings. Output to a pipe or a file gets none of that colour. JSON, markdown, CSV, SARIF and every file a command writes never have colour.
 
 | Variable | Effect |
 |---|---|
@@ -37,7 +37,7 @@ On a terminal, `--help`, `labs`, the [`update`](#update) screens, the [new versi
 | `TERM=dumb` | Turns it off |
 | `FORCE_COLOR` | A non-empty value other than `0` or `false` turns it on, even in a pipe. `NO_COLOR` and `TERM=dumb` still win |
 
-On Windows, agent-strace turns on virtual terminal processing for the console and prints no colour where it cannot. On Python 3.14, help uses these rules instead of Python's own help colour, so help looks the same on Python 3.10 to 3.14. `replay` and the `list` table print the colours they always printed, also in a pipe and with `NO_COLOR`; only the session IDs that `list` now colours follow the rules above.
+On Windows, agent-strace turns on virtual terminal processing for the console and prints no colour where it cannot. On Python 3.14, help uses these rules instead of Python's own help colour, so help looks the same on Python 3.10 to 3.14. In a pipe or a file, `list`, `replay`, the `stats` summary and the `--verbose` events print the same text as on a terminal, without the colour codes.
 
 ---
 
@@ -2595,7 +2595,7 @@ agent-strace replay [session-id] [--format terminal|html] [--live] [--speed N]
 | `--diff SESSION_B` | Export side-by-side HTML diff against SESSION_B |
 | `-o`, `--output FILE` | File for `--format html` (default: `session-<first 12 characters of the ID>.html`) or `--diff` (default: the first 8 characters of each ID, as in `diff-aaaa1111-vs-bbbb2222.html`) |
 | `--live` | Pause between events for the time that passed between them, divided by `--speed`. Each pause is at most 2 seconds |
-| `--speed N` | Speed multiplier for `--live` (default: `0`, which prints every event at once, even with `--live`). Use `--live --speed 1` for real time and `--speed 2` for twice as fast |
+| `--speed N` | Speed multiplier for `--live` (default: `1`, the recorded pace). Use `--speed 2` for twice as fast, and `--speed 0` to print every event at once, as without `--live` |
 | `--filter TYPES` | Comma-separated event types to show, such as `tool_call,error`. An unknown type prints `Invalid filter` and exits 1 |
 | `--limit N` | Show only the first N events, with a line that says how many were left out |
 | `--expand-subagents` | Inline subagent sessions under the parent tool_call that started them (the child's `parent_event_id`). When one tool_call started several, each shows, in start order |
@@ -5183,7 +5183,8 @@ added step that the score counts, as in the example below.
 
 `regression` exits 1 when the score is above `--threshold`, and 0 otherwise.
 It prints one line on stderr and exits 1 when it cannot read the fixture or
-find the session.
+find the session. When no session matches the given ID or prefix, the line is
+`Session not found: ID`, as `freeze` prints.
 
 | Flag | Default | Description |
 |---|---|---|

@@ -41,6 +41,6 @@ When asked to check a branch before its pull request opens:
    trace directory. CI shows them as reported by the author's machine.
 3. Before handing evidence to a reviewer, run `agent-strace share --dry-run`
    to see what the packet would include, then `agent-strace share` to write
-   `session-<id>.html`. Both use the latest session unless given an ID from
+   `session-<first 12 characters of the ID>.html`. Both use the latest session unless given an ID from
    `agent-strace review`. Do not commit the packet.
 4. Never paste raw prompts or tool output into the PR.

@@ -172,7 +172,7 @@ from .inert import escape_surrogates, inert
 from .models import EventType, SessionMeta, TraceEvent, usable_count
 from .otlp_proto import PROTOCOL_JSON, resolve_protocol
 from .proxy import MCPProxy
-from .replay import format_event, format_summary, list_sessions, replay_session
+from .replay import for_stream, format_event, format_summary, list_sessions, replay_session
 from .review_hint import maybe_print_review_hint
 from .style import Style, style_for
 from . import update as _update_notice
@@ -195,7 +195,7 @@ from .subagent import (
 
 def _print_live_event(event: TraceEvent) -> None:
     """Print event to stderr during recording."""
-    line = format_event(event)
+    line = for_stream(format_event(event), sys.stderr)
     sys.stderr.write(f"\r{line}\n")
     sys.stderr.flush()
 
@@ -295,7 +295,7 @@ def cmd_record(args: argparse.Namespace) -> int:
             f"agent-strace: {meta.tool_calls} tool calls, "
             f"{meta.llm_requests} llm requests, "
             f"{meta.errors} errors\n"
-            f"agent-strace: replay with: agent-trace replay {meta.session_id}\n"
+            f"agent-strace: replay with: agent-strace replay {meta.session_id}\n"
         )
 
     # The proxy writes these to the agent's stderr, never after session_end.
@@ -307,7 +307,9 @@ def cmd_record(args: argparse.Namespace) -> int:
         summary=None if args.quiet else summary,
     )
     if args.verbose:
-        proxy.on_event = lambda event: proxy.notice(f"\r{format_event(event)}\n")
+        proxy.on_event = lambda event: proxy.notice(
+            f"\r{for_stream(format_event(event), sys.stderr)}\n"
+        )
 
     # The session is created once the stop signal handlers are in, so a stop
     # signal never leaves it without an end.
@@ -438,11 +440,14 @@ def cmd_replay(args: argparse.Namespace) -> int:
         maybe_print_review_hint(store, session_id, args.trace_dir)
         return 0
 
+    # --live plays at the recorded pace unless --speed gives another; an
+    # explicit --speed 0 prints every event at once.
+    speed = 1.0 if args.speed is None else args.speed
     replay_session(
         store=store,
         session_id=session_id,
         event_filter=event_filter,
-        speed=args.speed,
+        speed=speed,
         live=args.live,
         limit=getattr(args, "limit", None),
     )
@@ -1589,7 +1594,7 @@ def cmd_stats(args: argparse.Namespace) -> int:
             if duration:
                 tool_durations.setdefault(name, []).append(duration)
 
-    print(format_summary(meta))
+    print(for_stream(format_summary(meta), sys.stdout))
     print()
 
     if tool_counts:
@@ -3421,8 +3426,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_replay = sub.add_parser("replay", help="replay a recorded session")
     p_replay.add_argument("session_id", nargs="?", help="session ID (default: latest)")
     p_replay.add_argument("--filter", "-f", help="comma-separated event types to show")
-    p_replay.add_argument("--speed", "-s", type=float, default=0, help="replay speed multiplier (0=instant)")
-    p_replay.add_argument("--live", "-l", action="store_true", help="replay with timing delays")
+    p_replay.add_argument("--speed", "-s", type=float, default=None,
+                          help="speed multiplier for --live (default: 1, the recorded pace; 0 = no pauses)")
+    p_replay.add_argument("--live", "-l", action="store_true",
+                          help="pause between events for the recorded time, divided by --speed")
     p_replay.add_argument("--limit", "-n", type=int, default=None, metavar="N",
                           help="cap output at N events (default: all); useful for quick inspection of large sessions")
     p_replay.add_argument("--format", choices=["terminal", "html"], default="terminal",
@@ -3430,7 +3437,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_replay.add_argument("--diff", metavar="SESSION_B",
                          help="generate side-by-side HTML diff against SESSION_B")
     p_replay.add_argument("--output", "-o", default="",
-                          help="output file path for --format html (default: session-<id>.html)")
+                          help="output file path for --format html "
+                               "(default: session-<first 12 characters of the ID>.html)")
     p_replay.add_argument("--expand-subagents", action="store_true",
                           help="inline subagent sessions under their parent tool_call")
     p_replay.add_argument("--tree", action="store_true",
@@ -3879,7 +3887,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="generate a self-contained privacy-minimized HTML evidence packet",
     )
     p_share.add_argument("session_id", nargs="?", help="session ID or prefix (default: latest)")
-    p_share.add_argument("--output", "-o", help="output file path (default: session-<id>.html)")
+    p_share.add_argument("--output", "-o",
+                         help="output file path (default: session-<first 12 characters of the ID>.html)")
     p_share.add_argument("--stdout", action="store_true", help="write HTML to stdout instead of a file")
     p_share.add_argument("--open", action="store_true", help="open the HTML file in the browser after creation")
     p_share.add_argument(

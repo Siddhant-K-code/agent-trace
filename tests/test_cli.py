@@ -7,6 +7,7 @@ or meta.json is a symlink is not read and counts as not found.
 ``agent-strace --help`` lists the commands for reviewing an agent pull request
 and the commands they need; ``labs`` and ``--help-all`` list the rest. A
 deprecated command adds one warning line on stderr and otherwise runs as before.
+``record`` names ``agent-strace replay`` in its summary.
 """
 
 import argparse
@@ -352,6 +353,63 @@ class TestDeprecatedCommands(SessionArgumentCase):
             (quiet.returncode, quiet.stdout, quiet.stderr),
         )
         self.assertNotIn("deprecated", self.text(warned.stderr))
+
+
+class TestRecordLines(unittest.TestCase):
+    """The lines record prints around a session, with the proxy replaced."""
+
+    def record(self, *flags):
+        """Run record with *flags* and return the proxy it made."""
+        proxies = []
+
+        class Proxy:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self.on_event = None
+                self.notices = []
+                proxies.append(self)
+
+            def notice(self, text):
+                self.notices.append(text)
+
+            def run(self, prepare):
+                prepare()
+                return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = cli.build_parser().parse_args(
+                ["--trace-dir", tmp, "record", *flags, "--", "server-command"]
+            )
+            with mock.patch.object(cli, "MCPProxy", Proxy), \
+                    mock.patch.object(cli, "start_tickets", return_value=[]), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO):
+                self.assertEqual(cli.cmd_record(args), 0)
+        return proxies[0]
+
+    def test_the_summary_names_the_installed_command(self):
+        proxy = self.record()
+        meta = proxy.kwargs["session_meta"]
+        summary = proxy.kwargs["summary"](meta)
+        self.assertTrue(
+            summary.endswith(f"\nagent-strace: replay with: agent-strace replay {meta.session_id}\n"),
+            summary,
+        )
+        self.assertNotIn("agent-trace ", summary)
+
+    def test_verbose_events_get_colour_only_where_it_shows(self):
+        proxy = self.record("--verbose")
+        event = TraceEvent(EventType.ERROR, data={"tool_name": "Bash", "message": "boom"})
+        with mock.patch.dict(os.environ), mock.patch("sys.stderr", new_callable=io.StringIO):
+            for name in ("NO_COLOR", "FORCE_COLOR", "TERM"):
+                os.environ.pop(name, None)
+            proxy.on_event(event)
+            os.environ["FORCE_COLOR"] = "1"
+            proxy.on_event(event)
+        plain, coloured = proxy.notices
+        self.assertIn("error Bash", plain)
+        self.assertNotIn("\x1b", plain)
+        self.assertIn("\x1b[", coloured)
+        self.assertEqual(coloured, "\r" + cli.format_event(event) + "\n")
 
 
 class TestFocusedHelp(unittest.TestCase):

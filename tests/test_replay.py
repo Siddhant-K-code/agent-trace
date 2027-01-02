@@ -6,6 +6,8 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+import argparse
+import contextlib
 import io
 import json
 import re
@@ -16,7 +18,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import agent_trace
-from agent_trace.cli import _print_live_event
+from agent_trace.cli import _print_live_event, build_parser, cmd_replay, cmd_stats
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.replay import (
     C,
@@ -25,6 +27,7 @@ from agent_trace.replay import (
     format_event,
     format_summary,
     list_sessions,
+    replay_session,
 )
 from agent_trace.store import TraceStore
 
@@ -39,6 +42,22 @@ except ImportError:
     from tests._no_telemetry import without_telemetry
 
 SRC_ROOT = Path(agent_trace.__file__).resolve().parent.parent
+COLOUR_ENV = ("NO_COLOR", "FORCE_COLOR", "TERM")
+
+
+@contextlib.contextmanager
+def _colour_env(**values):
+    """Clear NO_COLOR, FORCE_COLOR and TERM, then set *values*, for the block."""
+    with patch.dict(os.environ):
+        for name in COLOUR_ENV:
+            os.environ.pop(name, None)
+        os.environ.update(values)
+        yield
+
+
+class _TTY(io.StringIO):
+    def isatty(self):
+        return True
 
 
 class TestListLegend(unittest.TestCase):
@@ -564,8 +583,8 @@ LIST_SESSION = "e5c0000000000004"
 
 
 def _list_text(fields):
-    """Return what list_sessions writes for a session whose meta.json holds
-    *fields*."""
+    """Return what list_sessions writes to a file for a session whose
+    meta.json holds *fields*. A file gets no colour."""
     with tempfile.TemporaryDirectory() as tmp:
         store = TraceStore(tmp, use_workspace_env=False)
         store.create_session(SessionMeta(session_id=LIST_SESSION))
@@ -574,7 +593,8 @@ def _list_text(fields):
         meta.update(fields)
         path.write_text(json.dumps(meta), encoding="utf-8")
         out = io.StringIO()
-        list_sessions(store, out=out)
+        with _colour_env():
+            list_sessions(store, out=out)
         return out.getvalue()
 
 
@@ -641,16 +661,14 @@ class TestUnusableMetaValuesShowAsMissing(unittest.TestCase):
                         "\n  Tool calls: 0\n  LLM reqs:   0\n  Errors:     0\n", summary
                     )
                     line = _session_line(_list_text({field: value}))
-                    self.assertTrue(
-                        line.endswith(f"      0     0 {C.DIM}   0{C.RESET}"), ascii(line)
-                    )
+                    self.assertTrue(line.endswith("      0     0    0"), ascii(line))
 
     def test_counts_print_as_before(self):
         fields = {"tool_calls": 7, "llm_requests": 3, "errors": 2}
         summary = format_summary(SessionMeta(session_id="s", **fields))
         self.assertIn("\n  Tool calls: 7\n  LLM reqs:   3\n  Errors:     2\n", summary)
         line = _session_line(_list_text(fields))
-        self.assertTrue(line.endswith(f"      7     3 {C.RED}   2{C.RESET}"), ascii(line))
+        self.assertTrue(line.endswith("      7     3    2"), ascii(line))
 
     def test_started_at(self):
         for label, value in UNUSABLE_TIMES:
@@ -659,9 +677,7 @@ class TestUnusableMetaValuesShowAsMissing(unittest.TestCase):
                 self.assertIn(f"\n  Started:    {MISSING}\n  Duration:   {MISSING}\n", summary)
                 line = _session_line(_list_text({"started_at": value}))
                 self.assertTrue(
-                    line.startswith(
-                        f"  {LIST_SESSION:<18} {MISSING:<26} {C.DIM}{MISSING:>9} {C.RESET} "
-                    ),
+                    line.startswith(f"  {LIST_SESSION:<18} {MISSING:<26} {MISSING:>9}  "),
                     ascii(line),
                 )
 
@@ -673,7 +689,7 @@ class TestUnusableMetaValuesShowAsMissing(unittest.TestCase):
                     summary = format_summary(SessionMeta(session_id="s", **fields))
                     self.assertIn(f"\n  Duration:   {MISSING}\n", summary)
                     line = _session_line(_list_text(fields))
-                    self.assertIn(f" {C.DIM}{MISSING:>9} {C.RESET} ", line)
+                    self.assertIn(f" {MISSING:>9}  ", line)
 
     def test_time_without_a_local_form(self):
         # astimezone() can raise for a time that fromtimestamp() accepts.
@@ -748,6 +764,156 @@ class TestCliReadsMetasOlderServersStored(unittest.TestCase):
             for session_id in OLD_SERVER_METAS:
                 with self.subTest(session_id[0]):
                     run("stats", session_id)
+
+
+PACE_SESSION = "pace000000000001"
+PACE_START = 1_000.0
+
+
+def _option_help(command, flag):
+    """Return the --help text of *flag* of *command*."""
+    parser = build_parser()
+    [commands] = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
+    [action] = [a for a in commands.choices[command]._actions if flag in a.option_strings]
+    return action.help
+
+
+class _PaceStore(unittest.TestCase):
+    """A store with PACE_SESSION: events 0.5 s and then 0.7 s apart, one an error."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.trace_dir = tmp.name
+        self.store = TraceStore(tmp.name, use_workspace_env=False)
+        self.store.create_session(
+            SessionMeta(session_id=PACE_SESSION, started_at=PACE_START, errors=1)
+        )
+        for offset, event_type, data in (
+            (0.0, EventType.USER_PROMPT, {"prompt": "hi"}),
+            (0.5, EventType.TOOL_CALL, {"tool_name": "Bash", "arguments": {"command": "ls"}}),
+            (1.2, EventType.ERROR, {"tool_name": "Bash", "message": "boom"}),
+        ):
+            self.store.append_event(PACE_SESSION, TraceEvent(
+                event_type, session_id=PACE_SESSION, timestamp=PACE_START + offset, data=data,
+            ))
+
+
+class TestLiveReplayPace(_PaceStore):
+    """replay --live pauses for the recorded time between events, divided by
+    --speed, which is 1 unless given. --speed 0 prints every event at once."""
+
+    def pauses(self, *flags):
+        args = build_parser().parse_args(
+            ["--trace-dir", self.trace_dir, "replay", PACE_SESSION, *flags]
+        )
+        out = io.StringIO()
+
+        def to_out(**kwargs):
+            # replay_session's default stream is the sys.stdout of import time.
+            return replay_session(out=out, **kwargs)
+
+        with patch("agent_trace.replay.time.sleep") as sleep, \
+                patch("agent_trace.cli.replay_session", to_out):
+            self.assertEqual(cmd_replay(args), 0)
+        self.assertEqual(_escapes.strip_colors(out.getvalue()).count("error Bash"), 1)
+        return [round(call.args[0], 6) for call in sleep.call_args_list]
+
+    def test_live_plays_at_the_recorded_pace(self):
+        self.assertEqual(self.pauses("--live"), [0.5, 0.7])
+
+    def test_speed_divides_the_pauses(self):
+        self.assertEqual(self.pauses("--live", "--speed", "2"), [0.25, 0.35])
+
+    def test_speed_0_prints_every_event_at_once(self):
+        self.assertEqual(self.pauses("--live", "--speed", "0"), [])
+
+    def test_without_live_there_is_no_pause(self):
+        self.assertEqual(self.pauses(), [])
+        self.assertEqual(self.pauses("--speed", "1"), [])
+
+    def test_help_says_what_the_default_speed_does(self):
+        self.assertIn("default: 1, the recorded pace", _option_help("replay", "--speed"))
+        self.assertIn("0 = no pauses", _option_help("replay", "--speed"))
+
+
+class TestReplayHtmlDefaultFile(_PaceStore):
+    def test_help_names_the_file_replay_writes(self):
+        self.assertIn(
+            "default: session-<first 12 characters of the ID>.html",
+            _option_help("replay", "--output"),
+        )
+        args = build_parser().parse_args(
+            ["--trace-dir", self.trace_dir, "replay", PACE_SESSION, "--format", "html"]
+        )
+        cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as work:
+            os.chdir(work)
+            try:
+                with patch("sys.stdout", new_callable=io.StringIO):
+                    self.assertEqual(cmd_replay(args), 0)
+                self.assertEqual(os.listdir(work), [f"session-{PACE_SESSION[:12]}.html"])
+            finally:
+                os.chdir(cwd)
+
+
+class TestColourOnlyWhereItShows(_PaceStore):
+    """list, replay, the stats summary and the --verbose events colour their
+    text only where style.colour_enabled allows it. Elsewhere they write the
+    same text without the codes."""
+
+    def outputs(self, stream):
+        """Return what list, replay and stats write to a new *stream*, and
+        what _print_live_event writes to a new *stream* as stderr."""
+        streams = {name: stream() for name in ("list", "replay", "stats", "verbose event")}
+        list_sessions(self.store, out=streams["list"])
+        replay_session(self.store, PACE_SESSION, out=streams["replay"])
+        args = build_parser().parse_args(["--trace-dir", self.trace_dir, "stats", PACE_SESSION])
+        with patch("sys.stdout", streams["stats"]):
+            self.assertEqual(cmd_stats(args), 0)
+        with patch("sys.stderr", streams["verbose event"]):
+            _print_live_event(self.store.load_events(PACE_SESSION)[-1])
+        return {name: out.getvalue() for name, out in streams.items()}
+
+    def test_a_pipe_or_a_file_gets_no_colour(self):
+        with _colour_env():
+            outputs = self.outputs(io.StringIO)
+        for name, text in outputs.items():
+            with self.subTest(name):
+                self.assertIn("error", text.lower())
+                self.assertNotIn("\x1b", text)
+
+    def test_force_color_keeps_the_colour_it_always_had(self):
+        with _colour_env():
+            plain = self.outputs(io.StringIO)
+        with _colour_env(FORCE_COLOR="1"):
+            coloured = self.outputs(io.StringIO)
+        for name in plain:
+            with self.subTest(name):
+                self.assertIn("\x1b", coloured[name])
+                self.assertEqual(_escapes.strip_colors(coloured[name]), plain[name])
+        self.assertIn(f"\n{C.BOLD}Captured Sessions{C.RESET}\n", coloured["list"])
+        self.assertIn(f"{C.RED}   1{C.RESET}\n", coloured["list"])
+        self.assertIn(f"{C.BOLD}Session Summary{C.RESET}", coloured["replay"])
+        self.assertIn(f"{C.RED}{C.BOLD}error{C.RESET} {C.RED}Bash{C.RESET}", coloured["replay"])
+        self.assertIn(f"{C.BOLD}Session Summary{C.RESET}", coloured["stats"])
+        self.assertIn(f"{C.RED}{C.BOLD}error{C.RESET}", coloured["verbose event"])
+
+    @unittest.skipIf(os.name == "nt", "a Windows console needs virtual terminal processing")
+    def test_a_terminal_gets_colour_unless_no_color_is_set(self):
+        with _colour_env(FORCE_COLOR="1"):
+            forced = self.outputs(io.StringIO)
+        with _colour_env():
+            terminal = self.outputs(_TTY)
+        with _colour_env(NO_COLOR="1"):
+            no_color = self.outputs(_TTY)
+        with _colour_env(TERM="dumb"):
+            dumb = self.outputs(_TTY)
+        for name in forced:
+            with self.subTest(name):
+                self.assertEqual(terminal[name], forced[name])
+                self.assertEqual(no_color[name], _escapes.strip_colors(forced[name]))
+                self.assertEqual(dumb[name], _escapes.strip_colors(forced[name]))
 
 
 if __name__ == "__main__":

@@ -2578,6 +2578,153 @@ class TestMaxBodyBytesFlag(unittest.TestCase):
         self.assertIn("[agent-strace server] max body: 300 bytes per POST\n", stderr.getvalue())
 
 
+_EVIDENCE_NOTE = (
+    "(for /evidence: the evidence contract caps a report at 4096 bytes, "
+    "and --max-body-bytes can only lower that)"
+)
+
+
+class TestEvidenceBodyLimit(unittest.TestCase):
+    """POST /evidence reads at most 4096 bytes, whatever --max-body-bytes
+    says, and its 413 says where that cap comes from."""
+
+    def serve(self, max_body_bytes):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        handler = _make_handler(
+            TraceStore(tmp.name), threading.Lock(), max_body_bytes=max_body_bytes
+        )
+        server = HTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1]
+
+    def test_a_larger_max_body_bytes_does_not_raise_the_cap(self):
+        port = self.serve(100_000_000)
+        self.assertEqual(
+            _raw_post(port, "/evidence", [("Content-Length", "5000")]),
+            (413, {"error": (
+                f"request body too large: this collector accepts at most 4096 bytes "
+                f"{_EVIDENCE_NOTE}"
+            )}),
+        )
+        # The other routes keep the limit of the flag, and its message.
+        self.assertEqual(
+            _raw_post(port, "/events", [("Content-Length", "100000001")]),
+            (413, _too_large(100_000_000)),
+        )
+
+    def test_a_smaller_max_body_bytes_lowers_it(self):
+        port = self.serve(100)
+        self.assertEqual(
+            _raw_post(port, "/evidence", [("Content-Length", "101")]),
+            (413, {"error": (
+                f"request body too large: this collector accepts at most 100 bytes "
+                f"{_EVIDENCE_NOTE}"
+            )}),
+        )
+
+    def test_the_error_envelope_has_the_same_message(self):
+        port = self.serve(100_000_000)
+        status, reply = _raw_post(
+            port, "/evidence", [("Content-Length", "5000"), ("Agent-Strace-Contract", "1")]
+        )
+        self.assertEqual(status, 413)
+        self.assertEqual(reply["error"]["code"], "payload_too_large")
+        self.assertEqual(
+            reply["error"]["message"],
+            f"request body too large: this collector accepts at most 4096 bytes {_EVIDENCE_NOTE}",
+        )
+
+
+class _NoServe:
+    """An HTTPServer stand-in that stops as soon as it is asked to serve."""
+
+    def __init__(self, address, handler):
+        self.server_address = address
+
+    def serve_forever(self):
+        raise KeyboardInterrupt
+
+    def server_close(self):
+        pass
+
+
+_ROUTE_ARGUMENTS = {"<case code>": "ev1_" + "0" * 32, "<id>": "nosuch"}
+
+
+class TestBannerRoutes(unittest.TestCase):
+    """The banner's api line lists each route the collector serves, in the
+    order the router checks them, and a ui line lists the dashboard's when
+    --dashboard is on."""
+
+    API = (
+        "[agent-strace server] api     : POST /evidence  POST /events  POST /sessions  "
+        "GET /evidence/<case code>  GET /health  GET /sessions  GET /sessions/<id>/events  "
+        "GET /sessions/<id>\n"
+    )
+    UI = (
+        "[agent-strace server] ui      : GET /  GET /cost  GET /violations  "
+        "GET /health (Accept: text/html)  GET /session/<id>  GET /api/sessions  "
+        "GET /api/sessions/<id>/events  GET /api/sessions/<id>/review  "
+        "GET /api/sessions/<id>/compare  GET /api/sessions/<id>/share  "
+        "GET /api/sessions/<id>/otlp\n"
+    )
+
+    def banner(self, **kwargs):
+        from agent_trace.server import run_server
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        err = io.StringIO()
+        with mock.patch("agent_trace.server.HTTPServer", _NoServe), redirect_stderr(err):
+            run_server(4317, tmp.name, host="127.0.0.1", **kwargs)
+        return err.getvalue()
+
+    def test_the_api_line_lists_every_route(self):
+        banner = self.banner()
+        self.assertIn(self.API, banner)
+        self.assertNotIn("] ui ", banner)
+
+    def test_the_dashboard_adds_a_ui_line(self):
+        banner = self.banner(dashboard=True)
+        self.assertIn(self.API + self.UI, banner)
+
+    def test_each_listed_route_is_served(self):
+        from agent_trace.server import API_ROUTES, DASHBOARD_ROUTES
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        handler = _make_handler(TraceStore(tmp.name), threading.Lock(), dashboard=True)
+        server = HTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        def request(route):
+            method, _, path = route.partition(" ")
+            headers = {}
+            if path.endswith(" (Accept: text/html)"):
+                path = path.removesuffix(" (Accept: text/html)")
+                headers["Accept"] = "text/html"
+            for placeholder, value in _ROUTE_ARGUMENTS.items():
+                path = path.replace(placeholder, value)
+            conn = http.client.HTTPConnection(*server.server_address, timeout=5)
+            try:
+                conn.request(method, path, b"{}" if method == "POST" else None, headers)
+                response = conn.getresponse()
+                return response.status, response.read()
+            finally:
+                conn.close()
+
+        unrouted = request("GET /no-such-route")
+        self.assertEqual(unrouted, (404, b'{"error": "not found"}'))
+        for route in API_ROUTES + DASHBOARD_ROUTES:
+            with self.subTest(route):
+                self.assertNotEqual(request(route), unrouted)
+
+
 # ---------------------------------------------------------------------------
 # Wire contract: request IDs, contract version and the error envelope
 # ---------------------------------------------------------------------------

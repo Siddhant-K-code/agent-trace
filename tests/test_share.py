@@ -1,5 +1,6 @@
 """Tests for HTML share generation and postmortem analysis."""
 
+import argparse
 import contextlib
 import dataclasses
 import io
@@ -794,6 +795,14 @@ class TestShareDryRun(unittest.TestCase):
         self.assertIn("sentinel-note-2f58", html)
         self.assertNotIn("[decision]", html)
         self.assertIn('"mode": "minimized"', html)
+
+    def test_help_names_the_default_file_share_writes(self):
+        parser = build_parser()
+        [commands] = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
+        [output] = [a for a in commands.choices["share"]._actions if "--output" in a.option_strings]
+        self.assertIn("default: session-<first 12 characters of the ID>.html", output.help)
+        self.assertEqual(self._run(self.session_id)[0], 0)
+        self.assertEqual(os.listdir(self.workdir), [f"session-{self.session_id[:12]}.html"])
 
     def test_include_content_restores_full_replay(self):
         code, out, err = self._run(self.session_id, "--include-content")
