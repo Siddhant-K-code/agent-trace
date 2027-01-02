@@ -75,6 +75,13 @@ from .pr_comment import (
     pull_request_base_branch,
     pull_request_head_sha,
 )
+from .recorded_setup import (
+    recorded_setups,
+    session_agent_version,
+    session_models,
+    setup_changed,
+    setup_digest,
+)
 from .reviewability import (
     _LINKED_LINKS,
     _NOT_WRITTEN,
@@ -629,6 +636,11 @@ def _entry(linked: LinkedSession, source: str, **fields: Any) -> dict[str, Any]:
         "link_strength": "strong" if linked.link in _LINKED_LINKS else "weak",
         "evidence_source": source,
         "agent": None,
+        "agent_version": None,
+        "models": None,
+        "inventory_sha256": None,
+        "inventory_complete": None,
+        "inventory_changed": None,
         "started_at": None,
         "ended_at": None,
         "driven_by": None,
@@ -639,6 +651,26 @@ def _entry(linked: LinkedSession, source: str, **fields: Any) -> dict[str, Any]:
     }
     entry.update(fields)
     return entry
+
+
+def _setup_fields(meta: Any, events: Sequence[Any]) -> dict[str, Any]:
+    """Return the models, agent version and recorded setup of a session.
+
+    The setup is that of the latest start with a digest. ``inventory_changed``
+    says whether an earlier start recorded another one.
+    """
+    fields: dict[str, Any] = {
+        "agent_version": session_agent_version(events, meta) or None,
+        "models": session_models(events),
+    }
+    setups = [setup for setup in recorded_setups(events) if setup_digest(setup)]
+    if setups:
+        fields.update(
+            inventory_sha256=setup_digest(setups[-1]),
+            inventory_complete=setups[-1].get("complete") is True,
+            inventory_changed=setup_changed(setups),
+        )
+    return fields
 
 
 def session_entries(
@@ -685,6 +717,7 @@ def session_entries(
             linked,
             "entire_checkpoint" if from_entire else "trace",
             agent=meta.agent_name or None,
+            **_setup_fields(meta, events),
             started_at=None if undated else _iso(meta.started_at),
             ended_at=None if undated else _iso(meta.ended_at),
             driven_by=identifier if confidence == "explicit" else None,
@@ -1455,6 +1488,16 @@ def _limits(
                     + ", ".join(checked) + "."
                     if checked else "agent-trace did not check its signature."
                 )
+            )
+        if session.get("inventory_complete") is False:
+            limits.append(
+                f"Part of session {name}'s setup could not be read when it started, so "
+                "inventory_sha256 does not cover all of it."
+            )
+        if session.get("inventory_changed"):
+            limits.append(
+                f"Session {name} was started more than once, with different setups. "
+                "inventory_sha256 is the setup of the latest start."
             )
     for session in sessions:
         if session["evidence_source"] == "review_note" or session["source_trace_sha256"]:

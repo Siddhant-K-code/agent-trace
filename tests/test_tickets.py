@@ -466,7 +466,7 @@ class TestListTicket(TicketCase):
     def test_the_flag_sets_the_ticket(self):
         with patch("agent_trace.cli.list_sessions") as listed:
             self.run_cli("list", "--ticket", "PAY-1432")
-        self.assertEqual(listed.call_args.kwargs, {"tenant_id": None, "ticket": "PAY-1432"})
+        self.assertEqual(listed.call_args.kwargs, {"tenant_id": None, "ticket": "PAY-1432", "loaded": None})
 
     def test_lists_every_session_without_the_flag(self):
         out, names = self.listed()

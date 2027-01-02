@@ -83,6 +83,7 @@ same bytes.
 | Any other `error` | A `system` step with `error` |
 | `session_start` | `agent.name`, `agent.version` and `agent.model` |
 | Final `session_end` | `status` and `error` of the session's trajectory; a cost the agent reported is `final_metrics.total_cost_usd` |
+| `config_inventory` of a `session_start` | The trajectory extension's `config_inventory`. See [Recorded setup](#recorded-setup) |
 | `meta.json` attribution | `environments[0]`: `cwd`, and `vcs` with the git repository, branch and commit |
 
 Steps follow the trace order, one per model turn:
@@ -193,7 +194,26 @@ in a trajectory's steps, and once in an action.
 Fields ATIF has no place for are under the `extensions` key
 `io.github.siddhant-k-code.agent-trace`: the `exporter_version` and, with
 `--anonymize`, `anonymized` on the `meta` record; on the session's trajectory,
-`redacted` when the session was redacted, and the session's `tickets`.
+`redacted` when the session was redacted, the session's `tickets`, and its
+recorded setup.
+
+### Recorded setup
+
+When hooks recorded the [setup](commands.md#recorded-setup) the session started
+with, the extension of the session's trajectory has it as `config_inventory`:
+the names, versions and digests of the instruction files, skills, plugins, hook
+settings and MCP servers. Two trajectories with the same
+`config_inventory.digest` started with the same setup.
+
+- It is the setup of the latest start that recorded one.
+  `config_inventory_changed` is `true` when an earlier start of the session
+  recorded another.
+- A field that is `null` in the trace, such as the `pinned` of a local MCP
+  server, is left out, as ATIF does.
+- A setup over 1 MiB keeps its digest and its other single values, and has
+  `lists_omitted` `true`.
+- It holds the names of your own skills, plugins and MCP servers.
+  `--anonymize` replaces users, hosts and paths in them, not the names.
 
 ## What does not map
 
@@ -221,7 +241,8 @@ Fields ATIF has no place for are under the `extensions` key
 | `Trajectory.title`, `tags`, `notes`, `principal`, `version` | The trace has no source for them |
 | `ancestor_trajectory_ids`, `child_trajectory_ids`, `trajectory_depth`, `parent_step_id` | Derived fields; ATIF readers compute them |
 | `parent_action_id` on a subagent trajectory | The trace does not link a sidechain to the call that started it |
-| `agent.system_instructions`, `tools`, `skills`, `mcp_servers`, `subagents` | Not recorded |
+| `agent.system_instructions`, `tools`, `subagents` | Not recorded |
+| `agent.skills`, `mcp_servers` | The recorded setup lists what was present, not what the agent registered, so it is in the [extension](#recorded-setup) |
 | `Step.agent_name`, `citations` | Not recorded |
 | `compaction.boundary`, `trigger` | Imports keep only the summary |
 | `ContentPart` `image`, `audio`, `video`, `document` and blob references | The trace keeps text; a binary block is written as JSON text |
