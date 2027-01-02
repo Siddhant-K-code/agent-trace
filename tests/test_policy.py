@@ -190,6 +190,9 @@ class TestCollapseCommands(unittest.TestCase):
         self.assertEqual(_collapse_commands(["git  ", "git status"]), ["git", "git *"])
         self.assertEqual(_collapse_commands(["git\n", "git status"]), ["git", "git *"])
         self.assertEqual(_collapse_commands(["git  "]), ["git"])
+        self.assertEqual(_collapse_commands(["", "   "]), [])
+        self.assertEqual(_collapse_commands(["   ", "git status"]), ["git *"])
+
 
 class TestObserveSession(unittest.TestCase):
     def test_reads_files(self):

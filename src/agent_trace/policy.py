@@ -162,6 +162,8 @@ def _collapse_commands(cmds: list[str]) -> list[str]:
 
     patterns: list[str] = []
     for base, variants in bases.items():
+        if not base.strip():
+            continue
         if any(v.strip() == base for v in variants):
             patterns.append(base)
         if any(v.strip() != base for v in variants):
