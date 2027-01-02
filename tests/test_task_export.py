@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -20,6 +21,7 @@ except ImportError:  # pragma: no cover - run as a package module
 
 from agent_trace.cli import _run_handler, build_parser, cmd_export
 from agent_trace.models import EventType, SessionMeta, TraceEvent
+from agent_trace.review_note import _run_git
 from agent_trace.store import TraceStore
 from agent_trace.task_export import GRADING_FIELDS
 
@@ -232,6 +234,26 @@ class TestRow(TaskCase):
         self.base = self.commit("docs: more", {"other.md": "x\n"}, START + 30)
         self.session()
         self.refused("its last commit is not based on that one", commits="main..work")
+
+    def test_a_range_that_shares_no_history_with_the_start_commit(self):
+        self.git("checkout", "-q", "--orphan", "other")
+        self.commit("feat: other", {"other.md": "x\n"}, START + 300)
+        self.commit("docs: other", {"other.md": "y\n"}, START + 600)
+        self.session()
+        self.refused("its last commit is not based on that one", commits="other~1..other")
+
+    def test_a_range_that_git_cannot_compare_with_the_start_commit(self):
+        self.commit("fix: start at one", {"app.py": FIXED}, START + 300)
+        self.commit("docs: more", {"other.md": "x\n"}, START + 600)
+        self.session()
+
+        def broken(args, **kwargs):
+            if "--is-ancestor" in args:
+                return subprocess.CompletedProcess(args, 128, b"", b"fatal")
+            return _run_git(args, **kwargs)
+
+        with mock.patch("agent_trace.task_export._run_git", broken):
+            self.refused("git could not read the --commits range")
 
     def test_changed_files_that_can_hold_secrets_are_listed(self):
         self.commit("fix: start at one", {
