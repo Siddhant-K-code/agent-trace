@@ -135,7 +135,8 @@ def _wording(message: str, *, merged: bool) -> list[str]:
     Only a whole subject is matched: a search at every place in it takes quadratic time.
     """
     rows = [row for row in message.split("\n") if row.strip()]
-    if merged and _MERGE_SUBJECT.match(message):
+    # Bitbucket gives a squash, which has one parent, the subject of a merge.
+    if (merged or message.startswith("Merged in ")) and _MERGE_SUBJECT.match(message):
         return rows[1:2]
     titled = _TITLED_MERGE.fullmatch(rows[0]) if merged and rows else None
     return [titled[1]] if titled else rows[:1]
