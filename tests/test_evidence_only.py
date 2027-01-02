@@ -180,6 +180,15 @@ class TestSummary(unittest.TestCase):
         self.assertEqual((summary["errors"], summary["failed"], summary["passed"]), (1, 1, 1))
         self.assertEqual(summary["matched_retries"], 1)
 
+    def test_a_cut_pass_counts_only_with_its_saved_counts(self):
+        cut = "private output... (truncated)"
+        counts = {"found": 1, "summaries": [{"runner": "pytest", "counts": {"passed": 212}}]}
+        for saved, passed, unknown in ((counts, 1, 0), (None, 0, 1)):
+            extra = {"output_counts": saved} if saved else {}
+            summary = summarize(pair(exit_code=1) + pair(1, result=cut, **extra))
+            self.assertEqual((summary["failed"], summary["passed"], summary["unknown"]), (1, passed, unknown))
+            self.assertEqual(summary["matched_retries"], passed)
+
     def test_a_hooked_failure_with_two_checks_is_unclassified_like_a_result(self):
         command = "ruff check . ; pytest private.py"
         retry = pair(1, command=command, result="1 passed in 0.1s", exit_code=0)

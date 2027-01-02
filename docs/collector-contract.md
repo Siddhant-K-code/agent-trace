@@ -557,9 +557,10 @@ command or independently establish its outcome from these labels.
 | `selection` | `same`, `different`, `unknown` for the literal test selection under the same variables, wrappers, program and earlier commands; `unknown` after a command such as `export` or `source` in the call, or in a call between them when the shell stays open, or when a test file visibly changed between them |
 
 The object has exactly these seven keys. An unknown outcome has source
-`none` or `conflict`. A pass or failure requires a recorded reply and
-source `exit_code` or `runner_summary`, except that a failure from
-`exit_code` can have a `truncated` reply. Zero means there is no comparable
+`none` or `conflict`. A pass or failure has source `exit_code` or
+`runner_summary`. A pass from `exit_code` requires a `recorded` reply. A
+failure from `exit_code`, and a pass or failure from `runner_summary`, can
+have a `recorded` or a `truncated` one. Zero means there is no comparable
 prior call. Both comparisons must then be `unknown`. Otherwise the
 previous call of this runner must have a linked result or error line before this call.
 A receiver reading one chunk may have neither call in its window.

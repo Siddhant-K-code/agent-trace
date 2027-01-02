@@ -1819,8 +1819,12 @@ test summary can supply evidence about that test.
 Hooks cut a long reply. A failure still reads `failed` when its exit code
 survives the cut, as an `exit_code` field or a first line such as Claude
 Code's `Exit code 1`. A cut Codex, Gemini, Cursor, Copilot or OpenCode reply
-keeps neither, so it reads unknown. A cut pass reads unknown, because the cut
-can hide that no test ran.
+keeps neither. For a cut result of a test, hooks also save what the runner's
+final summary counted in the whole output, as [`output_counts`](#hook). With
+it, a cut unittest, pytest, Jest or Vitest run can read `passed` or `failed`
+from `runner_summary`. Without it, as in a trace from an earlier version, an
+import, or another runner, a cut pass reads unknown, because the cut can hide
+that no test ran.
 A request for help, a listing, an option that skips every test or an
 exit-zero option gets no object. A pytest, unittest, `go test -json`,
 Cargo, Jest, Vitest, Mocha, RSpec, Deno or Bun run that reports no passing
@@ -3071,6 +3075,28 @@ redaction, as `output_sha256`. For output sent as a string with no secrets in
 it, that is the SHA-256 of the output itself, so a full copy kept elsewhere,
 such as a CI log, can be matched to the event. `hook --metadata-only` records
 `output_chars` but no digest. Output within the limit has neither field.
+
+A cut result of a shell command that runs a test, also behind a wrapper or in
+one `bash -c` script, records `output_counts`: what the unittest, pytest, Jest
+and Vitest summaries in the whole output say.
+
+```json
+"output_counts": {
+  "found": 1,
+  "summaries": [{"runner": "pytest", "counts": {"passed": 212, "skipped": 3}}]
+}
+```
+
+`found` is how many summaries there are, and `summaries` holds the first 8. An
+entry can also have `line` (the Jest or Vitest line it is from), `result`
+(unittest's own word), and `stopped_early`, `coverage_missed`, `no_tests` or
+`unparsed`, which are `true` or left out. The field holds only numbers and these fixed
+words, so it is counted before secrets are redacted. It is left out for a
+failed call, for output that reports a failing exit code or that the agent says
+it cut itself, and with `hook --metadata-only`. It describes the output that the hook received: an
+agent that shortens a long output in the middle without saying so can hide a
+summary. [`push --verification`](#push) makes its label from it. See
+[ADR-0019](https://github.com/Siddhant-K-code/agent-trace/blob/main/ADRs/0019-count-before-cut.md).
 
 The `capture` section of `.agent-strace.yaml` (or `.agent-strace.yml` or
 `.agent-strace.json`) in the agent's working directory changes the limits:
