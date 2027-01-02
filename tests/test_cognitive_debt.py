@@ -811,6 +811,29 @@ class TestLocalReviewSignals(unittest.TestCase):
                 self.review(repo), (15, ["committed_after_session", "reviewed_by_trailer"], "known")
             )
 
+    def test_commit_text_that_the_locale_cannot_decode_is_read(self):
+        # cp1252 cannot decode the last byte of a closing curly quote, and a
+        # lone 0x81 is not valid UTF-8. `git commit` would rewrite that byte,
+        # so the commit object is written directly.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp) / "repo")
+            _commit(repo, "app.py", "Add app")
+            commit = subprocess.run(
+                ["git", "-C", repo, "cat-file", "commit", "HEAD"], check=True, capture_output=True,
+            ).stdout
+            message = "Fix the “quoted” word".encode() + b" \x81\n\nReviewed-by: Jane <jane@example.com>\n"
+            sha = subprocess.run(
+                ["git", "-C", repo, "hash-object", "-t", "commit", "-w", "--stdin"],
+                input=commit.partition(b"\n\n")[0] + b"\n\n" + message,
+                check=True,
+                capture_output=True,
+            ).stdout.decode().strip()
+            _git(repo, "update-ref", "HEAD", sha)
+
+            self.assertEqual(
+                self.review(repo), (15, ["committed_after_session", "reviewed_by_trailer"], "known")
+            )
+
     def test_review_before_latest_write_does_not_count(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = _init_repo(Path(tmp) / "repo")

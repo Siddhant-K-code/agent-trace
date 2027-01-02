@@ -152,7 +152,7 @@ def _git_lines_changed(repo: str, path: str, since_ts: float) -> int:
         result = subprocess.run(
             ["git", "-C", repo, "log", f"--since={since}",
              "--numstat", "--format=", "--", path],
-            capture_output=True, text=True, timeout=15,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
         )
         total = 0
         for line in result.stdout.splitlines():

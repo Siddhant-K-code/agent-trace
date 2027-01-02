@@ -153,7 +153,8 @@ def _detect_git_context(cwd: str | None = None) -> tuple[str, str, str]:
         def _git(*args: str) -> str:
             result = subprocess.run(
                 ["git"] + list(args),
-                capture_output=True, text=True, cwd=cwd, timeout=2,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                cwd=cwd, timeout=2,
             )
             return result.stdout.strip() if result.returncode == 0 else ""
 

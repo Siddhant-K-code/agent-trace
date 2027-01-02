@@ -99,6 +99,8 @@ def _git(cwd: str, *args: str) -> str:
             ["git", "-C", cwd, *args],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=2,
         )
     except Exception:
@@ -204,7 +206,7 @@ def _modified_files(events: list[TraceEvent]) -> list[str]:
 
 
 def _author_for_file(path: str, cwd: str) -> str:
-    return _git(cwd, "log", "-1", "--format=%ae", "--", path)
+    return _git(cwd, "log", "-1", "--format=%ae", "--encoding=UTF-8", "--", path)
 
 
 def _author_shares(meta: SessionMeta, files: list[str]) -> dict[str, float]:
