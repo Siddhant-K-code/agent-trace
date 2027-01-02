@@ -583,6 +583,18 @@ class HookTests(_HookHome):
                 # The marker of the cut is not output.
                 self.assertRegex(data["result"], r"\(\d+ characters cut\)")
 
+    def test_a_cut_test_result_keeps_its_counts_unless_its_content_is_dropped(self):
+        output = f"{NPI}\n" + "x\n" * 1000 + "212 passed in 4.10s\n" + "x\n" * 1000
+        self.config(ALL)
+        data, _ = self.result(output, tool_input={"command": "pytest"})
+        self.assertRegex(data["result"], TAG_RE)
+        self.assertEqual(data["output_counts"],
+                         {"found": 1, "summaries": [{"runner": "pytest", "counts": {"passed": 212}}]})
+        self.config("masking:\n  identifiers: [nope]\n")
+        data, _ = self.result(output, tool_input={"command": "pytest"})
+        self.assertEqual((data["result"], data["masking_error"]), (OMITTED, "unknown_pack"))
+        self.assertNotIn("output_counts", data)
+
     def test_no_digest_of_a_file_with_an_identifier(self):
         self.config(ALL)
         read = {"tool": "Read", "tool_input": {"file_path": str(self.root / "a.csv")}}

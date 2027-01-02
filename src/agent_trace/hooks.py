@@ -693,6 +693,7 @@ def _without_content(data: dict, error: MaskingError) -> dict:
             kept[key] = OMITTED
     # A digest of content that could not be masked can confirm a guess at it.
     kept.pop(OUTPUT_SHA256_KEY, None)
+    kept.pop(OUTPUT_COUNTS_KEY, None)
     if isinstance(kept.get("read"), dict):
         kept["read"].pop("sha256", None)
     kept[MASKING_ERROR_KEY] = error.code
