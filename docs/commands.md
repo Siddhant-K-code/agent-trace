@@ -6411,6 +6411,48 @@ official URLs in `PRICING_SOURCES`, update `PRICING` (each key's provider is
 derived from its name), advance `PRICING_SNAPSHOT_DATE`, and extend
 `tests/test_provider_cost.py` for every added model family.
 
+**Reprice a provider CSV.** Some price calculators expect ordinary input,
+cache reads and cache writes in separate columns. For a CSV row with 100
+input tokens, 20 reads and 10 writes, send 70 ordinary input tokens. The CSV
+already includes the cache counts in its input total even for Anthropic.
+
+Save this as `split_usage.py` to extract those counts for models classified
+as OpenAI or Anthropic. It leaves out session IDs and the bundled
+`cost_usd` estimate so a calculator won't treat it as a billed amount.
+
+```python
+import csv
+import sys
+
+out = csv.writer(sys.stdout)
+out.writerow(["model", "input", "output", "cache_read", "cache_write"])
+for row in csv.DictReader(sys.stdin):
+    if row["provider"] not in ("OpenAI", "Anthropic") or not row["model"]:
+        continue
+    total = int(row["input_tokens"])
+    output = int(row["output_tokens"])
+    read = int(row["cache_read_tokens"])
+    write = int(row["cache_write_tokens"])
+    if read + write > total:
+        raise ValueError("Cache tokens exceed total input")
+    if total or output:
+        out.writerow([row["model"], total - read - write, output, read, write])
+```
+
+```bash
+agent-strace cost --breakdown provider --since 30d --csv | python3 split_usage.py > usage.csv
+```
+
+For example, [Reduce AI Costs](https://github.com/cheaper-inference/reduce-ai-costs)
+can compare these counts at provider list prices and Cheaper Inference rates.
+Run `reduce-ai-costs --usage usage.csv` in a directory containing only the
+converted file. The CLI scans the working directory and fetches public prices.
+Use `--catalog FILE` with a local price snapshot to stay offline.
+
+Check which models matched. The window selects sessions by start time, and
+the CSV combines short and long cache writes. These totals alone cannot
+reproduce an invoice with different rates for each write lifetime.
+
 ### `budget-report`
 ```
 agent-strace budget-report [--since DATE] [--until DATE] [--format text|markdown|json]
