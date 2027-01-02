@@ -5608,6 +5608,11 @@ def main() -> None:
     if args.command == "telemetry":
         sys.exit(_product_telemetry.cmd_telemetry(args))
 
+    # A missing destination and a local status check must stay offline,
+    # including the update check and product telemetry.
+    if args.command == "login" and (args.status or not (args.endpoint or "").strip()):
+        sys.exit(cmd_login(args))
+
     # A standalone report must be the only possible request, even on refusal.
     if args.command == "push" and (args.evidence_only is not None or args.explain):
         sys.exit(_run_handler(args, cmd_push))
