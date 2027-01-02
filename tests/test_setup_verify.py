@@ -75,16 +75,17 @@ class CodexSetupVerifyTests(unittest.TestCase):
             json.dumps(_codex_hooks_config(_args())), encoding="utf-8"
         )
 
+    @contextlib.contextmanager
     def _probe_ok(self):
-        return patch(
-            "agent_trace.setup_verify.subprocess.run",
-            return_value=subprocess.CompletedProcess(
+        # Keep Git calls made by other modules outside the version probe.
+        with patch("agent_trace.setup_verify.subprocess", wraps=subprocess) as process:
+            process.run.return_value = subprocess.CompletedProcess(
                 args=["/bin/agent-strace", "--version"],
                 returncode=0,
                 stdout=f"agent-strace {__version__}\n",
                 stderr="",
-            ),
-        )
+            )
+            yield process.run
 
     def test_clean_config_verifies_without_rewriting_files_or_running_hooks(self):
         self._write_config()
