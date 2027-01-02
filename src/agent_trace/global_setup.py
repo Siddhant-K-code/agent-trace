@@ -373,11 +373,15 @@ def scope_report(cwd: Path, agents: list[AgentSources], out: TextIO, err: TextIO
     else:
         here = f"off, {here_reason}"
 
+    from .git_trailer import format_git_trailer_status, verify_git_trailer_hook
+
+    trailer_summary = format_git_trailer_status(verify_git_trailer_hook(cwd))
     lines = [
         f"Global hook scope for {cwd}",
         f"repository: {root if root is not None else 'not a git repository'}",
         f"settings:   {settings_line}",
         f"global:     {here}",
+        f"git trailer: {trailer_summary}",
         "",
     ]
     warnings: list[str] = []

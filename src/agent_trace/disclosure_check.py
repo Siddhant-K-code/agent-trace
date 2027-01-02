@@ -90,8 +90,10 @@ MAX_PR_BODY = 262_144
 MAX_PATTERNS = 50
 MAX_PATTERN_LENGTH = 200
 
-# review's strong session links, plus "note" (a review note on the head commit).
-_STRONG_LINKS = frozenset({"explicit", "branch", "file_overlap", "note", "entire_checkpoint"})
+# review's strong session links (including commit_trailer), plus "note" (a review note on the head commit).
+_STRONG_LINKS = frozenset({
+    "explicit", "branch", "file_overlap", "commit_trailer", "note", "entire_checkpoint",
+})
 # review --from-note links. Only "note" (on the head commit) counts.
 _NOTE_LINKS = frozenset({"note", "note_rewritten", "note_commit", "note_patch_id"})
 _TASK_RE = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s+\[([ xX])\]")

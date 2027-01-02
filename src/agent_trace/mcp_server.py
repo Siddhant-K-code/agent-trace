@@ -835,17 +835,27 @@ def _tool_review(store: TraceStore, args: dict) -> str:
             _text_arg(args, "commits"), _text_arg(args, "otel_logs"),
             agent_trace_records=_text_arg(args, "agent_trace_records"),
         )
+        from .git_trailer import UnknownTrailerSession
+
+        commits_range = _text_arg(args, "commits")
         branch = _text_arg(args, "branch") or current_branch()
         changed = pr_changed_files(external.commits if external else "")
+        unknown_list: list[UnknownTrailerSession] = []
         linked = link_sessions(
-            store, [v.strip() for v in raw_ids], branch=branch, changed_files=changed
+            store,
+            [v.strip() for v in raw_ids],
+            branch=branch,
+            changed_files=changed,
+            commits=commits_range,
+            cwd=".",
+            unknown_trailers=unknown_list,
         )
         report = build_report(
             store, linked, threshold, branch=branch, external=external, disclosure=disclosure,
-            changed_files=changed,
+            changed_files=changed, unknown_trailers=unknown_list,
         )
         report = with_code_state(
-            report, rev_range=_text_arg(args, "commits"), trace_dir=store.storage_root,
+            report, rev_range=commits_range, trace_dir=store.storage_root,
         )
         coverage_path = _text_arg(args, "coverage")
         if coverage_path:

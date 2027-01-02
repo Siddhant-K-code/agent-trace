@@ -102,6 +102,11 @@ from .external_evidence import (
 )
 from .delegated_review import session_reviews
 from .dependency_changes import MAX_LISTED, dependency_changes
+from .git_trailer import (
+    TRAILER_LINK as _TRAILER_LINK,
+    UnknownTrailerSession,
+    resolve_commit_trailers,
+)
 from .health import CaptureMatrix, assess_session, detect_provider, load_capture_matrix
 from .inert import inert
 from .forge_actions import ForgeAction, has_repeater, mcp_action, run_scripts, shell_actions
@@ -215,6 +220,7 @@ LINK_LABELS = {
     "explicit": "named on the command line",
     "branch": "session git branch matches the PR branch",
     "file_overlap": "session wrote files the PR changes",
+    "commit_trailer": "named by an Agent-Strace-Session commit trailer",
     "file_overlap_other_branch": (
         "session wrote files the PR changes, but was recorded on another branch"
     ),
@@ -246,7 +252,7 @@ SESSION_SOURCES = {
 DEFAULT_CONFIG_PATHS = (".agent-strace.yaml", ".agent-strace.yml", ".agent-strace.json")
 DOCS_URL = "https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/review.md"
 
-_STRONG_LINKS = frozenset({"explicit", "branch", "file_overlap", "entire_checkpoint"})
+_STRONG_LINKS = frozenset({"explicit", "branch", "file_overlap", "commit_trailer", "entire_checkpoint"})
 # Links that make the evidence ``linked``. Any other link is ``weak``.
 _LINKED_LINKS = _STRONG_LINKS | {"note"}
 # Links chosen by time alone. When the PR's changed files are known, they are
@@ -537,6 +543,8 @@ class ReviewReport:
 
     # Informational child recommendations, outside the findings and gate.
     delegated_reviews: tuple[dict[str, Any], ...] = ()
+    # Unknown or malformed Agent-Strace-Session trailers seen in reviewed commits.
+    unknown_trailer_sessions: tuple[UnknownTrailerSession, ...] = ()
 
     @property
     def failing(self) -> tuple[Finding, ...]:
@@ -607,6 +615,10 @@ class ReviewReport:
         if self.checkpoint_signatures:
             payload["checkpoint_signatures"] = [
                 signature.to_dict() for signature in self.checkpoint_signatures
+            ]
+        if self.unknown_trailer_sessions:
+            payload["unknown_trailer_sessions"] = [
+                item.to_dict() for item in self.unknown_trailer_sessions
             ]
         return payload
 
@@ -2851,19 +2863,81 @@ class _LinkContext:
         return 1, "file_overlap_unverified"
 
 
+def _trailer_written_files(
+    store: TraceStore,
+    session_id: str,
+    changed_files: Sequence[str] | None,
+    cwd: str | Path,
+) -> frozenset[str] | None:
+    """Return the subset of *changed_files* written by a trailer-linked session.
+
+    Computed without the PR time window or branch filter so cross-branch or
+    cherry-picked sessions linked by commit trailer are not falsely reported
+    under ``pr_files_not_written``.
+    """
+    if changed_files is None:
+        return None
+    events = _session_events(store, session_id)
+    if not events:
+        return frozenset()
+    working_dir = ""
+    try:
+        meta = store.load_meta(session_id)
+        attribution = usable_object(meta.attribution)
+        raw_wd = attribution.get("working_dir")
+        if isinstance(raw_wd, str):
+            working_dir = raw_wd
+    except (OSError, ValueError, TypeError):
+        pass
+    eff_cwd = _session_cwd(events) or working_dir
+    checkout = _checkout_for(changed_files, cwd)
+    roots = [r for r in (checkout.root, *(wt for wt, _ in checkout.worktrees)) if r]
+    changed_set = set(changed_files)
+    cwd_in_known_root = bool(eff_cwd) and any(
+        _inside(_real(eff_cwd), _real(root)) for root in roots if _real(eff_cwd) and _real(root)
+    )
+    matched: set[str] = set()
+    for raw in _written_paths(events):
+        if _is_absolute(raw):
+            abs_path = raw
+        elif eff_cwd and cwd_in_known_root:
+            abs_path = os.path.normpath(os.path.join(eff_cwd, raw))
+        else:
+            abs_path = ""
+        if abs_path:
+            for root in roots:
+                rel = _repo_path(abs_path, root)
+                if rel and rel in changed_set:
+                    matched.add(rel)
+                    break
+        else:
+            rel = raw.replace("\\", "/")
+            while rel.startswith("./"):
+                rel = rel[2:]
+            if rel in changed_set:
+                matched.add(rel)
+    return frozenset(matched)
+
+
 def link_sessions(
     store: TraceStore,
     requested: Iterable[str] = (),
     *,
     branch: str = "",
     changed_files: Sequence[str] | None = None,
+    commits: str | None = None,
+    cwd: str | Path = ".",
+    unknown_trailers: list[UnknownTrailerSession] | None = None,
 ) -> list[LinkedSession]:
     """Resolve the sessions to review and how each one was linked.
 
     *changed_files* are the PR's changed paths from :func:`pr_changed_files`.
     When given, a link by branch or by time is checked against them (see
     :func:`link_by_changed_files`). With no *branch*, the current branch is
-    used for both steps.
+    used for both steps. When *commits* is not ``None``, reviewed commits are
+    also inspected for ``Agent-Strace-Session`` trailers; known IDs link as
+    ``commit_trailer`` and unknown or malformed values are appended to
+    *unknown_trailers* without being linked.
     """
     requested = [value for value in requested if value]
     if requested:
@@ -2875,12 +2949,51 @@ def link_sessions(
             if session_id not in [item.session_id for item in linked]:
                 linked.append(LinkedSession(session_id, "explicit"))
         return linked
+
+    known_ids: list[str] = []
+    all_covered = False
+    if commits is not None:
+        known_ids, found_unknown, all_covered = resolve_commit_trailers(
+            store, commits=commits or "", changed_files=changed_files, cwd=cwd,
+        )
+        if unknown_trailers is not None and found_unknown:
+            unknown_trailers.extend(found_unknown)
+
+    if known_ids:
+        trailer_linked = [
+            LinkedSession(
+                sid,
+                _TRAILER_LINK,
+                _trailer_written_files(store, sid, changed_files, cwd),
+            )
+            for sid in known_ids
+        ]
+        if all_covered:
+            return trailer_linked
+        known_set = set(known_ids)
+        if store.list_sessions():
+            branch = branch or current_branch()
+            ids, link = select_sessions_with_link(store, branch=branch)
+            base_linked = [LinkedSession(session_id, link) for session_id in ids]
+            base_linked = link_by_changed_files(
+                store, base_linked, changed_files, branch=branch, cwd=cwd,
+            )
+            return [
+                *trailer_linked,
+                *(
+                    item
+                    for item in base_linked
+                    if item.link in _STRONG_LINKS and item.session_id not in known_set
+                ),
+            ]
+        return trailer_linked
+
     if not store.list_sessions():
         return []
     branch = branch or current_branch()
     ids, link = select_sessions_with_link(store, branch=branch)
     linked = [LinkedSession(session_id, link) for session_id in ids]
-    return link_by_changed_files(store, linked, changed_files, branch=branch)
+    return link_by_changed_files(store, linked, changed_files, branch=branch, cwd=cwd)
 
 
 def strict_link_split(
@@ -2971,6 +3084,48 @@ def _capped(findings: Sequence[Finding]) -> tuple[Finding, ...]:
     return tuple(capped)
 
 
+def _with_unknown_trailers(
+    report: ReviewReport,
+    unknown_trailers: Sequence[UnknownTrailerSession],
+) -> ReviewReport:
+    """Attach unknown ``Agent-Strace-Session`` trailers to *report* idempotently."""
+    items = tuple(unknown_trailers)
+    if not items:
+        return report
+    entries = [item.to_dict() for item in items]
+    updated_findings: list[Finding] = []
+    for finding in report.findings:
+        if finding.name != "evidence":
+            updated_findings.append(finding)
+            continue
+        facts = dict(finding.facts)
+        if facts.get("unknown_trailer_sessions") == entries:
+            updated_findings.append(finding)
+            continue
+        facts["unknown_trailer_sessions"] = entries
+        names = ", ".join(inert(item.session_id) for item in items[:_PATH_PREVIEW])
+        more = f" (+{len(items) - _PATH_PREVIEW} more)" if len(items) > _PATH_PREVIEW else ""
+        commit_count = len({sha for item in items for sha in item.commits})
+        where = (
+            f" in {commit_count} commit{'s' if commit_count != 1 else ''}"
+            if commit_count
+            else ""
+        )
+        note = (
+            f" Unknown Agent-Strace-Session trailer(s){where} "
+            f"(reported, not trusted, not linked): {names}{more}."
+        )
+        new_status = "partial" if finding.status == "present" else finding.status
+        updated_findings.append(
+            replace(finding, status=new_status, detail=finding.detail + note, facts=facts)
+        )
+    return replace(
+        report,
+        findings=tuple(updated_findings),
+        unknown_trailer_sessions=items,
+    )
+
+
 def build_report(
     store: TraceStore,
     linked: Sequence[LinkedSession],
@@ -2983,6 +3138,7 @@ def build_report(
     disclosure: DisclosureConfig | None = None,
     changed_files: Sequence[str] | None = None,
     ci: CIResult | None = None,
+    unknown_trailers: Sequence[UnknownTrailerSession] = (),
 ) -> ReviewReport:
     """Grade the linked sessions. *ci* is the head commit's CI from --ci-checks."""
     matrix = matrix or load_capture_matrix()
@@ -3020,7 +3176,7 @@ def build_report(
     )
     if report.evidence == "weak":
         report = replace(report, findings=_capped(findings))
-    return report
+    return _with_unknown_trailers(report, unknown_trailers)
 
 
 def review_session_findings(store: TraceStore, session_id: str) -> tuple[Finding, ...]:
@@ -3497,6 +3653,8 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
     for linked in report.refused:
         label = LINK_LABELS.get(linked.link, linked.link)
         w(f"{s.red('Refused:')}   {inert(linked.session_id)} ({inert(label)}; --strict-links)\n")
+    for unknown in report.unknown_trailer_sessions:
+        w(f"Unknown:   {s.dim(inert(unknown.session_id))} (unknown Agent-Strace-Session trailer, not linked)\n")
     w(f"Evidence:  {report.evidence}\n")
     w(f"Threshold: {report.threshold.describe().replace('`', '')} ({report.threshold.source})\n\n")
     if detail and not headline:
@@ -3712,6 +3870,22 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
     if report.sessions:
         lines.extend(["**Linked sessions**", ""])
         lines.extend(_linked_session_lines(report))
+        lines.append("")
+    if report.unknown_trailer_sessions:
+        lines.extend(["**Unknown trailer sessions**", ""])
+        for unknown in report.unknown_trailer_sessions:
+            shas = ", ".join(_code_span(sha[:12]) for sha in unknown.commits[:_PATH_PREVIEW])
+            more = (
+                f" (+{len(unknown.commits) - _PATH_PREVIEW} more)"
+                if len(unknown.commits) > _PATH_PREVIEW
+                else ""
+            )
+            where = f" in {shas}{more}" if shas else ""
+            lines.append(
+                f"- {_code_span(unknown.session_id)} — "
+                f"{_markdown_line('unknown Agent-Strace-Session trailer (not trusted, not linked)')}"
+                f"{where}"
+            )
         lines.append("")
     if report.checkpoint_signatures:
         lines.extend(_signature_lines(report.checkpoint_signatures))
@@ -4239,6 +4413,7 @@ def report_by_evidence_order(
     strict_links: bool = False,
     ci: CIResult | None = None,
     offline: bool = False,
+    unknown_trailers: Sequence[UnknownTrailerSession] = (),
 ) -> tuple[ReviewReport, str]:
     """Build the report from the first evidence that can be read.
 
@@ -4263,7 +4438,7 @@ def report_by_evidence_order(
             store, kept, threshold, branch=branch, artifacts=artifacts, external=external,
             disclosure=disclosure, use_entire=use_entire, from_note=from_note,
             rev_range=rev_range, prog=prog, changed_files=changed_files,
-            on_report=on_report, ci=ci, offline=offline,
+            on_report=on_report, ci=ci, offline=offline, unknown_trailers=unknown_trailers,
         )
         return replace(report, strict_links=True, refused=refused), source
     if use_entire and any(item.link in _STRONG_LINKS for item in linked):
@@ -4281,7 +4456,7 @@ def report_by_evidence_order(
             on_report=on_report, workspace_id=store.workspace_id, ci=ci, offline=offline,
         )
         if report is not None:
-            return report, "entire"
+            return _with_unknown_trailers(report, unknown_trailers), "entire"
     if from_note:
         from .review_note import report_with_note
 
@@ -4289,11 +4464,13 @@ def report_by_evidence_order(
             store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
             disclosure=disclosure, changed_files=changed_files, ci=ci,
         )
+        report = _with_unknown_trailers(report, unknown_trailers)
         source = "note"
     else:
         report = build_report(
             store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
             disclosure=disclosure, changed_files=changed_files, ci=ci,
+            unknown_trailers=unknown_trailers,
         )
         source = "sessions"
     if on_report is not None:
@@ -4354,8 +4531,15 @@ def cmd_review(args: argparse.Namespace) -> int:
 
     try:
         changed = pr_changed_files(external.commits if external else "")
+        unknown_list: list[UnknownTrailerSession] = []
         linked = link_sessions(
-            store, getattr(args, "session_id", None) or (), branch=branch, changed_files=changed
+            store,
+            getattr(args, "session_id", None) or (),
+            branch=branch,
+            changed_files=changed,
+            commits=rev_range,
+            cwd=".",
+            unknown_trailers=unknown_list,
         )
         report, _ = report_by_evidence_order(
             store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
@@ -4363,6 +4547,7 @@ def cmd_review(args: argparse.Namespace) -> int:
             rev_range=rev_range, changed_files=changed, on_report=on_report,
             strict_links=bool(getattr(args, "strict_links", False)),
             ci=read_ci(rev_range=rev_range, prog="review") if ci_checks else None,
+            unknown_trailers=unknown_list,
         )
         report = with_code_state(
             report, rev_range=rev_range, trace_dir=args.trace_dir, published=publish,

@@ -1714,6 +1714,9 @@ def _verify_claude_setup(args: argparse.Namespace) -> int:
             sys.stderr.write(f"{failed} {message}\n")
         _note_grok_build_double_hooks("claude")
         return 1
+    from .git_trailer import format_git_trailer_status, verify_git_trailer_hook
+
+    trailer_summary = format_git_trailer_status(verify_git_trailer_hook(Path.cwd()))
     lines = [
         _label(sys.stdout, "Claude Code static hook setup verified.", "green"),
         f"settings:   {settings_path} ({details['event_count']}/{details['event_total']} events, "
@@ -1722,6 +1725,7 @@ def _verify_claude_setup(args: argparse.Namespace) -> int:
     lines += [f"{scope + ':':<12}{path} ({state})" for scope, path, state in details["layers"]]
     lines += [
         f"executable: {details['executable']} ({details['version']})",
+        f"git trailer: {trailer_summary}",
         "Not checked: other settings values (run claude doctor), the --settings, "
         "--setting-sources, --bare and --safe-mode flags, MDM and server-managed policy, "
         "plugin and skill hooks, and settings.local.json at the repository root when run "
@@ -2806,6 +2810,7 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
     verify = getattr(args, "verify", False)
     live = getattr(args, "live", False)
     global_config = getattr(args, "global_config", False)
+    git_trailer = getattr(args, "git_trailer", False)
     requested_session = getattr(args, "session", None)
     if live and not verify:
         sys.stderr.write("setup --live requires --verify.\n")
@@ -2816,6 +2821,50 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
     if getattr(args, "executable", None) and not getattr(args, "managed", False):
         sys.stderr.write("setup --executable requires --managed.\n")
         return 2
+    if git_trailer:
+        others = [
+            name for name, given in (
+                ("--global", global_config),
+                ("--managed", getattr(args, "managed", False)),
+                ("--disable-here", getattr(args, "disable_here", False)),
+                ("--enable-here", getattr(args, "enable_here", False)),
+                ("--live", live),
+                ("--cli", getattr(args, "cli", None) is not None),
+                ("--redact", getattr(args, "redact", False)),
+                ("--no-redact", getattr(args, "no_redact", False)),
+                ("--code-state", getattr(args, "code_state", False)),
+            ) if given
+        ]
+        if others:
+            sys.stderr.write(f"setup --git-trailer cannot be combined with {', '.join(others)}.\n")
+            return 2
+        from .git_trailer import (
+            GitTrailerError,
+            format_git_trailer_status,
+            install_git_trailer_hook,
+            verify_git_trailer_hook,
+        )
+
+        if verify:
+            status = verify_git_trailer_hook(Path.cwd())
+            sys.stdout.write(f"git trailer: {format_git_trailer_status(status)}\n")
+            return 0 if status.installed else 1
+        try:
+            result = install_git_trailer_hook(Path.cwd())
+        except (GitTrailerError, OSError) as exc:
+            sys.stderr.write(f"setup --git-trailer failed: {exc}\n")
+            return 1
+        if result.unchanged:
+            sys.stdout.write(f"Git trailer hook already installed: {result.hook_path}\n")
+        elif result.created:
+            sys.stdout.write(f"Installed git trailer hook: {result.hook_path}\n")
+        else:
+            sys.stdout.write(f"Updated git trailer hook: {result.hook_path}\n")
+        if result.chained_path is not None:
+            sys.stdout.write(f"Chained existing hook: {result.chained_path}\n")
+        if result.hooks_path_configured:
+            sys.stdout.write(f"core.hooksPath: {result.hooks_path_configured}\n")
+        return 0
     here = getattr(args, "disable_here", False) or getattr(args, "enable_here", False)
     if here:
         flag = "--disable-here" if getattr(args, "disable_here", False) else "--enable-here"
@@ -2886,6 +2935,9 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
             sys.stderr.write(f"{_label(sys.stderr, 'Warning:', 'yellow')} {warning}\n")
         plugin_files = ", ".join(str(path) for path in plugins[0].hooks_files) if plugins else ""
         if ok:
+            from .git_trailer import format_git_trailer_status, verify_git_trailer_hook
+
+            trailer_summary = format_git_trailer_status(verify_git_trailer_hook(Path.cwd()))
             if plugins:
                 checked = f"plugin:     {plugins[0].key} ({plugins[0].root})\nhooks:      {plugin_files}"
             else:
@@ -2895,6 +2947,7 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
                 f"{checked}\n"
                 f"config:     {config_path} ({details['hooks_feature']})\n"
                 f"executable: {details['executable']} ({details['version']})\n"
+                f"git trailer: {trailer_summary}\n"
                 "Not checked: Codex profiles, -c overrides, and project, system, "
                 "or managed config layers.\n"
             )
@@ -3593,7 +3646,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     # Written by `setup --global`; the hook then applies the global-scope rules.
     p_hook.add_argument("--scope", choices=list(HOOK_SCOPES), help=argparse.SUPPRESS)
-    p_hook.add_argument("event", nargs="?", help="hook event: session-start, session-end, pre-tool, post-tool, post-tool-failure")
+    p_hook.add_argument(
+        "event",
+        nargs="?",
+        help="hook event: session-start, session-end, pre-tool, post-tool, post-tool-failure, prepare-commit-msg",
+    )
+    p_hook.add_argument("hook_args", nargs="*", help=argparse.SUPPRESS)
 
     # setup (generate agent CLI hooks config)
     p_setup = sub.add_parser("setup", help="generate agent CLI hooks configuration")
@@ -3670,6 +3728,13 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="with --managed, the absolute agent-strace path the hooks run "
              "(default: agent-strace on PATH)",
+    )
+    p_setup.add_argument(
+        "--git-trailer",
+        action="store_true",
+        help="install an opt-in git prepare-commit-msg hook in this repository to append "
+             "Agent-Strace-Session trailers for active sessions touching staged files; "
+             "with --verify, check whether the hook is installed without writing",
     )
 
     # anonymous product telemetry controls
@@ -5586,8 +5651,28 @@ def main() -> None:
             parser.error("PR lookup takes --pr, --pr-store, --pr-metadata and --format text|json only")
         sys.exit(cmd_pr_lookup(args))
 
-    # hook subcommand is handled separately (reads stdin)
+    # hook subcommand is handled separately (reads stdin except prepare-commit-msg)
     if args.command == "hook":
+        extra = list(getattr(args, "hook_args", None) or ())
+        if args.event == "prepare-commit-msg":
+            if not (1 <= len(extra) <= 3):
+                parser.error(
+                    "hook prepare-commit-msg expects 1 to 3 arguments: "
+                    "<commit-msg-file> [source] [sha]"
+                )
+            from .git_trailer import prepare_commit_msg
+
+            try:
+                prepare_commit_msg(
+                    extra[0],
+                    extra[1] if len(extra) > 1 else "",
+                    extra[2] if len(extra) > 2 else "",
+                )
+            except Exception as exc:
+                sys.stderr.write(f"agent-strace hook error: {exc}\n")
+            sys.exit(0)
+        if extra:
+            parser.error(f"unrecognized arguments: {' '.join(extra)}")
         hook_args = ["--provider", getattr(args, "provider", "claude")]
         if getattr(args, "scope", None):
             hook_args += ["--scope", args.scope]
