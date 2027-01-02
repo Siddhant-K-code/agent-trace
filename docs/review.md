@@ -822,15 +822,24 @@ Validation maps each command to one of these fixed labels, as a test run or a
 check. Claims that tests passed are compared with test runs only. A
 suppression is matched with a failing check, and a test skip with a failing
 test run. A command is read after environment assignments such as `CI=1` and
-after `uv run`, `poetry run`, `pipenv run`, `hatch run`, `bundle exec`,
-`xcrun`, `npx`, `bunx`, `pnpm exec` and `yarn exec`, when no option comes
-between the wrapper and the command. A path such as `/usr/bin/pytest` or
-`.venv/bin/pytest` counts by its last part, but not one that starts with
-`./`, such as `./node_modules/.bin/jest`.
+after the wrappers that [`lint`](commands.md#lint) reads in front of a runner,
+with their options: `uv run`, `poetry run`, `pipenv run`, `hatch run`,
+`pdm run`, `rye run`, `bundle exec`, `npx`, `bunx`, `pnpm exec`, `yarn exec`,
+`env`, `time`, `command`, `exec`, `nice`, `nohup`, `sudo`, `stdbuf`,
+`xvfb-run` and `timeout DURATION`, and after `xcrun`. So
+`timeout 600 pytest`, `sudo -u ci env CI=1 pytest` and
+`uv run --with pytest-cov pytest` are `pytest` runs. A command path such as
+`/usr/bin/pytest`, `.venv/bin/pytest` or `./node_modules/.bin/jest` counts by
+its last part. A call that is one `bash -c SCRIPT` command (or `-lc`, also
+for `sh`, `zsh`, `dash`, `ksh` and `fish`), also behind a wrapper, is read as
+its script, since the shell exits with the script's status:
+`bash -lc 'cd api && pytest'` is read as `cd api && pytest`. A script in a
+script is read up to three deep. A `cd` in a script does not move the shell
+for later calls.
 
 | Kind | Labels |
 |---|---|
-| Test | `pytest` (also `py.test` and `python -m pytest`), `unittest` (`python -m unittest`), `tox`, `nox`, `go test`, `cargo test`, `cargo nextest`, `npm test`, `pnpm test`, `yarn test` (each also as `run test`), `bun test`, `deno test`, `jest`, `vitest`, `mocha`, `rspec`, `phpunit`, `mvn test`, `mvn verify`, `gradle test` (also `./gradlew test`), `dotnet test`, `swift test`, `mix test`, `make test`, `xcodebuild test` (also `test-without-building`) |
+| Test | `pytest` (also `py.test` and `python -m pytest`), `unittest` (`python -m unittest`), `tox`, `nox`, `go test`, `cargo test`, `cargo nextest`, `npm test`, `pnpm test`, `yarn test` (each also as `run test`), `bun test`, `deno test`, `jest`, `vitest`, `mocha`, `rspec`, `phpunit`, `mvn test`, `mvn verify`, `gradle test` (also `gradlew test`, as in `./gradlew test`), `dotnet test`, `swift test`, `mix test`, `make test`, `xcodebuild test` (also `test-without-building`) |
 | Check | `ruff`, `flake8`, `pylint`, `mypy`, `pyright`, `black --check`, `eslint`, `tsc`, `prettier --check`, `golangci-lint`, `go vet`, `go build`, `cargo clippy`, `cargo check`, `cargo build`, `npm run lint`, `npm run typecheck`, `npm run build`, `pnpm lint`, `pnpm build`, `yarn lint`, `yarn build`, `make lint`, `make check`, `shellcheck`, `dotnet build`, `swift build`, `xcodebuild build` (also `build-for-testing`), `xcodebuild analyze` |
 
 `xcodebuild` takes its actions anywhere among its options, so each word is
@@ -839,9 +848,13 @@ read as a possible action, except the value of an option, as in
 `clean` and `archive` do not count, and neither does a command that only
 prints, such as `xcodebuild -list`, `xcodebuild -showBuildSettings` or
 `swift build --show-bin-path`. Any other command is not a test run, such as
-`./scripts/test.sh` or a runner behind `env`, `sudo`, `timeout` or
-`bash -c`. A session that runs only such commands has a `missing`
-validation, which fails the default threshold.
+`./scripts/test.sh` or `bash scripts/test.sh`: what a script file runs is not
+read. Neither is a runner after `!`, which turns its exit status around,
+`command -v pytest`, which only looks it up, `sudo -l pytest`,
+`sudo -b pytest` or `env --help pytest`, whose status is not the runner's,
+`timeout pytest` with no duration, or a runner behind `xargs` or `watch`,
+which can run it more than once. A session that runs only such commands has
+a `missing` validation, which fails the default threshold.
 
 ### A passing retry ran fewer tests
 
@@ -863,7 +876,9 @@ calls must match in recorded agent, command, tool arguments and working
 directory. Each needs a single linked result with a recorded status and a
 matching, complete `unittest`, `pytest`, Jest, Vitest or `bun test` summary.
 Only simple invocations with fixed options such as `pytest -q`,
-`pytest tests --cov` or `python3 -m unittest discover -v` qualify.
+`pytest tests --cov` or `python3 -m unittest discover -v` qualify, also
+behind a wrapper with no option or assignment, such as
+`timeout 600 pytest -q` or `nohup pytest`.
 Pipelines, failed coverage thresholds, changing selections
 such as `pytest --lf` or `vitest related`, recorded `PYTEST_ADDOPTS` and
 pytest's `run-last-failure` message are excluded. The comparison accepts

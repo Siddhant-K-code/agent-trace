@@ -1805,7 +1805,11 @@ Cargo, Jest, Vitest, Mocha, RSpec, Deno or Bun run that reports no passing
 test, because all were skipped or none matched, reads unknown. Other
 runners can read passed after running no test. Where
 [`review`](#review) reports the exit status, push can report nothing or
-unknown.
+unknown. The runs are the ones [`review` reads](review.md#commands-that-count-as-tests-and-checks),
+also behind a wrapper such as `timeout` or `sudo` and in the script of a
+call that is one `bash -c` command, and `--evidence-only` counts the same
+runs. A `bash -c` run reads `unknown` for `invocation` and `selection`, so
+it earns no retry credit.
 
 For a retry, `prior_seq` identifies the preceding call of that runner.
 Check `invocation` and `selection` separately. Running `pytest -q a.py`

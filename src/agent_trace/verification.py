@@ -19,7 +19,7 @@ from .runner_summary import NoPass, output_text, summary_evidence
 from .session_outcome import tool_result_status
 from .session_paths import command_text, normalise_path, runs_command, session_cwd
 from .shell_split import changed_paths, has_quoted_operator, simple_commands
-from .validation_commands import ShellShape, segment_label, shell_shape, strip_prefixes
+from .validation_commands import ShellShape, run_shape, segment_label, strip_prefixes
 
 
 # A successful request for help, discovery or compilation can run zero tests,
@@ -351,7 +351,7 @@ def verification_for(events: Sequence[TraceEvent], seqs: Sequence[int]) -> dict[
         if not reader.named_directory:
             shell = (changes, changes + _changes_shell(command))
             changes = shell[1]
-        shape = shell_shape(command)
+        shape = run_shape(command)
         runs = [(words, runner) for words in shape.segments if (runner := segment_label(words))]
         if not runs:
             continue
