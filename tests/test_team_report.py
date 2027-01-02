@@ -371,6 +371,64 @@ class TestTeamReportCLI(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertIn("group_by,group,sessions", captured.getvalue())
 
+    def test_json_writes_counts_as_integers_and_costs_as_floats(self):
+        store, tmp = _make_store()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        now = time.time()
+        _add_session(store, now - 3600, branch="main", files=["a.py"])
+        _add_session(store, now - 1800, branch="main", files=["b.py", "c.py", "d.py"])
+        authors = {"a.py": "alice@example.com", "b.py": "alice@example.com",
+                   "c.py": "bob@example.com", "d.py": "bob@example.com"}
+        for by in ("branch", "author"):
+            with self.subTest(by=by):
+                captured = io.StringIO()
+                with patch("agent_trace.team_report._git", _fake_git(authors)):
+                    with patch("sys.stdout", captured):
+                        self.assertEqual(cmd_team_report(self._args(tmp, by=by, export="json")), 0)
+                data = json.loads(captured.getvalue())
+                for key in ("total_sessions", "total_tool_calls", "unpriced_sessions"):
+                    self.assertIs(type(data[key]), int, key)
+                self.assertEqual(data["total_sessions"], 2)
+                self.assertIs(type(data["total_cost"]), float)
+                rows = {row["group"]: row for row in data["rows"]}
+                for row in rows.values():
+                    self.assertIs(type(row["cost"]), float)
+                    self.assertIs(type(row["avg_session"]), float)
+                    self.assertIs(type(row["unpriced_sessions"]), int)
+                if by == "branch":
+                    self.assertEqual((rows["main"]["sessions"], rows["main"]["tool_calls"]), (2, 4))
+                    self.assertIs(type(rows["main"]["sessions"]), int)
+                    self.assertIs(type(rows["main"]["tool_calls"]), int)
+                else:
+                    # alice wrote a.py and one of the other session's three files.
+                    alice, bob = rows["alice@example.com"], rows["bob@example.com"]
+                    self.assertAlmostEqual(alice["sessions"], 1 + 1 / 3)
+                    self.assertAlmostEqual(bob["sessions"], 2 / 3)
+                    self.assertIs(type(alice["tool_calls"]), int)
+                    self.assertEqual(alice["tool_calls"] + bob["tool_calls"], 4)
+
+    def test_an_outlier_threshold_that_is_not_above_0_is_refused(self):
+        store, tmp = _make_store()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        _add_session(store, time.time() - 3600, files=["a.py"])
+        for value in ("0", "-1", "nan", "inf"):
+            with self.subTest(value=value):
+                args = build_parser().parse_args(
+                    ["--trace-dir", tmp, "team-report", "--outlier-threshold", value]
+                )
+                out, err = io.StringIO(), io.StringIO()
+                with patch("sys.stdout", out), patch("sys.stderr", err):
+                    self.assertEqual(cmd_team_report(args), 1)
+                self.assertEqual(out.getvalue(), "")
+                self.assertEqual(
+                    err.getvalue(),
+                    f"Error: --outlier-threshold must be a finite number above 0, not {float(value):g}\n",
+                )
+        args = build_parser().parse_args(["--trace-dir", tmp, "team-report", "--outlier-threshold", "0.5"])
+        with patch("agent_trace.team_report._git", _fake_git({"a.py": "alice@example.com"})):
+            with patch("sys.stdout", io.StringIO()):
+                self.assertEqual(cmd_team_report(args), 0)
+
     def test_parser_registers_team_report(self):
         parser = build_parser()
         args = parser.parse_args(["team-report", "--by", "branch", "--export", "csv"])

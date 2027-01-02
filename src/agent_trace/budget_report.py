@@ -427,6 +427,10 @@ def _parse_date(s: str) -> float:
 # ---------------------------------------------------------------------------
 
 def cmd_budget_report(args: argparse.Namespace) -> int:
+    # Accepted so scripts that pass it keep working, but a remote collector is
+    # not read yet.
+    if getattr(args, "endpoint", None) is not None:
+        sys.stderr.write("budget-report: --endpoint is not used yet; reading the local store\n")
     store = TraceStore(args.trace_dir)
     fmt = getattr(args, "format", "text")
     team_filter = getattr(args, "team", "") or ""

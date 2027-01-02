@@ -1,9 +1,9 @@
 """Which events of a session wrote files, and which files they wrote.
 
-lint's ``no-output`` rule, the modified files of ``compaction`` and the
-modified files of ``team-report`` read writes here, so the three agree on
-which calls write and which files those calls name. The definition is the
-one :mod:`agent_trace.event_data` shares:
+lint's ``no-output`` rule, the modified files of ``compaction``, the
+modified files of ``team-report`` and the files ``oncall`` lists read writes
+here, so the four agree on which calls write and which files those calls
+name. The definition is the one :mod:`agent_trace.event_data` shares:
 
 - :func:`~agent_trace.event_data.is_edit` decides whether a call writes, so
   an EDIT_TOOLS tool such as ``Write``, ``Edit``, ``NotebookEdit``,

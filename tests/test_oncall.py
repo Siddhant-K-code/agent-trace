@@ -2,22 +2,27 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import os
+import shutil
 import subprocess
 import tempfile
 import time
 import unittest
 from unittest.mock import patch
 
+from agent_trace.cli import build_parser
 from agent_trace.models import EventType, SessionMeta, TraceEvent
-from agent_trace.oncall import OncallReport, UnreadFile, format_oncall
+from agent_trace.oncall import OncallReport, UnreadFile, analyse_oncall, cmd_oncall, format_oncall
 from agent_trace.store import TraceStore
 
 try:
     import _escapes
+    from _write_calls import listed_write_calls, patch_text
 except ImportError:
     from tests import _escapes
+    from tests._write_calls import listed_write_calls, patch_text
 
 
 def _make_store(tmp_dir: str) -> TraceStore:
@@ -303,6 +308,144 @@ class TestOncallAnalysis(unittest.TestCase):
         args = parser.parse_args(["oncall", "--rotation-start", "2099-01-01", "--scope", "src/**"])
         self.assertEqual(args.rotation_start, "2099-01-01")
         self.assertEqual(args.scope, "src/**")
+
+
+def _add_calls(store: TraceStore, calls: list[tuple[str, dict]], timestamp: float | None = None) -> str:
+    """A session that started a minute ago with these (tool name, arguments)
+    calls, each at *timestamp* when given."""
+    meta = SessionMeta(agent_name="test-agent", started_at=time.time() - 60)
+    store.create_session(meta)
+    for name, arguments in calls:
+        event = TraceEvent(event_type=EventType.TOOL_CALL, session_id=meta.session_id,
+                           data={"tool_name": name, "arguments": arguments})
+        if timestamp is not None:
+            event.timestamp = timestamp
+        store.append_event(meta.session_id, event)
+    return meta.session_id
+
+
+class TestOncallFiles(unittest.TestCase):
+    """Which files oncall lists, and what it refuses."""
+
+    def setUp(self):
+        self._tmp = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self._tmp, True)
+        self.store = TraceStore(os.path.join(self._tmp, "traces"))
+        # Not a git repository, so git names no user and no commit.
+        self.plain = os.path.join(self._tmp, "plain")
+        os.makedirs(self.plain)
+
+    def _listed(self, repo: str, **kwargs) -> list[str]:
+        report = analyse_oncall(self.store, rotation_start="2099-01-01", repo=repo, **kwargs)
+        return sorted(f.path for f in report.unread_files)
+
+    def _run(self, *argv: str) -> tuple[int, str, str]:
+        args = build_parser().parse_args(
+            ["--trace-dir", os.path.join(self._tmp, "traces"), "oncall", *argv]
+        )
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cmd_oncall(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_every_write_tool_names_a_file(self):
+        for name, arguments in listed_write_calls("src/a.py"):
+            with self.subTest(name=name):
+                self.store = TraceStore(tempfile.mkdtemp(dir=self._tmp))
+                _add_calls(self.store, [("Read", {"file_path": "src/read.py"}), (name, arguments)])
+                self.assertEqual(self._listed(self.plain), ["src/a.py"])
+
+    def test_a_patch_names_each_file_unless_it_failed_and_a_dry_run_none(self):
+        _add_calls(self.store, [
+            ("edit_file", {"path": "dry.py", "edits": [], "dryRun": True}),
+            ("Bash", {"command": "echo x > shell.py"}),
+            ("Write", {"file_path": "real.py", "content": "x"}),
+        ])
+        sid = _add_calls(self.store, [])
+        for call_id, sections, result in (
+            ("p1", (("Add", "new.py"), ("Update", "old.py")), {"success": True}),
+            ("p2", (("Add", "refused.py"),), None),
+        ):
+            self.store.append_event(sid, TraceEvent(
+                event_type=EventType.TOOL_CALL, session_id=sid, event_id=call_id,
+                data={"tool_name": "apply_patch", "arguments": {"command": patch_text(*sections)}},
+            ))
+            self.store.append_event(sid, TraceEvent(
+                event_type=EventType.TOOL_RESULT if result else EventType.ERROR,
+                session_id=sid, parent_id=call_id, data=result or {"error": "declined"},
+            ))
+        self.assertEqual(self._listed(self.plain), ["new.py", "old.py", "real.py"])
+
+    def _commit(self, repo: str, path: str, email: str, when: float) -> None:
+        with open(os.path.join(repo, path), "a", encoding="utf-8") as f:
+            f.write(f"{email} {when}\n")
+        stamp = f"{int(when)} +0000"
+        env = {**os.environ, "GIT_AUTHOR_DATE": stamp, "GIT_COMMITTER_DATE": stamp}
+        for args in (["add", "--", path],
+                     ["-c", "user.name=u", "-c", f"user.email={email}",
+                      "commit", "-q", "--no-gpg-sign", "-m", path]):
+            subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True, env=env)
+
+    def test_a_file_you_committed_after_the_agent_wrote_it_is_still_listed(self):
+        # The commit that lands the agent's change is usually made as you, so
+        # it does not show that you read the file.
+        repo = os.path.join(self._tmp, "repo")
+        subprocess.run(["git", "init", "-q", repo], check=True, capture_output=True)
+        subprocess.run(["git", "-C", repo, "config", "user.email", "me@example.com"], check=True)
+        written = time.time() - 7200
+        for name, email, when in (
+            ("mine_before.py", "me@example.com", written - 3600),
+            ("mine_after.py", "me@example.com", written + 3600),
+            ("theirs_after.py", "other@example.com", written + 3600),
+        ):
+            self._commit(repo, name, email, when)
+        paths = [os.path.join(repo, name) for name in
+                 ("mine_before.py", "mine_after.py", "theirs_after.py")] + ["never.py"]
+        _add_calls(self.store, [("Write", {"file_path": p, "content": "x"}) for p in paths],
+                   timestamp=written)
+        self.assertEqual(self._listed(repo), sorted(paths))
+
+    def test_a_rotation_start_in_another_form_is_refused(self):
+        for value in ("bogus", "2026-13-01", "25/04/2026", "2026-04-25T00:00"):
+            with self.subTest(value=value):
+                code, out, err = self._run("--rotation-start", value, "--since-days", "3650",
+                                           "--repo", self.plain)
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertEqual(err.count("\n"), 1, err)
+                self.assertTrue(err.startswith("Error: cannot read --rotation-start "), err)
+                self.assertIn(repr(value), err)
+                with self.assertRaises(ValueError):
+                    analyse_oncall(self.store, rotation_start=value)
+        code, out, _ = self._run("--rotation-start", "2026-04-25", "--repo", self.plain)
+        self.assertEqual(code, 0)
+        self.assertIn("Rotation starts: 2026-04-25", out)
+
+    def test_an_unreadable_session_is_counted_on_stderr(self):
+        _add_calls(self.store, [("Write", {"file_path": "ok.py", "content": "x"})])
+        for _ in range(2):
+            broken = _add_calls(self.store, [("Write", {"file_path": "lost.py", "content": "x"})])
+            with open(os.path.join(self._tmp, "traces", broken, "events.ndjson"), "a") as f:
+                f.write("not json\n")
+        report = analyse_oncall(self.store, rotation_start="2099-01-01", repo=self.plain)
+        self.assertEqual(report.sessions_unreadable, 2)
+        self.assertEqual(report.agent_sessions_scanned, 3)
+        self.assertEqual([f.path for f in report.unread_files], ["ok.py"])
+        code, out, err = self._run("--rotation-start", "2099-01-01", "--repo", self.plain)
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "Skipped 2 unreadable session(s).\n")
+        self.assertIn("ok.py", out)
+
+    def test_since_days_0_reads_no_session(self):
+        _add_calls(self.store, [("Write", {"file_path": "a.py", "content": "x"})])
+        code, out, _ = self._run("--rotation-start", "2099-01-01", "--since-days", "0",
+                                 "--repo", self.plain)
+        self.assertEqual(code, 0)
+        self.assertIn("Sessions scanned: 0\n", out)
+        self.assertNotIn("a.py", out)
+        code, out, _ = self._run("--rotation-start", "2099-01-01", "--repo", self.plain)
+        self.assertIn("Sessions scanned: 1\n", out)
+        self.assertIn("a.py", out)
 
 
 def _report(path="plain"):
