@@ -134,11 +134,11 @@ done
 - The subject that git or a forge writes for a merge names the branch, so it
   is not fix wording: `Merge pull request #13 from acme/fix-typo`,
   `Merge branch 'fix-typo'`, or Bitbucket Cloud's `Merged in fix-typo (pull
-  request #13)`. The first line below it, where the forge puts the pull
-  request title, is read instead. For Gitea and Forgejo, the title in
-  `Merge pull request 'TITLE' (#13) from BRANCH into main` is read, without the
-  branch. A subject a person wrote, such as `Merge fix for the zero case`, is
-  read as it is.
+  request #13)`, which a squash there gets too. The first line below it, where
+  the forge puts the pull request title, is read instead. For Gitea and
+  Forgejo, the title in `Merge pull request 'TITLE' (#13) from BRANCH into main`
+  is read, without the branch. A subject a person wrote, such as `Merge fix for
+  the zero case`, is read as it is.
 - What happens inside a pull request is before the merge and does not count.
   A rebase merge puts each commit on the branch, and only `--github-token`
   shows that they are one pull request.
